@@ -5,6 +5,13 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
 description = "Bounded asynchronous UCI executable for the Janus chess engine"
 
 [[bin]]
@@ -16,11 +23,16 @@ janus-core = { path = "../janus-core" }
 janus-engine = { path = "../janus-engine", default-features = false }
 
 [features]
-default = ["gpu", "mcts"]
+default = ["mcts"]
+# Optional policy/value evaluators require MCTS in the UCI executable.
+bt4 = ["mcts", "janus-engine/bt4"]
+cnn = ["mcts", "janus-engine/cnn"]
 # Forwards the BT4 OpenCL helper-process client in janus-engine.
-gpu = ["janus-engine/gpu"]
+gpu = ["bt4", "janus-engine/gpu"]
 # PUCT Monte Carlo tree search behind the UCI `Search` combo option.
 mcts = ["janus-engine/mcts"]
+# Exposes experimental alpha-beta clock and re-search controls over UCI.
+research-uci-tuning = []
 
 [lints]
 workspace = true

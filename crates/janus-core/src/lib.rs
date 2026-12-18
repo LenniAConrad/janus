@@ -1,23 +1,17 @@
-#![allow(renamed_and_removed_lints)]
 #![allow(
     // Board indices and bit scans are range-proven by private invariants. These
     // explicit casts keep hot move-generation code readable on Rust 1.75.
     clippy::cast_possible_truncation,
     clippy::cast_possible_wrap,
     clippy::cast_sign_loss,
-    // Public fallible methods have concise contract docs; repeating every
-    // malformed-input variant adds noise without changing their CoreError API.
-    clippy::missing_errors_doc,
-    // Geometry unwraps operate on values already constrained to the 8x8 board.
-    clippy::missing_panics_doc,
-    // Strict FEN parsing validates the vector length before fixed-field access.
-    // (Lint removed in newer clippy; renamed_and_removed_lints below keeps this
-    // list valid across the 1.75/1.97 toolchain boundary.)
-    clippy::match_on_vec_items,
     // Adding must_use to every cheap query obscures the state-changing methods.
     clippy::must_use_candidate
 )]
 #![warn(missing_docs)]
+// No production path may panic through `unwrap` or `expect` unannotated: an
+// invariant that must stay an assertion carries a visible, justified `allow`
+// at its statement. Tests keep their unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 #![deny(rustdoc::broken_intra_doc_links)]
 
 //! Deterministic, dependency-free chess rules for Janus.
@@ -33,6 +27,31 @@
 //! bitboards, color occupancy, and cached king squares synchronized. [`Move`]
 //! uses the same compact 16-bit representation as the Java core.
 //!
+//! # Contracts
+//!
+//! - **Moves.** [`Position::legal_moves`] and [`Position::parse_uci_move`] yield
+//!   legal moves only. [`Position::make_move`] is the low-level transition: it
+//!   checks source ownership and special-move metadata, but ordinary movement,
+//!   clear paths, and king safety are the caller's responsibility. Use moves
+//!   generated for the current position. An `Err` leaves the entire position
+//!   unchanged; an `Ok` alone does not establish legality.
+//! - **Undo.** Every successful [`Position::make_move`] returns an [`Undo`]
+//!   that must be passed back, with the same move, to
+//!   [`Position::unmake_move`] in last-in-first-out order. Null moves pair the
+//!   same way through [`NullUndo`]. Tokens are copyable bookkeeping, not
+//!   runtime-checked evidence of their position or stack depth.
+//! - **Keys.** [`Position::key`] identifies a position for repetition and
+//!   ignores both clocks. [`Position::tt_key`] extends it with the halfmove
+//!   clock and fullmove number for tables whose stored
+//!   results may depend on the fifty-move rule or complete FEN metadata. These
+//!   are finite hashes, not collision-free
+//!   identities; neither key includes the game history or search path.
+//! - **History.** [`Position`] owns one board state. Callers own repetition
+//!   history, draw adjudication, evaluator accumulators, and the undo stack.
+//!   Search-only null moves require a caller-managed repetition boundary.
+//! - **Determinism.** Generation order, keys and perft counts depend only on
+//!   the position, never on history or on the host.
+//!
 //! # Example
 //!
 //! ```
@@ -46,6 +65,15 @@
 //! assert_eq!(position, Position::start());
 //! # Ok::<(), janus_core::CoreError>(())
 //! ```
+//!
+//! # Stability
+//!
+//! This crate is workspace-internal: the workspace manifest sets
+//! `publish = false`, and its Rust API carries no semantic-versioning
+//! guarantee. Any commit may rename, narrow or remove an item, and the sibling
+//! crates are changed with it. The supported contract is the UCI and
+//! command-line interface of the `janus` binary, documented in
+//! `docs/COMMANDS.md`.
 
 /// Error values returned when encoded chess data is malformed or inapplicable.
 ///
@@ -86,13 +114,14 @@ pub use perft::{
     PerftDivideEntry, PerftDivideResult, PerftError, PerftNodeEntry, PerftNodeResult, PerftStats,
     MAX_PERFT_DEPTH,
 };
-pub use position::{CastlingRights, NullUndo, Position, Undo, START_FEN};
-pub use square::Square;
+pub use position::{CastlingRight, CastlingRights, CheckInfo, NullUndo, Position, Undo, START_FEN};
+pub use square::{BitboardSquares, Square};
 pub use types::{Color, Piece, PieceKind};
 
 /// Magic-bitboard slider attacks, shared with evaluation.
 ///
-/// Alternative configuration retained for controlled evaluation.
+/// Move generation and evaluation share the magic tables. The attack set
+/// includes the first blocker on every ray and excludes the origin.
 pub mod sliding_attacks {
     pub use crate::position::movegen::{bishop_attacks, rook_attacks};
 }

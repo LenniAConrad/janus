@@ -1,7 +1,55 @@
-# Janus uses population count throughout move generation and evaluation.
-# The checked-in x86-64 profile therefore enables the deterministic `popcnt`
-# instruction. Released x86-64 binaries require an SSE4.2-era CPU; this is not
-# the AVX2/x86-64-v3 tier. An environment `RUSTFLAGS` value replaces this list,
-# so custom release builds must repeat the flag to preserve released throughput.
+# BASELINE TIER for a bare `cargo build`. This is the floor every Janus build
+# stands on, and the tier `scripts/build/install.sh` falls back to.
+#
+# Population count is the single most frequent operation in a bitboard engine
+# and the baseline `x86-64` target does not include it, so LLVM expands every
+# `count_ones` into a twelve-instruction SWAR sequence. The shipped binary
+# contained 165 of those and zero `popcnt` instructions.
+#
+# `+popcnt` is instruction selection, not a source change: `popcnt` and LLVM's
+# `ctpop` are the same value by definition, so evaluations, search scores, node
+# counts and goldens are bit-identical. Measured at +10% evaluator throughput
+# on the released Classical evaluator.
+#
+# PORTABILITY FLOOR. This requires SSE4.2-era hardware -- Intel Nehalem (2008)
+# or AMD Barcelona (2007) and later. That is a real narrowing of the set of
+# machines that can run the binary, chosen deliberately because the instruction
+# is twenty years old and the alternative is paying twelve instructions for one
+# on every population count in the engine.
+#
+# NNUE BACKEND TIERS. NNUE backend dispatch is a compile-time
+# `#[cfg(target_feature)]` alias with no runtime detection -- that is what makes
+# the intrinsics in the approved leaf backends sound on every CPU a given binary
+# is allowed to run on. So the *build* chooses the backend, and this file's flags
+# choose `scalar`: `+popcnt` does not reach the `avx2` tier. `scalar` is
+# therefore both the portable tier and the parity oracle the gate compares every
+# vector backend against.
+#
+# Since 2026-09-12 the shipped build is tiered by maintainer decision.
+# `scripts/backend_tier.sh` is the one place that maps a host or a tier name to
+# build flags, and `scripts/build/install.sh --backend auto` detects this host and
+# selects the best of:
+#
+#   avx512         x86-64-v4 + avx512vnni          reports `avx512-vnni`
+#   avx512-novnni  x86-64-v4                       reports `avx512`
+#   avx2           -C target-cpu=x86-64-v3          reports `avx2`
+#   scalar         this file's flags only           reports `scalar`
+#
+# `scripts/backend_tier.sh` is authoritative for the complete flags. The gate
+# compares available tiers on finite kernel and fixed-node search fixtures,
+# requiring exact output and reporting unavailable legs as skipped. A vector
+# binary is host specific and executes an illegal instruction on a CPU without those
+# features, so only `scalar` is portable to every host meeting the floor above.
+# Ask a binary what it holds with `janus --version`.
+#
+# IF YOU SET `RUSTFLAGS` IN THE ENVIRONMENT, THIS IS SILENTLY DISCARDED.
+# Cargo lets the environment variable REPLACE these flags rather than merge with
+# them, so any script exporting `RUSTFLAGS` must repeat `-C target-feature=+popcnt`
+# or it will produce a slower binary while appearing to test the shipped one.
+# Every tier in `scripts/backend_tier.sh` repeats it, and `scripts/check.sh`
+# asserts that they all do.
+#
+# Expressed as a `cfg` rather than a single triple so every x86_64 host gets it,
+# not only `x86_64-unknown-linux-gnu`.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-feature=+popcnt"]

@@ -1,0 +1,26 @@
+name: Feature request
+description: Suggest a UCI option, a supported network format, a platform, or another change.
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Janus accepts search and evaluation changes on measured strength only; see [strength testing](https://github.com/LenniAConrad/janus/blob/main/docs/STRENGTH_TESTING.md) for the evidence a change needs.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What you want to do
+      description: The task or situation, not only the feature. For example "use Janus as a sparring engine at a fixed strength in my GUI".
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What you propose
+      description: How Janus could support it. Mention what another engine or GUI does, if that is the model.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives you considered

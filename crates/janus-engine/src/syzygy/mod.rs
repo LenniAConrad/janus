@@ -1,17 +1,14 @@
 //! Safe, deterministic Syzygy endgame tablebase probing.
 //!
-//! The module reads the standard `.rtbw` (win/draw/loss) and `.rtbz`
-//! (distance-to-zeroing) tablebase files through bounded positional reads
-//! only: no memory mapping and no `unsafe` code anywhere. Table metadata is
-//! parsed once, lazily, into owned buffers with strict offset validation
-//! against the file length, and compressed data blocks are fetched through a
-//! per-worker deterministic least-recently-used `BlockCache`, so probing is
-//! reproducible byte for byte across runs and across workers.
+//! Bounded positional reads access standard WDL and DTZ files. Parsed
+//! headers, small whole-file buffers and on-demand disk ranges share one
+//! byte-budgeted LRU, backed by a bounded pool of open files. Cache eviction
+//! changes I/O work while each probe keeps the same decoded result.
 //!
 //! Layer map over the private submodules:
 //!
 //! - `file` - bounded positional file access (`BoundedFile`).
-//! - `cache` - deterministic per-worker block cache.
+//! - `cache` - shared byte-budgeted LRU.
 //! - `encode` - deterministic position-encoding tables built at init.
 //! - `material` - material keys, table naming, and the `Tablebases`
 //!   registry re-exported here.
@@ -21,9 +18,11 @@
 //!   capture/en-passant resolution search.
 //! - `root` - root-move DTZ ranking with a WDL fallback filter.
 //!
-//! The abstract file format follows the public Syzygy specification as
-//! implemented by the reference probers; this implementation is an
-//! independent safe-Rust translation of the format, not a source port.
+//! This safe-Rust implementation follows the Syzygy file format and uses
+//! Stockfish's prober as its structural reference. See ACKNOWLEDGEMENTS.md.
+
+// Production code in this file has no panicking unwrap or expect; tests keep theirs.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod cache;
 mod encode;
@@ -33,44 +32,69 @@ mod pairs;
 mod probe;
 mod root;
 mod table;
+// Test code asserts with unwrap and expect.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;
 
-pub use material::Tablebases;
+pub use material::{Tablebases, DEFAULT_CACHE_MIB};
 pub use probe::Prober;
 pub use root::RootFilter;
 
+use janus_core::Position;
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
 
-/// Bound on the number of pieces any supported table may hold.
+/// Used for bounding the number of pieces any supported table may hold.
 ///
 /// Syzygy tables exist up to seven men; every fixed-size piece array in this
 /// module is sized by this constant.
 pub(crate) const TB_PIECES: usize = 7;
+
+/// Checks for mate in a probed child, distinguishing it from other
+/// no-move positions at the DTZ and root draw boundaries.
+fn is_checkmate(position: &Position) -> bool {
+    position.in_check(position.side_to_move()) && !position.has_legal_move()
+}
 
 /// Error raised while opening, parsing, or decoding a tablebase file.
 ///
 /// A probe that encounters this error is reported as a failed probe; the
 /// search then continues without tablebase information, so corrupt or
 /// truncated files can never abort the engine.
+/// Fixed diagnostics borrow static text; generated diagnostics own their
+/// text and never borrow the rejected input or table file.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SyzygyError {
-    /// Used for carrying the single human-readable diagnostic line.
-    message: String,
+    /// Used for the static or owned diagnostic, written verbatim by [`fmt::Display`].
+    message: Cow<'static, str>,
+    /// Whether an unchanged table entry may load after resources recover.
+    retryable: bool,
 }
 
 impl SyzygyError {
-    /// Used for creating an error from owned or borrowed diagnostic text.
+    /// Used for retaining owned diagnostic text or borrowing static text without allocating.
     ///
     /// # Arguments
     ///
-    /// * `message` - human-readable description of the failure
+    /// * `message` - static text or an owned diagnostic, independent of input
     ///
     /// # Returns
     ///
-    /// A new error wrapping the message.
-    pub(crate) fn new(message: impl Into<String>) -> Self {
+    /// Error whose text remains valid after the rejected input is released.
+    pub(crate) fn new(message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             message: message.into(),
+            retryable: false,
+        }
+    }
+
+    /// Records an I/O or allocation failure that may clear before the next load.
+    pub(crate) fn retryable(message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            message: message.into(),
+            retryable: true,
         }
     }
 }
@@ -171,12 +195,11 @@ impl Wdl {
 
 /// Search-facing tablebase configuration installed on one alpha-beta worker.
 ///
-/// The registry is shared immutably between workers through the [`Arc`];
-/// every worker builds its own [`Prober`] around it so block caching stays
-/// worker-local and deterministic.
+/// Workers share the registry and cache through the [`Arc`]. Each worker
+/// owns its probe policy and hit accounting.
 #[derive(Clone)]
 pub struct SyzygyConfig {
-    /// Used for sharing the immutable table registry across workers.
+    /// Used for sharing the table registry and storage across workers.
     pub tables: Arc<Tablebases>,
     /// Used for capping the probed piece count (UCI `SyzygyProbeLimit`).
     pub probe_limit: u8,

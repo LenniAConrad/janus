@@ -301,3 +301,126 @@ impl Piece {
         }
     }
 }
+
+/// Unit tests for the color, kind, and piece index and character contracts.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Used for pinning the color index contract and the involution of
+    /// `opposite`.
+    #[test]
+    fn color_indices_and_opposites() {
+        assert_eq!(Color::White.index(), 0);
+        assert_eq!(Color::Black.index(), 1);
+        assert_eq!(Color::White.opposite(), Color::Black);
+        assert_eq!(Color::Black.opposite(), Color::White);
+        assert_eq!(Color::White.to_string(), "white");
+        assert_eq!(Color::Black.to_string(), "black");
+    }
+
+    /// Used for pinning the kind order, index, and the promotion code and
+    /// letter tables.
+    ///
+    /// Codes and letters are listed literally so swapping two entries in the
+    /// production mapping fails here.
+    #[test]
+    fn kind_order_and_promotion_tables() {
+        let names = [
+            PieceKind::Pawn,
+            PieceKind::Knight,
+            PieceKind::Bishop,
+            PieceKind::Rook,
+            PieceKind::Queen,
+            PieceKind::King,
+        ];
+        assert_eq!(PieceKind::ALL, names);
+        for (index, kind) in names.into_iter().enumerate() {
+            assert_eq!(kind.index(), index);
+        }
+        let promotions = [
+            (1_u8, PieceKind::Knight, 'n'),
+            (2, PieceKind::Bishop, 'b'),
+            (3, PieceKind::Rook, 'r'),
+            (4, PieceKind::Queen, 'q'),
+        ];
+        for (code, kind, letter) in promotions {
+            assert_eq!(PieceKind::from_promotion_code(code), Some(kind));
+            assert_eq!(kind.promotion_char(), Some(letter));
+            assert_eq!(PieceKind::from_promotion_char(letter), Some(kind));
+            assert_eq!(
+                PieceKind::from_promotion_char(letter.to_ascii_uppercase()),
+                Some(kind)
+            );
+        }
+        for code in [0_u8, 5, 6, 7, 8, 255] {
+            assert_eq!(PieceKind::from_promotion_code(code), None, "code {code}");
+        }
+        assert_eq!(PieceKind::Pawn.promotion_char(), None);
+        assert_eq!(PieceKind::King.promotion_char(), None);
+        for ch in ['p', 'k', 'P', 'K', 'x', ' ', 'é', '1'] {
+            assert_eq!(PieceKind::from_promotion_char(ch), None, "{ch:?}");
+        }
+    }
+
+    /// Used for proving `Piece::from_fen` over every possible `char` byte
+    /// value and the twelve accepted letters it maps to.
+    ///
+    /// The letter table is spelled out, so exchanging two letters in the
+    /// production `match` fails.
+    #[test]
+    fn fen_letters_map_to_the_expected_pieces() {
+        let letters = [
+            ('P', Color::White, PieceKind::Pawn),
+            ('N', Color::White, PieceKind::Knight),
+            ('B', Color::White, PieceKind::Bishop),
+            ('R', Color::White, PieceKind::Rook),
+            ('Q', Color::White, PieceKind::Queen),
+            ('K', Color::White, PieceKind::King),
+            ('p', Color::Black, PieceKind::Pawn),
+            ('n', Color::Black, PieceKind::Knight),
+            ('b', Color::Black, PieceKind::Bishop),
+            ('r', Color::Black, PieceKind::Rook),
+            ('q', Color::Black, PieceKind::Queen),
+            ('k', Color::Black, PieceKind::King),
+        ];
+        let mut accepted = 0;
+        for byte in 0..=u8::MAX {
+            let ch = char::from(byte);
+            let expected = letters
+                .iter()
+                .find(|(letter, _, _)| *letter == ch)
+                .map(|&(_, color, kind)| Piece::new(color, kind));
+            assert_eq!(Piece::from_fen(ch), expected, "byte {byte:#04x}");
+            accepted += usize::from(expected.is_some());
+        }
+        assert_eq!(accepted, 12);
+        for ch in ['é', '\u{ff30}', '😀'] {
+            assert_eq!(Piece::from_fen(ch), None, "{ch:?}");
+        }
+        for (letter, color, kind) in letters {
+            assert_eq!(Piece::new(color, kind).fen(), letter);
+        }
+    }
+
+    /// Used for proving the twelve piece indices are a bijection onto
+    /// `0..12` in white-then-black, pawn-through-king order.
+    #[test]
+    fn piece_index_is_a_bijection_onto_twelve_slots() {
+        let mut seen = [false; 12];
+        for (color_index, color) in [Color::White, Color::Black].into_iter().enumerate() {
+            for kind in PieceKind::ALL {
+                let piece = Piece::new(color, kind);
+                assert_eq!(piece.index(), color_index * 6 + kind.index());
+                assert!(!seen[piece.index()], "{piece:?} reuses a slot");
+                seen[piece.index()] = true;
+                let index = u8::try_from(piece.index()).unwrap();
+                assert_eq!(Piece::from_index(index), Some(piece));
+            }
+        }
+        assert!(seen.iter().all(|&slot| slot));
+        for index in 12..=u8::MAX {
+            assert_eq!(Piece::from_index(index), None, "index {index}");
+        }
+    }
+}

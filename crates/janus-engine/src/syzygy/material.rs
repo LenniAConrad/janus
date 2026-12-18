@@ -5,20 +5,27 @@
 //! every canonical material configuration of three to seven men, checks the
 //! configured directories for the corresponding `.rtbw` (and `.rtbz`) file,
 //! and records the ones that exist. Table metadata is parsed lazily on
-//! first probe through [`std::sync::OnceLock`], so a large set costs no
-//! parsing until its tables are actually reached.
+//! first probe and retained in the shared byte-budgeted cache.
 
+// Table probing must not panic: failures are `Err`, indexing and slicing are
+// checked. Tests keep their unwraps.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
+)]
+
+use super::cache::LruCache;
 use super::encode::EncodeTables;
-use super::file::BoundedFile;
-use super::table::{load_table, LoadedTable, TableKind, TableMeta};
+use super::file::{BoundedFile, HandlePool};
+use super::table::{load_table, LoadedTable, TableKind, TableMeta, DTZ_MAGIC, WDL_MAGIC};
 use super::SyzygyError;
 use janus_core::{Color, Piece, PieceKind, Position};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Maximum number of distinct directories admitted from one tablebase path
-/// list.
+/// Used for the maximum number of distinct directories admitted from one tablebase path list.
 ///
 /// Ordinary installations use one or a few roots. This generous ceiling
 /// keeps discovery bounded because every admitted root is checked against
@@ -78,6 +85,23 @@ pub(crate) fn side_lists_key(white: &[PieceKind], black: &[PieceKind]) -> u64 {
     key
 }
 
+/// Summarizes one stored piece sequence, including both kings. The Syzygy
+/// codes put the one-based kind in the low three bits and black in bit 3.
+/// An undefined kind has no material key.
+pub(super) fn table_pieces_key(pieces: &[u8]) -> Option<u64> {
+    let mut key = 0;
+    for &piece in pieces {
+        let kind = *PieceKind::ALL.get(usize::from((piece & 7).checked_sub(1)?))?;
+        let color = if piece & 8 == 0 {
+            Color::White
+        } else {
+            Color::Black
+        };
+        key += 1 << nibble_shift(color, kind);
+    }
+    Some(key)
+}
+
 /// Used for locating a piece class's nibble inside the material key.
 ///
 /// # Arguments
@@ -89,7 +113,8 @@ pub(crate) fn side_lists_key(white: &[PieceKind], black: &[PieceKind]) -> u64 {
 ///
 /// Bit shift of the class's four-bit counter.
 fn nibble_shift(color: Color, kind: PieceKind) -> u64 {
-    u64::try_from((color.index() * 6 + kind.index()) * 4).expect("class index fits u64")
+    // The class index is below twelve, so the shift is below 48.
+    ((color.index() * 6 + kind.index()) * 4) as u64
 }
 
 /// Used for rendering one side's pieces as table-name letters.
@@ -135,8 +160,7 @@ fn strength(kind: PieceKind) -> u8 {
     }
 }
 
-/// Used for enumerating every canonical material configuration up to seven
-/// men.
+/// Used for enumerating every canonical material configuration up to seven men.
 ///
 /// Each configuration pairs the two sides' non-king piece multisets, both
 /// sorted by descending strength. The pair is canonical when the first side
@@ -145,8 +169,8 @@ fn strength(kind: PieceKind) -> u8 {
 ///
 /// # Returns
 ///
-/// Deterministically ordered list of canonical `(first, second)` piece
-/// lists.
+/// Owned `(first, second)` piece lists in stable multiset traversal order;
+/// callers may consume each canonical pair independently.
 pub(crate) fn canonical_material_sets() -> Vec<(Vec<PieceKind>, Vec<PieceKind>)> {
     let kinds = [
         PieceKind::Queen,
@@ -162,9 +186,10 @@ pub(crate) fn canonical_material_sets() -> Vec<(Vec<PieceKind>, Vec<PieceKind>)>
         let mut next = Vec::new();
         for prefix in &frontier {
             let start = prefix.last().map_or(0, |last| {
-                kinds.iter().position(|k| k == last).expect("known")
+                // Every prefix element is drawn from `kinds`, so the lookup hits.
+                kinds.iter().position(|k| k == last).unwrap_or(0)
             });
-            for kind in &kinds[start..] {
+            for kind in kinds.iter().skip(start) {
                 let mut extended = prefix.clone();
                 extended.push(*kind);
                 next.push(extended);
@@ -181,12 +206,12 @@ pub(crate) fn canonical_material_sets() -> Vec<(Vec<PieceKind>, Vec<PieceKind>)>
             if men == 0 || men > 5 {
                 continue;
             }
-            let first_ranks: Vec<u8> = first.iter().map(|kind| strength(*kind)).collect();
-            let second_ranks: Vec<u8> = second.iter().map(|kind| strength(*kind)).collect();
+            let first_ranks = first.iter().map(|kind| strength(*kind));
+            let second_ranks = second.iter().map(|kind| strength(*kind));
             let canonical = match first.len().cmp(&second.len()) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Less => false,
-                std::cmp::Ordering::Equal => first_ranks >= second_ranks,
+                std::cmp::Ordering::Equal => first_ranks.ge(second_ranks),
             };
             if canonical {
                 sets.push((first.clone(), second.clone()));
@@ -202,7 +227,10 @@ pub(crate) fn canonical_material_sets() -> Vec<(Vec<PieceKind>, Vec<PieceKind>)>
 /// tables assembled by unit tests without touching the filesystem.
 pub(crate) enum TableSource {
     /// Used for on-disk `.rtbw`/`.rtbz` files.
-    Path(PathBuf),
+    Path(Arc<Path>),
+    /// Used for synthetic in-memory tables in tests.
+    #[cfg(test)]
+    Memory(Vec<u8>),
 }
 
 impl TableSource {
@@ -215,89 +243,325 @@ impl TableSource {
     /// # Errors
     ///
     /// Returns [`super::SyzygyError`] when a disk source cannot be opened.
-    fn open(&self) -> Result<BoundedFile, super::SyzygyError> {
+    fn open(&self, id: u32, storage: &Storage) -> Result<BoundedFile, SyzygyError> {
         match self {
-            Self::Path(path) => BoundedFile::open(path),
+            Self::Path(path) => {
+                let buffer_limit = storage.cache().budget() / 16;
+                BoundedFile::open(path, id, &storage.handles, buffer_limit)
+            }
+            #[cfg(test)]
+            Self::Memory(bytes) => Ok(BoundedFile::from_bytes(bytes.clone())),
         }
+    }
+}
+
+/// Delivery state of a diagnostic for one physical table.
+#[derive(Default)]
+enum LoadNotice {
+    /// The file has never failed a load.
+    #[default]
+    Unseen,
+    /// A diagnostic is waiting for the protocol coordinator.
+    Pending(String),
+    /// The coordinator has already received this file's diagnostic.
+    Reported,
+}
+
+impl LoadNotice {
+    fn record(&mut self, source: &TableSource, operation: &str, error: &SyzygyError) {
+        if matches!(self, Self::Unseen) {
+            let message = match source {
+                TableSource::Path(path) => {
+                    format!("{operation} failed: {}: {error}", path.display())
+                }
+                #[cfg(test)]
+                TableSource::Memory(_) => format!("{operation} failed: table fixture: {error}"),
+            };
+            *self = Self::Pending(message);
+        }
+    }
+
+    fn take(&mut self) -> Option<String> {
+        let Self::Pending(message) = self else {
+            return None;
+        };
+        let message = std::mem::take(message);
+        *self = Self::Reported;
+        Some(message)
+    }
+}
+
+/// A registry retries a transient load at most twice after the original failure.
+const MAX_LOAD_ATTEMPTS: u8 = 3;
+
+struct FailedLoad {
+    error: SyzygyError,
+    generation: u64,
+    attempts: u8,
+}
+
+#[derive(Default)]
+struct LoadState {
+    failure: Option<FailedLoad>,
+    load_notice: LoadNotice,
+    probe_notice: LoadNotice,
+}
+
+/// One physical file. Its lock serializes header loads across workers.
+/// Successful probes acquire their cached table without taking this lock.
+struct LazyTable {
+    source: TableSource,
+    state: Mutex<LoadState>,
+}
+
+impl LazyTable {
+    fn new(source: TableSource) -> Self {
+        Self {
+            source,
+            state: Mutex::default(),
+        }
+    }
+
+    /// A retryable failure permits another attempt in a later search.
+    fn load(
+        &self,
+        id: u32,
+        kind: TableKind,
+        meta: TableMeta,
+        tables: &Tablebases,
+    ) -> Result<Arc<LoadedTable>, SyzygyError> {
+        let storage = &tables.storage;
+        if let Some(loaded) = storage.table(id) {
+            return Ok(loaded);
+        }
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(loaded) = storage.table(id) {
+            return Ok(loaded);
+        }
+        let generation = tables.generation.load(Ordering::Relaxed);
+        let mut attempts = 0;
+        if let Some(failure) = &state.failure {
+            if !failure.error.retryable
+                || failure.attempts >= MAX_LOAD_ATTEMPTS
+                || failure.generation == generation
+            {
+                return Err(failure.error.clone());
+            }
+            attempts = failure.attempts;
+        }
+        let result = self
+            .source
+            .open(id, storage)
+            .and_then(|file| load_table(file, kind, meta, &tables.encode));
+        match result {
+            Ok(loaded) => {
+                state.failure = None;
+                let bytes = loaded.cache_bytes() + CACHE_ENTRY_BYTES;
+                let loaded = Arc::new(loaded);
+                storage.cache().insert(
+                    CacheKey::Table(id),
+                    Cached::Table(Arc::clone(&loaded)),
+                    bytes,
+                );
+                Ok(loaded)
+            }
+            Err(error) => {
+                storage.handles.forget(id);
+                state.load_notice.record(&self.source, "load", &error);
+                state.failure = Some(FailedLoad {
+                    error: error.clone(),
+                    generation,
+                    attempts: attempts + 1,
+                });
+                Err(error)
+            }
+        }
+    }
+
+    fn take_notices(&self) -> [Option<String>; 2] {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        [state.load_notice.take(), state.probe_notice.take()]
     }
 }
 
 /// One registered material configuration and its lazily loaded tables.
 pub(crate) struct TableEntry {
-    /// Used for identifying the configuration with the first-named side as
-    /// white; the color-swapped key exists only in the registry's lookup
-    /// map.
-    pub key: u64,
-    /// Used for storing shared shape facts consumed by header parsing and
-    /// probing.
-    pub meta: TableMeta,
-    /// Used for assigning unique block-cache file identifiers: the WDL file
-    /// uses `2 * index` and the DTZ file `2 * index + 1`.
-    pub index: u32,
-    /// Used for locating the WDL file bytes.
-    wdl_source: TableSource,
-    /// Used for locating the DTZ file bytes, when the file exists.
-    dtz_source: Option<TableSource>,
-    /// Used for caching the parsed WDL metadata; `None` inside marks a
-    /// failed parse so it is never retried.
-    wdl: OnceLock<Option<Arc<LoadedTable>>>,
-    /// Used for caching the parsed DTZ metadata.
-    dtz: OnceLock<Option<Arc<LoadedTable>>>,
+    /// Used for storing shared shape facts consumed by header parsing and probing.
+    pub(crate) meta: TableMeta,
+    /// The WDL block-cache identifier is `2 * index`, and DTZ uses the next slot.
+    pub(crate) index: u32,
+    /// Registered WDL source and its load state.
+    wdl: LazyTable,
+    /// Registered DTZ source and its load state, when discovery found a file.
+    dtz: Option<LazyTable>,
 }
 
 impl TableEntry {
-    /// Used for retrieving the lazily parsed WDL table.
-    ///
-    /// # Arguments
-    ///
-    /// * `encode` - shared encoding tables needed by header parsing
-    ///
-    /// # Returns
-    ///
-    /// The loaded table, or `None` when parsing failed.
-    pub fn wdl_table(&self, encode: &EncodeTables) -> Option<&Arc<LoadedTable>> {
-        self.wdl
-            .get_or_init(|| {
-                self.wdl_source
-                    .open()
-                    .and_then(|file| load_table(file, TableKind::Wdl, self.meta, encode))
-                    .ok()
-                    .map(Arc::new)
-            })
-            .as_ref()
+    /// Records a failure after successful header loading against the file probed.
+    pub(super) fn record_probe_error(&self, kind: TableKind, error: &SyzygyError) {
+        let slot = match kind {
+            TableKind::Wdl => Some(&self.wdl),
+            TableKind::Dtz => self.dtz.as_ref(),
+        };
+        if let Some(slot) = slot {
+            let mut state = slot.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.probe_notice.record(&slot.source, "probe", error);
+        }
     }
 
-    /// Used for retrieving the lazily parsed DTZ table.
+    /// Leases the parsed WDL file from the shared entry.
     ///
-    /// # Arguments
+    /// # Errors
     ///
-    /// * `encode` - shared encoding tables needed by header parsing
+    /// Returns the underlying error if the file cannot be loaded.
+    pub(crate) fn wdl_table(&self, tables: &Tablebases) -> Result<Arc<LoadedTable>, SyzygyError> {
+        self.wdl
+            .load(self.index * 2, TableKind::Wdl, self.meta, tables)
+    }
+
+    /// Leases the parsed DTZ file from the shared entry.
     ///
-    /// # Returns
+    /// # Errors
     ///
-    /// The loaded table, or `None` when the file is absent or failed to
-    /// parse.
-    pub fn dtz_table(&self, encode: &EncodeTables) -> Option<&Arc<LoadedTable>> {
+    /// Returns an error when DTZ was absent at discovery or could not load.
+    pub(crate) fn dtz_table(&self, tables: &Tablebases) -> Result<Arc<LoadedTable>, SyzygyError> {
         self.dtz
-            .get_or_init(|| {
-                self.dtz_source.as_ref().and_then(|source| {
-                    source
-                        .open()
-                        .and_then(|file| load_table(file, TableKind::Dtz, self.meta, encode))
-                        .ok()
-                        .map(Arc::new)
-                })
-            })
             .as_ref()
+            .ok_or_else(|| SyzygyError::new("no registered DTZ file for this material"))?
+            .load(self.index * 2 + 1, TableKind::Dtz, self.meta, tables)
     }
 }
 
-/// Immutable registry of every discovered tablebase file.
+/// Default aggregate budget for table buffers, parsed metadata and cached ranges.
+pub const DEFAULT_CACHE_MIB: usize = 64;
+
+/// Small random index reads usually share a page during the block walk.
+const INDEX_PAGE_BYTES: usize = 4096;
+
+/// Account for the shared allocation, recency slot and lookup index even
+/// when a valid compressed block holds only a few bytes.
+const CACHE_ENTRY_BYTES: usize = 256;
+
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+enum CacheKey {
+    Table(u32),
+    Range {
+        file: u32,
+        start: u64,
+        length: usize,
+    },
+}
+
+enum Cached {
+    Table(Arc<LoadedTable>),
+    Range(Arc<[u8]>),
+}
+
+/// Shared cache and handle pool. Cache mutexes protect lookup and recency
+/// only. File I/O and decoding run after the guard has been released.
+pub(super) struct Storage {
+    cache: Mutex<LruCache<CacheKey, Cached>>,
+    handles: Arc<HandlePool>,
+}
+
+impl Storage {
+    fn cache(&self) -> MutexGuard<'_, LruCache<CacheKey, Cached>> {
+        self.cache.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn table(&self, file: u32) -> Option<Arc<LoadedTable>> {
+        let mut cache = self.cache();
+        match cache.get(CacheKey::Table(file))? {
+            Cached::Table(table) => Some(Arc::clone(table)),
+            Cached::Range(_) => None,
+        }
+    }
+
+    pub(super) fn range(
+        &self,
+        file: &BoundedFile,
+        id: u32,
+        start: u64,
+        length: usize,
+    ) -> Result<Arc<[u8]>, SyzygyError> {
+        let key = CacheKey::Range {
+            file: id,
+            start,
+            length,
+        };
+        if let Some(Cached::Range(bytes)) = self.cache().get(key) {
+            return Ok(Arc::clone(bytes));
+        }
+        let bytes: Arc<[u8]> = file.read_vec_at(start, length)?.into();
+        self.cache().insert(
+            key,
+            Cached::Range(Arc::clone(&bytes)),
+            bytes.len() + CACHE_ENTRY_BYTES,
+        );
+        Ok(bytes)
+    }
+
+    /// Copies a short entry, including one that straddles two cache pages.
+    pub(super) fn read_index(
+        &self,
+        file: &BoundedFile,
+        id: u32,
+        mut offset: u64,
+        mut dest: &mut [u8],
+    ) -> Result<(), SyzygyError> {
+        if let Some(bytes) = file.memory_slice(offset, dest.len()) {
+            dest.copy_from_slice(bytes);
+            return Ok(());
+        }
+        while !dest.is_empty() {
+            let page_size = INDEX_PAGE_BYTES as u64;
+            let page = offset / page_size * page_size;
+            let length = usize::try_from(file.byte_len().saturating_sub(page))
+                .unwrap_or(usize::MAX)
+                .min(INDEX_PAGE_BYTES);
+            // The difference is bounded by INDEX_PAGE_BYTES on every target.
+            let start = usize::try_from(offset - page)
+                .map_err(|_| SyzygyError::new("index offset exceeds address space"))?;
+            let available = length.saturating_sub(start).min(dest.len());
+            if available == 0 {
+                return Err(SyzygyError::new("index read outside table"));
+            }
+            let (chunk, rest) = dest.split_at_mut(available);
+            let key = CacheKey::Range {
+                file: id,
+                start: page,
+                length,
+            };
+            let copy = |bytes: &[u8], chunk: &mut [u8]| {
+                let source = bytes
+                    .get(start..start + available)
+                    .ok_or_else(|| SyzygyError::new("index read outside page"))?;
+                chunk.copy_from_slice(source);
+                Ok(())
+            };
+            let mut cache = self.cache();
+            if let Some(Cached::Range(bytes)) = cache.get(key) {
+                copy(bytes, chunk)?;
+            } else {
+                drop(cache);
+                copy(&self.range(file, id, page, length)?, chunk)?;
+            }
+            dest = rest;
+            offset += available as u64;
+        }
+        Ok(())
+    }
+}
+
+/// Registry and shared storage of every discovered tablebase file.
 ///
-/// Built once from the UCI `SyzygyPath` value and shared read-only across
-/// all search workers; per-worker probing state lives in
-/// [`super::Prober`].
+/// Built from the UCI `SyzygyPath` value and shared across search workers.
+/// Probe accounting and limits belong to each [`super::Prober`].
 pub struct Tablebases {
+    /// Shared by all workers. The per-file mutex protects the retry decision;
+    /// the generation only distinguishes searches and publishes no other data.
+    generation: AtomicU64,
+    pub(super) storage: Storage,
     /// Used for sharing the deterministic position-encoding tables.
     pub(crate) encode: EncodeTables,
     /// Used for owning every registered material configuration.
@@ -319,7 +583,10 @@ impl Tablebases {
     /// Unix, `;` on Windows). Every canonical material configuration up to
     /// seven men is checked; a configuration is registered when its `.rtbw`
     /// file exists in any directory, and its `.rtbz` file is recorded when
-    /// present. Files are only stat-checked here; parsing is lazy.
+    /// present. Discovery checks regular-file metadata and magic in each
+    /// directory and takes the first file that passes both; full parsing is
+    /// lazy. Missing candidates reuse scan-local path storage; each found
+    /// file receives its own path, transferred to the registry when accepted.
     ///
     /// # Arguments
     ///
@@ -337,20 +604,33 @@ impl Tablebases {
     /// cannot be reserved.
     pub fn new(paths: &str) -> Result<Self, SyzygyError> {
         let directories = syzygy_directories(paths)?;
-        let mut tablebases = Self {
-            encode: EncodeTables::new(),
-            entries: Vec::new(),
-            by_key: HashMap::new(),
-            max_cardinality: 0,
-            wdl_files: 0,
-            dtz_files: 0,
-        };
+        let mut tablebases = Self::empty();
+        let mut candidate = PathBuf::new();
         for (first, second) in canonical_material_sets() {
             let code = format!("{}v{}", side_code(&first), side_code(&second));
-            let Some(wdl_path) = find_in(&directories, &format!("{code}.rtbw"))? else {
+            // Counted only if the prober would accept it. Matching by name
+            // alone reported four kilobytes of random bytes named `KQvK.rtbw`
+            // as "found 1 WDL file (up to 3-man)", which tells an operator
+            // tablebases are active when every probe will silently fail
+            // (`FIX-20260914-653`). This cannot reject a usable file: the
+            // prober checks the same magic before reading anything else.
+            // The magic is checked per directory, so a wrong-magic file in
+            // an earlier directory does not hide a table in a later one.
+            let Some(wdl_path) = find_in(
+                &directories,
+                &format!("{code}.rtbw"),
+                WDL_MAGIC,
+                &mut candidate,
+            )?
+            else {
                 continue;
             };
-            let dtz_path = find_in(&directories, &format!("{code}.rtbz"))?;
+            let dtz_path = find_in(
+                &directories,
+                &format!("{code}.rtbz"),
+                DTZ_MAGIC,
+                &mut candidate,
+            )?;
             tablebases.wdl_files += 1;
             if dtz_path.is_some() {
                 tablebases.dtz_files += 1;
@@ -358,8 +638,8 @@ impl Tablebases {
             tablebases.register(
                 &first,
                 &second,
-                TableSource::Path(wdl_path),
-                dtz_path.map(TableSource::Path),
+                TableSource::Path(wdl_path.into()),
+                dtz_path.map(|path| TableSource::Path(path.into())),
             );
         }
         Ok(tablebases)
@@ -383,20 +663,17 @@ impl Tablebases {
         wdl_source: TableSource,
         dtz_source: Option<TableSource>,
     ) {
-        let key = side_lists_key(first, second);
-        let key2 = side_lists_key(second, first);
         let meta = TableMeta::from_sides(first, second);
+        let [key, key2] = meta.material_keys;
         self.max_cardinality = self.max_cardinality.max(usize::from(meta.piece_count));
-        let index = u32::try_from(self.entries.len()).expect("bounded table count");
+        // The registry holds a few hundred tables; saturate rather than panic.
+        let index = u32::try_from(self.entries.len()).unwrap_or(u32::MAX);
         let entry_index = self.entries.len();
         self.entries.push(TableEntry {
-            key,
             meta,
             index,
-            wdl_source,
-            dtz_source,
-            wdl: OnceLock::new(),
-            dtz: OnceLock::new(),
+            wdl: LazyTable::new(wdl_source),
+            dtz: dtz_source.map(LazyTable::new),
         });
         self.by_key.insert(key, entry_index);
         self.by_key.insert(key2, entry_index);
@@ -412,7 +689,40 @@ impl Tablebases {
     ///
     /// The matching entry, or `None` when no table covers the material.
     pub(crate) fn entry_for(&self, key: u64) -> Option<&TableEntry> {
-        self.by_key.get(&key).map(|index| &self.entries[*index])
+        self.by_key
+            .get(&key)
+            .and_then(|index| self.entries.get(*index))
+    }
+
+    /// Sets the aggregate resident cache budget in bytes.
+    ///
+    /// Shrinking evicts the least recently used entries immediately. Active
+    /// probes may finish using their leases. A budget of zero disables
+    /// retention. Callers can change the budget without clearing search state.
+    pub fn set_cache_bytes(&self, bytes: usize) {
+        self.storage.cache().resize(bytes);
+    }
+
+    /// Allows another attempt on tables with a transient load failure. The
+    /// search coordinator calls this once before workers probe for a new search.
+    pub(crate) fn begin_search(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_attempts(&self) -> usize {
+        self.storage.handles.open_attempts()
+    }
+
+    /// Drains diagnostics in registry order, WDL before DTZ. Each physical
+    /// file reports its first load failure and its first probe failure once.
+    pub fn take_load_warnings(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .flat_map(|entry| std::iter::once(&entry.wdl).chain(entry.dtz.iter()))
+            .flat_map(LazyTable::take_notices)
+            .flatten()
+            .collect()
     }
 
     /// Used for reporting the largest man count with a WDL file present.
@@ -444,6 +754,29 @@ impl Tablebases {
     #[must_use]
     pub fn dtz_file_count(&self) -> usize {
         self.dtz_files
+    }
+
+    /// Used for building an empty registry around fresh encode tables: the
+    /// starting point of [`Self::new`], and of synthetic tests that register
+    /// in-memory tables explicitly.
+    ///
+    /// # Returns
+    ///
+    /// A registry with no entries and zero cardinality.
+    pub(crate) fn empty() -> Self {
+        Self {
+            generation: AtomicU64::default(),
+            storage: Storage {
+                cache: Mutex::new(LruCache::new(DEFAULT_CACHE_MIB * 1024 * 1024)),
+                handles: Arc::new(HandlePool::default()),
+            },
+            encode: EncodeTables::new(),
+            entries: Vec::new(),
+            by_key: HashMap::new(),
+            max_cardinality: 0,
+            wdl_files: 0,
+            dtz_files: 0,
+        }
     }
 }
 
@@ -488,25 +821,58 @@ pub(crate) fn syzygy_directories(paths: &str) -> Result<Vec<&Path>, SyzygyError>
     Ok(directories)
 }
 
-/// Used for locating one file name inside the configured directories.
+/// Used for reporting whether a file begins with a table family's magic.
+///
+/// A read failure, a path that does not name a regular file (a FIFO there
+/// would otherwise block the open), or a short file reads as "not this
+/// family", which is the same answer the prober reaches and one step earlier.
+///
+/// # Arguments
+///
+/// * `path` - candidate table file
+/// * `magic` - the four bytes the family must begin with
+///
+/// # Returns
+///
+/// `true` only when the first four bytes match.
+fn has_magic(path: &Path, magic: [u8; 4]) -> bool {
+    let mut prefix = [0_u8; 4];
+    crate::regular_file::open_regular_file(path)
+        .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut prefix))
+        .is_ok()
+        && prefix == magic
+}
+
+/// Used for locating one table file inside the configured directories.
 ///
 /// Directories are checked in configuration order and the first match
-/// wins, keeping discovery deterministic.
+/// wins, keeping discovery deterministic. A file of the right name without
+/// the family's magic is not a match: discovery goes on to the next
+/// directory, so it cannot hide a usable table of the same name there.
 ///
 /// # Arguments
 ///
 /// * `directories` - configured search directories in order
 /// * `name` - bare file name to look for
+/// * `magic` - the four bytes a matching file must begin with
+/// * `candidate` - scan-local scratch, cleared before each candidate; storage
+///   transfers to the returned path on a hit and stays reusable on a miss
 ///
 /// # Returns
 ///
-/// Full path of the first existing match, or `None`.
+/// Full path of the first candidate that is an existing regular file
+/// (symlinks followed) beginning with `magic`, or `None`.
 ///
 /// # Errors
 ///
 /// Returns [`SyzygyError`] when a complete candidate path cannot be
 /// represented or reserved.
-fn find_in(directories: &[&Path], name: &str) -> Result<Option<PathBuf>, SyzygyError> {
+fn find_in(
+    directories: &[&Path],
+    name: &str,
+    magic: [u8; 4],
+    candidate: &mut PathBuf,
+) -> Result<Option<PathBuf>, SyzygyError> {
     for directory in directories {
         let capacity = directory
             .as_os_str()
@@ -514,15 +880,89 @@ fn find_in(directories: &[&Path], name: &str) -> Result<Option<PathBuf>, SyzygyE
             .checked_add(name.len())
             .and_then(|length| length.checked_add(2))
             .ok_or_else(|| SyzygyError::new("Syzygy candidate path length overflows"))?;
-        let mut candidate = PathBuf::new();
+        candidate.clear();
         candidate
             .try_reserve_exact(capacity)
             .map_err(|error| SyzygyError::new(format!("reserve Syzygy candidate path: {error}")))?;
         candidate.push(directory);
         candidate.push(name);
-        if candidate.is_file() {
-            return Ok(Some(candidate));
+        if candidate.is_file() && has_magic(candidate.as_path(), magic) {
+            return Ok(Some(std::mem::take(candidate)));
         }
     }
     Ok(None)
+}
+
+/// Exercises disk reads beyond the pool limit while a parsed table and page
+/// compete for capacity in the same cache.
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)] // Assertions and fixture setup.
+fn storage_evicts_tables_and_pages_and_limits_open_files() {
+    use super::file::{FILE_POOL_LIMIT, FULL_BUFFER_LIMIT};
+
+    let directory = std::env::temp_dir().join(format!("janus-table-pool-{}", std::process::id()));
+    std::fs::create_dir(&directory).unwrap();
+    let names: Vec<_> = (0..=FILE_POOL_LIMIT)
+        .map(|id| directory.join(id.to_string()))
+        .collect();
+    for (id, path) in (0_u8..).zip(&names) {
+        let bytes: Vec<_> = (0..8).map(|offset| id + offset).collect();
+        std::fs::write(path, bytes).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(FULL_BUFFER_LIMIT + 16)
+            .unwrap();
+    }
+
+    let mut tables = Tablebases::empty();
+    let mut wdl = WDL_MAGIC.to_vec();
+    wdl.extend_from_slice(&[1, 0, 0x55, 0x66, 0xee, 0, 0x80, 4, 0x80, 0, 0, 0]);
+    tables.register(&[PieceKind::Queen], &[], TableSource::Memory(wdl), None);
+    let entry = &tables.entries[0];
+    let table = entry.wdl_table(&tables).unwrap();
+    let budget = INDEX_PAGE_BYTES + CACHE_ENTRY_BYTES;
+    tables.set_cache_bytes(budget);
+
+    let first: Arc<Path> = names[0].clone().into();
+    let first_file = BoundedFile::open(&first, 1, &tables.storage.handles, 0).unwrap();
+    let mut bytes = [u8::MAX; 6];
+    tables
+        .storage
+        .read_index(&first_file, 1, INDEX_PAGE_BYTES as u64 - 2, &mut bytes)
+        .unwrap();
+    assert_eq!(bytes, [0; 6]);
+    assert!(tables.storage.table(0).is_none());
+    assert_eq!(table.pairs_for(0, 0).min_sym_len, 4);
+    let reloaded = entry.wdl_table(&tables).unwrap();
+    assert!(!Arc::ptr_eq(&table, &reloaded));
+    assert_eq!(
+        tables.storage.cache().used_bytes(),
+        reloaded.cache_bytes() + CACHE_ENTRY_BYTES
+    );
+
+    std::thread::scope(|scope| {
+        for (id, path) in (1_u32..).zip(&names) {
+            let pool = &tables.storage.handles;
+            let shared = &first_file;
+            scope.spawn(move || {
+                let path: Arc<Path> = path.clone().into();
+                let file = BoundedFile::open(&path, id, pool, 0).unwrap();
+                for offset in [3_u8, 0, 4, 1] {
+                    let mut bytes = [0; 4];
+                    file.read_exact_at(u64::from(offset), &mut bytes).unwrap();
+                    let start = u8::try_from(id - 1).unwrap() + offset;
+                    assert_eq!(bytes, [start, start + 1, start + 2, start + 3]);
+                    shared.read_exact_at(u64::from(offset), &mut bytes).unwrap();
+                    assert_eq!(bytes, [offset, offset + 1, offset + 2, offset + 3]);
+                    assert!(pool.open_count() <= FILE_POOL_LIMIT);
+                }
+            });
+        }
+    });
+    drop(first_file);
+    drop(tables);
+    std::fs::remove_dir_all(directory).unwrap();
 }

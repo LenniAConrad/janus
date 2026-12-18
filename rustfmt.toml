@@ -1,0 +1,3 @@
+# Editors and a bare `rustfmt file.rs` default to edition 2015 without this; `cargo fmt`
+# reads the edition from Cargo.toml. test_rustfmt_config.py keeps the two equal.
+edition = "2021"

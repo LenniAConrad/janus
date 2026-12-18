@@ -1,0 +1,16 @@
+# Perft counts for positions rich in the move types a generator gets wrong.
+# Collected from Stockfish 18 through its own `go perft` and confirmed
+# against Janus (TEST-20260914-644). Found by random self-play walks and
+# selected for the highest count of en-passant captures, castles, and
+# promotions available at depth three -- 74, 1273 and 12840 respectively,
+# against a frozen corpus whose richest row had none of them in quantity.
+# id	fen	depth1	depth2	depth3	depth4	depth5
+en_passant-1	3qk1nr/prp1p2p/B4pp1/3P1bb1/1p1P1PPP/2P2N2/PP6/R1BQK2R w KQk - 0 17	39	1181	44772	1389600	52505804
+en_passant-2	3qk1nr/prp1p2p/B4ppb/3P1bN1/1p1P1PPP/5N2/PPP5/R1BQK2R w KQk - 1 16	38	1012	39117	1085020	42259885
+en_passant-3	rnb1r3/ppqk4/4pb2/2p3p1/PPP1p1p1/3P3P/1Q2PP1R/R1BK1B2 b - - 3 31	38	1232	44139	1412182	49736744
+castles-4	1rbq2rb/1pB1k2p/4N2n/P5p1/5p2/n1PQ4/P2NPPPP/R3KB1R w KQ - 1 19	51	1617	73175	2448574	104931020
+castles-5	1rbq3r/1pB1k2p/4pb1n/p5p1/1P1N1p2/n1PQ4/P2NPPPP/R3KB1R w KQ - 0 17	48	1532	67662	2195559	92797779
+castles-6	r4bnr/2pb1k1p/ppnpqp2/1N1Pp1p1/2P1PBP1/7P/PP2NP2/1R1QK2R w K - 1 14	42	1404	57290	1893257	75416608
+promotions-7	rqb5/p2kr1b1/n3p3/1pp3B1/PPPPP3/R6P/1QK1P1p1/5B1R b - - 0 39	41	1615	63278	2330801	89581038
+promotions-8	r3nk1r/1P1pb2R/b1p2p2/8/2qQPPP1/R7/8/K2N2N1 w - - 1 43	56	2007	94608	3405317	153028104
+promotions-9	rqb5/pp1kr1b1/n3p3/2p3p1/PPPPP3/R6P/1QKBP1p1/5B1R b - - 0 38	39	1393	51932	1740785	63819767

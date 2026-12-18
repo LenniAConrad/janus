@@ -4,10 +4,12 @@ This directory contains the optional `janus-bt4-opencl` subprocess. It is a
 BT4-only OpenCL 1.2 accelerator, not a general GPU API and not a CUDA, HIP,
 SYCL, CNN, or NNUE backend. The safe Rust engine communicates with it through
 a bounded, versioned pipe protocol; there is no Rust FFI or vendor SDK crate.
+The reasoning for one isolated OpenCL worker is recorded in
+[docs/decisions/0001-opencl-backend.md](../../docs/decisions/0001-opencl-backend.md).
 
 ## Supported model contract
 
-The worker accepts only the bounded CRTK `BT4J` v2 architecture family matching
+The Rust loader accepts the bounded CRTK `BT4J` v2 architecture family matching
 the conversion of `BT4-1024x15x32h-swa-6147500-policytune-332.pb.gz`:
 `CLASSICAL_112` input, `PE_DENSE` embedding, 1024 channels, 15 encoder blocks,
 and 32 attention heads. The retained evidence used a 739,840,557-byte converted
@@ -34,13 +36,20 @@ The helper requires a C++17 compiler, Khronos OpenCL headers, an OpenCL loader,
 and a vendor ICD already installed on the host:
 
 ```text
+cargo build --release --locked -p janus-uci --features gpu
 bash native/opencl/build.sh
 ```
 
-The script writes `target/release/janus-bt4-opencl`. The engine discovers that
+The script writes the protocol-2 helper to `target/release/janus-bt4-opencl`.
+Janus streams validated execution weights to the helper at startup. The engine discovers that
 exact sibling path by default; an installation can instead set
-`JANUS_BT4_OPENCL_HELPER` to an exact helper path. Janus does not invoke a
-shell or search `PATH` for the worker.
+`JANUS_BT4_OPENCL_HELPER` to an absolute helper path. Empty and relative overrides
+are errors. Janus does not invoke a shell or search `PATH` for the worker.
+
+`build.sh` supports Linux only: it links with `-lOpenCL` and the source includes
+`CL/cl.h`. macOS links OpenCL as a framework and Windows needs an `OpenCL.lib`
+import library, so building the helper on either is unsupported and unverified,
+and no test builds it there. Without the helper, BT4 uses the CPU path.
 
 List the stable, memory-sorted device ordinals for a selection with:
 
@@ -85,5 +94,5 @@ driver versions, parity maxima, and latency retained.
 - Diagnostics and protocol frames are bounded; the helper owns no chess rules,
   search, UCI parsing, or time management.
 
-See `../../OPENCL_BACKEND_DECISION.md` for the dependency, maintenance, and
+See `../../docs/decisions/0001-opencl-backend.md` for the dependency, maintenance, and
 removal decision.

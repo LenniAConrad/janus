@@ -7,8 +7,23 @@
 //! rendezvous channel. A refusal executes the same task synchronously, keeping
 //! output ownership, scalar order, and completion semantics unchanged.
 
+// Production code in this file has no panicking unwrap or expect; tests keep theirs.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use std::sync::mpsc;
 use std::thread::{Builder, Scope};
+
+#[cfg(test)]
+std::thread_local! {
+    // Count attempts on the caller so concurrent tests cannot affect each other.
+    static SCOPED_SPAWN_ATTEMPTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Returns and resets the current thread's scoped spawn attempt count.
+#[cfg(test)]
+pub(crate) fn take_scoped_spawn_attempts() -> usize {
+    SCOPED_SPAWN_ATTEMPTS.with(|attempts| attempts.replace(0))
+}
 
 /// Used for starting one scoped task or executing it on the caller after a
 /// thread-admission failure.
@@ -32,6 +47,8 @@ pub(crate) fn spawn_scoped_or_run<'scope, 'env, F>(
     F: FnOnce() + Send + 'scope,
 {
     let (sender, receiver) = mpsc::sync_channel::<F>(0);
+    #[cfg(test)]
+    SCOPED_SPAWN_ATTEMPTS.with(|attempts| attempts.set(attempts.get() + 1));
     let spawned = Builder::new()
         .name(name.to_owned())
         .spawn_scoped(scope, move || {
@@ -46,5 +63,23 @@ pub(crate) fn spawn_scoped_or_run<'scope, 'env, F>(
             }
         }
         Err(_) => task(),
+    }
+}
+
+/// Unit tests for successful task transfer and borrowed-output ownership.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Used for verifying that an admitted task may mutate a borrowed caller
+    /// slice and is complete when the lexical scope exits.
+    #[test]
+    fn scoped_task_completes_with_borrowed_output() {
+        let mut output = [0_u32; 4];
+        std::thread::scope(|scope| {
+            spawn_scoped_or_run(scope, "janus-threading-test", || output.fill(7));
+        });
+        assert_eq!(output, [7; 4]);
     }
 }

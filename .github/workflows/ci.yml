@@ -1,0 +1,575 @@
+# Continuous integration for the public Janus tree.
+#
+# This file lives in the development repository as
+# release/public/.github/workflows/ci.yml and is exported to
+# .github/workflows/ci.yml, so it runs only on the public repository. Every
+# step is a command a contributor can run locally; see docs/BUILDING.md.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  # Intel's Software Development Emulator, for the jobs that need a CPU no
+  # runner has; pinned by version and SHA-256.
+  SDE_VERSION: 10.13.1-2026-07-28
+  SDE_URL: https://downloadmirror.intel.com/924984/sde-external-10.13.1-2026-07-28-lin.tar.xz
+  SDE_SHA256: 94e97d623fec54385686e1e7ba65ebc9941748c05ee451423948334892bf2b50
+
+jobs:
+  # Each job is bounded well above its usual run time, so a hung engine
+  # process fails its job instead of holding a runner for GitHub's
+  # six-hour default.
+  lint:
+    name: Format, Clippy and Rustdoc
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings -D missing-docs
+      - run: cargo doc --workspace --no-deps --document-private-items --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+
+  shell:
+    # Every shell script the tree ships, including the installer a user runs
+    # and the release build, at ShellCheck's default severity. ShellCheck is
+    # pinned by version and SHA-256 rather than taken from the runner image,
+    # whose version changes underneath. An exclusion is a `disable` directive
+    # next to the line it excuses, with the reason beside it.
+    name: ShellCheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SHELLCHECK_URL: https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.xz
+      SHELLCHECK_SHA256: 8c3be12b05d5c177a04c29e3c78ce89ac86f1595681cab149b65b97c4e227198
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Fetch and verify ShellCheck
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/shellcheck.tar.xz" "${SHELLCHECK_URL}"
+          echo "${SHELLCHECK_SHA256}  ${RUNNER_TEMP}/shellcheck.tar.xz" | sha256sum -c -
+          tar -xJf "${RUNNER_TEMP}/shellcheck.tar.xz" -C "${RUNNER_TEMP}"
+      - name: Every shell script passes ShellCheck
+        shell: bash
+        run: git ls-files -z '*.sh' | xargs -0 "${RUNNER_TEMP}/shellcheck-v0.11.0/shellcheck"
+
+  python:
+    # Every Python script the tree ships, the release packer and the UCI
+    # protocol checks among them, under the rules ruff.toml names: syntax
+    # errors, undefined names, unused imports and variables. Ruff is pinned by
+    # version and SHA-256 for the same reason as ShellCheck. An exclusion is a
+    # `# noqa: <code>` comment on the line it excuses, with the reason beside it.
+    name: Ruff
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      RUFF_URL: https://github.com/astral-sh/ruff/releases/download/0.17.0/ruff-x86_64-unknown-linux-gnu.tar.gz
+      RUFF_SHA256: c94fc1dc71f054d06d9f1149442dcb471516aa2b7d4b7e8124e05d082d4c91d3
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Fetch and verify Ruff
+        shell: bash
+        run: |
+          curl -fsSL --retry 3 -o "${RUNNER_TEMP}/ruff.tar.gz" "${RUFF_URL}"
+          echo "${RUFF_SHA256}  ${RUNNER_TEMP}/ruff.tar.gz" | sha256sum -c -
+          tar -xzf "${RUNNER_TEMP}/ruff.tar.gz" -C "${RUNNER_TEMP}"
+      - name: Every Python script passes Ruff
+        shell: bash
+        run: '"${RUNNER_TEMP}/ruff-x86_64-unknown-linux-gnu/ruff" check --no-cache scripts/ tools/'
+
+  python-tests:
+    # The unit tests of every script the tree ships (the release build, packer
+    # and smoke test, the installer and network fetcher, the UCI protocol
+    # checks) on the oldest Python the scripts support and the newest. Tests
+    # that need an engine binary skip and say so; the protocol job runs those
+    # scripts against a real build.
+    name: Python tests (${{ matrix.python }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.14"]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Every shipped script's unit tests pass
+        run: python -m unittest discover -s scripts -p 'test_*.py' -v
+
+  test:
+    name: Test and bench signature (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # x86-64 and ARM on Linux, Windows, and macOS on Apple silicon and Intel:
+        # the bench signature must be the same on every one.
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal --component clippy,rustfmt
+      - name: Test, and list in the job summary every test that did not run
+        shell: bash
+        # A test whose network, Syzygy set or fixture directory this checkout
+        # lacks passes after printing one `fixture skipped:` line; libtest
+        # names an ignored test with its reason. Both lists go to the job
+        # summary, so a green run says what it did not check. The step fails
+        # exactly when `cargo test` does.
+        run: |
+          set -euo pipefail
+          log="${RUNNER_TEMP}/cargo-test.log"
+          status=0
+          cargo test --workspace --locked 2>&1 | tee "${log}" || status=$?
+          # The distinct matches of one pattern, as a Markdown code block.
+          listing() {
+            { grep -E -o "$1" "${log}" || true; } | sort -u | sed 's/^/    /'
+          }
+          {
+            printf '## Tests that did not run (%s %s)\n\n' "${RUNNER_OS}" "${RUNNER_ARCH}"
+            printf 'Skipped for a missing fixture:\n\n'
+            listing 'fixture skipped: .*'
+            printf '\nIgnored:\n\n'
+            listing '^test .+ \.\.\. ignored.*'
+          } >> "${GITHUB_STEP_SUMMARY}"
+          exit "${status}"
+      - run: cargo build --release --locked -p janus-uci
+      - name: Version report
+        shell: bash
+        run: target/release/janus --version
+      - name: Bench signature and node total match oracle/golden/v1/bench-signature.txt
+        shell: bash
+        run: |
+          python=python3
+          if [[ "${RUNNER_OS}" == Windows ]]; then python=python; fi
+          "${python}" scripts/bench_signature.py --binary target/release/janus \
+            --key classical --key depth
+      - name: The install script builds, checks and installs the detected tier
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          if [[ "${RUNNER_OS}" == macOS ]]; then
+            bash install-macos.sh --prefix "${RUNNER_TEMP}/janus"
+          else
+            bash scripts/build/install.sh --prefix "${RUNNER_TEMP}/janus" --gpu-helper off
+          fi
+          "${RUNNER_TEMP}/janus/bin/janus" --version
+
+  msrv:
+    # `rust-version` in Cargo.toml is a promise to anyone building with an
+    # older compiler. The development gate runs this same command on the
+    # exported tree, and a test there fails if this version stops being the
+    # one Cargo.toml names. The AVX-512 tiers need the pinned toolchain.
+    name: Minimum supported Rust (1.75)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.75.0 --profile minimal
+      - run: cargo +1.75.0 check --workspace --all-targets --locked
+
+  syzygy:
+    name: Real Syzygy WDL, DTZ and root filtering (pinned subset)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - name: Authenticate every file before installing the real table subset
+        shell: bash
+        run: python3 scripts/fetch_syzygy_ci.py --destination "${RUNNER_TEMP}/syzygy"
+      - name: Check known theory and seeded WDL, DTZ and root-filter identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          export JANUS_SYZYGY_PATH="${RUNNER_TEMP}/syzygy"
+          log="${RUNNER_TEMP}/syzygy-tests.log"
+          cargo test --release --locked -p janus-engine --lib -- --ignored --exact --nocapture syzygy::tests::real_set_probes_match_known_endgame_theory syzygy::tests::real_ci::pinned_subset_wdl_dtz_and_root_filter 2>&1 | tee "${log}"
+          # libtest permits a misspelled exact filter to run zero tests.
+          grep -E '^test result: ok\. 2 passed; 0 failed;' "${log}"
+          if grep -F 'fixture skipped:' "${log}"; then exit 1; fi
+
+  perft:
+    # Move generation against the frozen perft counts, including the deep
+    # counts `cargo test` skips because a debug build takes minutes over
+    # them: hundreds of millions of leaves, about ten seconds in release. The
+    # development gate runs the same command on the exported tree.
+    name: Perft (release, every count)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - run: cargo test --release --locked -p janus-core --test perft_oracle -- --include-ignored
+      - run: cargo build --release --locked -p janus-uci
+      - name: Admit the checksum-pinned independent Stockfish 17 oracle
+        run: python3 scripts/fetch_perft_oracle.py --destination "${{ runner.temp }}/stockfish"
+      - name: Seeded differential perft (orthodox and Chess960)
+        shell: bash
+        run: |
+          python3 scripts/perft_differential.py --janus target/release/janus --stockfish "${RUNNER_TEMP}/stockfish" --positions 200 --depth 3 --seed 20261013
+          python3 scripts/perft_differential.py --janus target/release/janus --stockfish "${RUNNER_TEMP}/stockfish" --positions 200 --depth 3 --seed 20261013 --chess960
+
+  clock:
+    # A defect that loses on time shows up only against a real clock, and
+    # timing is what differs most between operating systems: every search
+    # answers from `go` to `bestmove` inside its clock, with one thread and
+    # with four. The network is 89 MB, so it is restored from the Actions
+    # cache and only downloaded on a miss; the fetch script re-checks the
+    # SHA-256 either way.
+    name: Clock safety (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-latest, python: python3, exe: ""}
+          - {os: macos-latest, python: python3, exe: ""}
+          - {os: windows-latest, python: python, exe: ".exe"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - run: cargo build --release --locked -p janus-uci
+      - name: Restore the network from the Actions cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/networks
+          key: nnue-fcf986aea78a22de420ec0f0d1f4cf5b2b8497896aa678ff1e1bee5922fab113
+      - name: Fetch and verify the network the check plays with
+        shell: bash
+        run: bash scripts/fetch_network.sh nn-fcf986aea78a.nnue "${RUNNER_TEMP}/networks"
+      - name: Every answer inside its clock
+        shell: bash
+        # Matrix values reach the shell as variables, never as expanded text.
+        env:
+          PYTHON: ${{ matrix.python }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          # A shared runner can stall a process for longer than a short clock
+          # allows, so a failed check runs once more. Both attempts stay in
+          # the log, a recovered failure is annotated, and the job fails only
+          # when the second attempt fails too.
+          status=0
+          for threads in 1 4; do
+            for attempt in 1 2; do
+              echo "::group::Threads=${threads}, attempt ${attempt}"
+              result=0
+              "${PYTHON}" scripts/uci_clock_safety.py \
+                --binary "target/release/janus${EXE}" \
+                --model "${RUNNER_TEMP}/networks/nn-fcf986aea78a.nnue" \
+                --threads "${threads}" --verbose || result=$?
+              echo "::endgroup::"
+              if ((result == 0)); then
+                break
+              fi
+              echo "::warning::clock safety failed with Threads=${threads} on attempt ${attempt}"
+              if ((attempt == 2)); then
+                status=1
+              fi
+            done
+          done
+          exit "${status}"
+      - name: Whole games driven the way lichess-bot drives an engine
+        shell: bash
+        env:
+          PYTHON: ${{ matrix.python }}
+          EXE: ${{ matrix.exe }}
+        run: |
+          # Pondering, `ponderhit` on a predicted reply, `stop` and a fresh
+          # `go` otherwise, every answer inside the game clock: the flow
+          # docs/LICHESS.md describes. Retried once, as above.
+          "${PYTHON}" scripts/uci_lichess_flow.py --binary "target/release/janus${EXE}" \
+            || { echo "::warning::lichess flow failed on attempt 1"; \
+                 "${PYTHON}" scripts/uci_lichess_flow.py --binary "target/release/janus${EXE}"; }
+
+  protocol:
+    # The UCI surface a GUI drives, against the release build, with the same
+    # commands the development gate runs. Whether an answer arrives in time is
+    # the clock job's question, on every operating system; these checks ask
+    # whether the answer is right, which does not depend on the runner, so
+    # one Linux runner carries them. The network comes from the same cache.
+    name: UCI protocol
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - run: cargo build --release --locked -p janus-uci
+      - name: Restore the network from the Actions cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/networks
+          key: nnue-fcf986aea78a22de420ec0f0d1f4cf5b2b8497896aa678ff1e1bee5922fab113
+      - name: Fetch and verify the network the checks play with
+        shell: bash
+        run: bash scripts/fetch_network.sh nn-fcf986aea78a.nnue "${RUNNER_TEMP}/networks"
+      - name: Handshake, options, bench signature and end of input
+        shell: bash
+        run: python3 scripts/uci_process_smoke.py target/release/janus
+      - name: Every deep line is long enough to give a ponder move
+        shell: bash
+        # Deep searches with one thread and with four, then four threads from
+        # depth 4 on, where a shared table once cut lines to one move.
+        run: |
+          python3 scripts/uci_pv_length.py --binary target/release/janus
+          python3 scripts/uci_pv_length.py --binary target/release/janus --threads 4 --min-depth 4
+      - name: Every reported line can be played to its end
+        shell: bash
+        # A second process replays each line; one thread, four sharing a
+        # table, and MCTS, whose lines come from its tree instead.
+        run: |
+          model="${RUNNER_TEMP}/networks/nn-fcf986aea78a.nnue"
+          python3 scripts/uci_pv_legality.py --binary target/release/janus --model "${model}"
+          python3 scripts/uci_pv_legality.py --binary target/release/janus --model "${model}" \
+            --threads 4
+          python3 scripts/uci_pv_legality.py --binary target/release/janus --model "${model}" \
+            --search MCTS
+      - name: Seeded fuzz session of well-formed and hostile commands
+        shell: bash
+        # The process must stay alive and answer `isready`, and every
+        # `bestmove` must be legal where it was asked. The seed is fixed so a
+        # failure reproduces locally with the same command.
+        run: |
+          python3 scripts/uci_fuzz.py --binary target/release/janus \
+            --model "${RUNNER_TEMP}/networks/nn-fcf986aea78a.nnue" \
+            --seed 20260917 --commands 250
+
+  simd:
+    # The NNUE SIMD backends are the tree's one use of `unsafe`, allowed on
+    # the condition that each reproduces the scalar backend exactly. Each
+    # vector tier runs the kernel tests and searches against the scalar build
+    # over the same fixed-node corpus. Any difference in depth, nodes, score,
+    # line or move fails. A tier this runner's CPU lacks runs under Intel's
+    # Software Development Emulator, pinned by version and SHA-256, so no tier
+    # is ever skipped; the job summary says which CPU ran it and how.
+    name: SIMD parity (${{ matrix.tier }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The emulated CPU is the oldest Intel core with every feature the
+          # tier's flags in scripts/backend_tier.sh name: x86-64-v3 (Haswell),
+          # x86-64-v4 (Skylake server), and x86-64-v4 with VNNI (Cascade
+          # Lake). A newer core would also admit instructions the tier's
+          # oldest CPUs lack.
+          - {tier: avx2, sde_cpu: hsw}
+          - {tier: avx512-novnni, sde_cpu: skx}
+          - {tier: avx512, sde_cpu: clx}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - name: Build the scalar reference and the tier
+        shell: bash
+        env:
+          TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          source scripts/backend_tier.sh
+          cargo build --release --locked -p janus-uci
+          RUSTFLAGS=$(janus_tier_rustflags "${TIER}")
+          export RUSTFLAGS CARGO_TARGET_DIR="target/${TIER}"
+          cargo build --release --locked -p janus-uci
+      - name: Restore the network from the Actions cache
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: ${{ runner.temp }}/networks
+          key: nnue-fcf986aea78a22de420ec0f0d1f4cf5b2b8497896aa678ff1e1bee5922fab113
+      - name: Fetch and verify the network the comparison searches with
+        shell: bash
+        run: bash scripts/fetch_network.sh nn-fcf986aea78a.nnue "${RUNNER_TEMP}/networks"
+      - name: The tier passes kernel tests and searches exactly like scalar
+        shell: bash
+        env:
+          TIER: ${{ matrix.tier }}
+          SDE_CPU: ${{ matrix.sde_cpu }}
+        run: |
+          set -euo pipefail
+          source scripts/backend_tier.sh
+          RUSTFLAGS=$(janus_tier_rustflags "${TIER}")
+          export RUSTFLAGS CARGO_TARGET_DIR="target/${TIER}"
+          vector="${PWD}/target/${TIER}/release/janus"
+          how=natively
+          test_runner=()
+          if ! janus_host_runs_tier "${TIER}"; then
+            archive="${RUNNER_TEMP}/sde.tar.xz"
+            curl -fsSL --retry 3 -o "${archive}" "${SDE_URL}"
+            echo "${SDE_SHA256}  ${archive}" | sha256sum --check --strict -
+            tar -xJf "${archive}" -C "${RUNNER_TEMP}"
+            sde="${RUNNER_TEMP}/sde-external-${SDE_VERSION}-lin/sde64"
+            # Cargo prepends this runner and its arguments to each test binary.
+            test_runner=(--config "target.x86_64-unknown-linux-gnu.runner=['${sde}', '-${SDE_CPU}', '--']")
+            # The comparison starts one executable, so the emulator and its
+            # CPU choice go into a wrapper that stands in for the binary.
+            wrapper="${RUNNER_TEMP}/janus-${TIER}"
+            printf '#!/bin/sh\nexec "%s" -%s -- "%s" "$@"\n' \
+              "${sde}" "${SDE_CPU}" "${vector}" > "${wrapper}"
+            chmod +x "${wrapper}"
+            vector="${wrapper}"
+            how="under Intel SDE ${SDE_VERSION} as -${SDE_CPU}"
+          fi
+          cpu=$({ grep -m 1 '^model name' /proc/cpuinfo || echo ': unknown'; } | cut -d: -f2-)
+          # Logged before anything can fail, so a red run still says how it ran.
+          echo "SIMD parity: ${TIER}, ${how}, on ${cpu# }"
+          janus_assert_tier_backend "${vector}" "${TIER}"
+          cargo "${test_runner[@]}" test --release --locked -p janus-simd
+          log="${RUNNER_TEMP}/parity.log"
+          python3 scripts/simd_search_parity.py target/release/janus "${vector}" \
+            --model "${RUNNER_TEMP}/networks/nn-fcf986aea78a.nnue" --timeout 1200 \
+            | tee "${log}"
+          # The model is named, so a missing one fails instead of skipping;
+          # anything but the OK line is a failure all the same.
+          grep -q '^simd_search_parity: OK ' "${log}"
+          {
+            printf '## SIMD parity: %s\n\n' "${TIER}"
+            printf 'Ran %s on %s.\n\n' "${how}" "${cpu# }"
+            sed 's/^/    /' "${log}"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  floor:
+    # The portable build promises to run on any x86-64 CPU with POPCNT, Intel
+    # Nehalem and AMD Barcelona on (.cargo/config.toml), and the avx2 tier on
+    # Haswell and later (scripts/backend_tier.sh). One newer instruction breaks
+    # that promise only on old CPUs no runner has, so the emulator plays them:
+    # each build's `bench` must print the golden signature on its floor CPU and
+    # must fault on the Intel core just below it, which also shows that the
+    # emulator checks the instruction set at all. The portable build that
+    # `cargo install --path` produces is held to the same floor, so the
+    # README's install command is shown to keep the checked-in flags.
+    name: CPU floor (portable on Nehalem, avx2 on Haswell)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - name: Build the portable build and the avx2 tier
+        shell: bash
+        run: |
+          set -euo pipefail
+          source scripts/backend_tier.sh
+          cargo build --release --locked -p janus-uci
+          RUSTFLAGS=$(janus_tier_rustflags avx2)
+          export RUSTFLAGS CARGO_TARGET_DIR=target/avx2
+          cargo build --release --locked -p janus-uci
+      - name: Install the portable build the way the README describes
+        shell: bash
+        # `cargo install` reads the checked-in configuration only for a local
+        # path; the floor check below shows the result still carries `popcnt`.
+        run: |
+          cargo install --locked --path crates/janus-uci --root target/cargo-install
+          target/cargo-install/bin/janus --version
+      - name: Fetch the pinned emulator
+        shell: bash
+        run: |
+          set -euo pipefail
+          archive="${RUNNER_TEMP}/sde.tar.xz"
+          curl -fsSL --retry 3 -o "${archive}" "${SDE_URL}"
+          echo "${SDE_SHA256}  ${archive}" | sha256sum --check --strict -
+          tar -xJf "${archive}" -C "${RUNNER_TEMP}"
+      - name: Each build benches exactly on its floor CPU and faults below it
+        shell: bash
+        run: |
+          set -euo pipefail
+          sde="${RUNNER_TEMP}/sde-external-${SDE_VERSION}-lin/sde64"
+          printf '## CPU floor\n\n' >> "${GITHUB_STEP_SUMMARY}"
+          # A build, its floor CPU, and the Intel core just below that floor.
+          for row in "target/release/janus nhm pnr" "target/avx2/release/janus hsw ivb" \
+            "target/cargo-install/bin/janus nhm pnr"; do
+            read -r binary floor below <<< "${row}"
+            echo "${binary}: bench on -${floor}, then on -${below}"
+            # bench_signature.py starts one executable, so the emulator and
+            # its CPU go into a wrapper that stands in for the binary.
+            wrapper="${RUNNER_TEMP}/janus-on-${floor}"
+            printf '#!/bin/sh\nexec "%s" -%s -- "%s" "$@"\n' \
+              "${sde}" "${floor}" "$(realpath "${binary}")" > "${wrapper}"
+            chmod +x "${wrapper}"
+            python3 scripts/bench_signature.py --binary "${wrapper}"
+            log="${RUNNER_TEMP}/below-${below}.log"
+            if "${sde}" "-${below}" -- "${binary}" bench > "${log}" 2>&1; then
+              echo "${binary} ran on -${below}, below its floor: nothing was checked" >&2
+              exit 1
+            fi
+            # Any other failure is not evidence that the floor is where it is.
+            if ! fault=$(grep -m 1 'Executed instruction not valid for specified chip' "${log}"); then
+              cat "${log}" >&2
+              echo "${binary} failed on -${below} without an instruction fault" >&2
+              exit 1
+            fi
+            echo "${fault}"
+            printf -- "- \`%s\`: golden bench signature on -%s; on -%s: %s\n" \
+              "${binary}" "${floor}" "${below}" "${fault#*SDE-ERROR: }" >> "${GITHUB_STEP_SUMMARY}"
+          done

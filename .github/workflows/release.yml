@@ -1,0 +1,312 @@
+# Release builds for the public Janus tree.
+#
+# This file lives in the development repository as
+# release/public/.github/workflows/release.yml and is exported to
+# .github/workflows/release.yml, so it runs only on the public repository.
+#
+# Pushing a tag vYYYY-MM-DD, whose date must be the tree's release date, builds
+# every binary, packs the archives with scripts/package_release.py, smoke-tests
+# them with scripts/release_smoke.py on each operating system, and creates a
+# *draft* GitHub release holding the archives and SHA256SUMS.txt. Publishing
+# the draft stays a manual step. "Run workflow" does the same as a dry run and
+# keeps the archives as a workflow artifact instead of creating a release.
+#
+# Every build step is a command a maintainer can run locally; see
+# docs/BUILDING.md. Linux binaries are linked in a glibc 2.28 container so they
+# start on older distributions; Windows binaries link the C runtime statically
+# so they need no Visual C++ redistributable.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # The build script stamps this commit into `janus --version`. The Linux
+  # build passes it into its container and each archive smoke test checks it.
+  JANUS_SOURCE_COMMIT: ${{ github.sha }}
+
+jobs:
+  # Each job is bounded well above its usual run time, so a hung engine
+  # process fails its job instead of holding a runner for GitHub's
+  # six-hour default.
+  date:
+    name: Release date
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      date: ${{ steps.date.outputs.date }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Read the release date and match it to the tag
+        id: date
+        shell: bash
+        run: |
+          date=$(cat crates/janus-uci/version.txt)
+          if [[ ! $date =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}$ ]]; then
+            echo "version.txt does not contain a release date: '${date}'" >&2
+            exit 1
+          fi
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "v${date}" ]]; then
+            echo "tag ${GITHUB_REF_NAME} does not name the tree's release date ${date}" >&2
+            exit 1
+          fi
+          echo "date=${date}" >> "$GITHUB_OUTPUT"
+
+  linux:
+    name: Linux ${{ matrix.arch }}
+    needs: date
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    # ARM64 is optional for this RC. A failed build uploads no binary; every
+    # archive that reaches packaging must still pass its native smoke job.
+    continue-on-error: ${{ matrix.optional }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+            optional: false
+          - runner: ubuntu-24.04-arm
+            arch: aarch64
+            optional: true
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - name: Build in the glibc 2.28 container
+        shell: bash
+        run: bash scripts/build/build_release_linux.sh . "${RUNNER_TEMP}/bin"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-linux-${{ matrix.arch }}
+          path: ${{ runner.temp }}/bin/janus-*
+          if-no-files-found: error
+
+  windows:
+    name: Windows x86-64, ${{ matrix.tier }}
+    needs: date
+    runs-on: windows-2025
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        tier: [scalar, avx2, avx512-novnni, avx512]
+    env:
+      TIER: ${{ matrix.tier }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - name: Build the tier with a static C runtime
+        shell: bash
+        # /Brepro replaces the PE header's link timestamp with a content
+        # hash, so a rebuild of the same source gives the same bytes and the
+        # tag run's SHA256SUMS.txt can be compared with the dry run's.
+        run: |
+          source scripts/backend_tier.sh
+          RUSTFLAGS="$(janus_tier_rustflags "${TIER}") -C target-feature=+crt-static -C link-arg=/Brepro"
+          export RUSTFLAGS
+          cargo build --release --locked -p janus-uci
+          mkdir -p bin
+          cp target/release/janus.exe "bin/janus-windows-x86_64-${TIER}.exe"
+      - name: Refuse a binary that needs a newer Windows than 10
+        shell: bash
+        run: python scripts/check_os_floor.py "bin/janus-windows-x86_64-${TIER}.exe" --windows-max 10.0
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-windows-${{ matrix.tier }}
+          path: bin/janus-*
+          if-no-files-found: error
+
+  macos:
+    name: macOS ${{ matrix.platform }}
+    needs: date
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          # No NEON backend exists, so Apple silicon gets one scalar build.
+          - runner: macos-15
+            platform: aarch64
+            tier: ""
+            floor: "11.0"
+          - runner: macos-15-intel
+            platform: x86_64-scalar
+            tier: scalar
+            floor: "10.12"
+          - runner: macos-15-intel
+            platform: x86_64-avx2
+            tier: avx2
+            floor: "10.12"
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      TIER: ${{ matrix.tier }}
+      FLOOR: ${{ matrix.floor }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install the pinned toolchain from rust-toolchain.toml
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel *= *"\(.*\)"$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "${channel}" --profile minimal
+      - name: Build
+        shell: bash
+        run: |
+          if [[ -n $TIER ]]; then
+            source scripts/backend_tier.sh
+            RUSTFLAGS=$(janus_tier_rustflags "${TIER}")
+            export RUSTFLAGS
+          fi
+          cargo build --release --locked -p janus-uci
+          mkdir -p bin
+          cp target/release/janus "bin/janus-macos-${PLATFORM}"
+      - name: Refuse a binary that needs a newer macOS than ${{ matrix.floor }}
+        shell: bash
+        run: python3 scripts/check_os_floor.py "bin/janus-macos-${PLATFORM}" --macos-max "${FLOOR}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bin-macos-${{ matrix.platform }}
+          path: bin/janus-*
+          if-no-files-found: error
+
+  package:
+    name: Archives and SHA256SUMS.txt
+    needs: [date, linux, windows, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RELEASE_DATE: ${{ needs.date.outputs.date }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: bin-*
+          merge-multiple: true
+          path: bin
+      - name: Pack one archive per platform and tier
+        shell: bash
+        run: |
+          pairs=()
+          for binary in bin/janus-*; do
+            name=${binary#bin/janus-}
+            pairs+=("${name%.exe}=${binary}")
+          done
+          python3 scripts/package_release.py --tree . --date "${RELEASE_DATE}" \
+            --out dist "${pairs[@]}"
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          # The maintainer records this digest. Every other checksum lives on
+          # the release page itself, so only it shows that the published
+          # SHA256SUMS.txt is the file this run wrote.
+          sha256sum dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: dist
+          path: dist/*
+          if-no-files-found: error
+
+  smoke:
+    name: Smoke test on ${{ matrix.runner }}
+    needs: package
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, windows-2025, macos-15, macos-15-intel]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      - name: Every archive this runner can execute passes
+        shell: bash
+        run: |
+          python=python3
+          [[ $RUNNER_OS == Windows ]] && python=python
+          passed=0
+          for archive in dist/*.tar.gz dist/*.zip; do
+            [[ -e $archive ]] || continue
+            status=0
+            "${python}" scripts/release_smoke.py "${archive}" \
+              --source-commit "${JANUS_SOURCE_COMMIT}" || status=$?
+            case $status in
+              0) passed=$((passed + 1)) ;;
+              2) ;;
+              *) exit 1 ;;
+            esac
+          done
+          if ((passed == 0)); then
+            # A failed optional ARM64 build produces no archive. Only that
+            # absence may skip this runner; an existing broken archive fails
+            # in the status case above and cannot be published.
+            arm_archives=(dist/*-linux-aarch64.tar.gz)
+            if [[ $RUNNER_OS == Linux && $RUNNER_ARCH == ARM64 && ! -e ${arm_archives[0]} ]]; then
+              echo "optional Linux aarch64 archive absent; native smoke skipped"
+              exit 0
+            fi
+            echo "no archive could run on this runner" >&2
+            exit 1
+          fi
+
+  release:
+    name: Draft release
+    if: github.ref_type == 'tag'
+    needs: [date, smoke]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The only job that writes, and it runs only on a tag after every smoke test.
+    permissions:
+      contents: write  # create the draft release and upload its assets
+      id-token: write  # sign the build provenance with this run's identity
+      attestations: write  # store that provenance with the repository
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_DATE: ${{ needs.date.outputs.date }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: dist
+          path: dist
+      # Anyone can then check that an archive came from this workflow at this
+      # tag: `gh attestation verify <archive> -R <owner>/<repository>`.
+      - name: Attest the build provenance of every published file
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Create the draft
+        shell: bash
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* --draft --verify-tag \
+            --title "Janus ${RELEASE_DATE}" \
+            --notes "Source: https://github.com/${GITHUB_REPOSITORY}/tree/${GITHUB_REF_NAME}. Built from ${GITHUB_SHA} by the release workflow. Write the release notes before publishing."

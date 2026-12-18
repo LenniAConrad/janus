@@ -1,20 +1,17 @@
 //! CRTK-compatible board and attention-policy encoding for BT4 networks.
 //!
 //! The routines in this module reproduce the Java BT4 encoder's observable
-//! board layout: 112 channel-major input planes, side-to-move perspective,
-//! optional canonical transforms, and the 1,858-entry attention policy gather.
+//! `CLASSICAL_112` layout: channel-major inputs in side-to-move perspective
+//! and the 1,858-entry attention policy gather.
 //! Castling policy uses LCZero's king-to-rook convention, matching the corrected
 //! Java path for orthodox and Chess960 positions. This is compatibility with
 //! ChessRTK's documented experimental BT4 path, not a claim of bit-exact
 //! compatibility with every upstream LCZero input-history mode.
 //!
 //! Janus stores squares from `a8 = 0`, while the neural representation uses
-//! `a1 = 0`. The conversion is intentionally kept here rather than duplicated
-//! by an evaluator, so board features and transformed move indices cannot drift
-//! apart.
+//! `a1 = 0`. The board and policy encoders share that conversion.
 
-use crate::bt4::Bt4InputFormat;
-use janus_core::{CastlingRights, Color, Move, Piece, PieceKind, Position, Square};
+use janus_core::{CastlingRight, Color, Move, Piece, PieceKind, Position, Square};
 use std::fmt;
 
 /// Used for sizing the piece and repetition planes reserved for one
@@ -26,7 +23,7 @@ use std::fmt;
 pub const PLANES_PER_BOARD: usize = 13;
 /// Used for counting the historical board slots consumed by the 112-plane
 /// input format.
-pub const HISTORY: usize = 8;
+pub use crate::POLICY_VALUE_HISTORY as HISTORY;
 /// Used for locating the first auxiliary channel after the eight historical
 /// boards.
 ///
@@ -40,52 +37,31 @@ pub const TOKENS: usize = 64;
 ///
 /// Equal to [`INPUT_CHANNELS`] times [`TOKENS`].
 pub const INPUT_VALUES: usize = INPUT_CHANNELS * TOKENS;
-/// Used for marking the horizontal file-reflection bit in the canonical
-/// transform mask.
-pub const FLIP_TRANSFORM: u8 = 1;
-/// Used for marking the vertical rank-reflection bit in the canonical
-/// transform mask.
-pub const MIRROR_TRANSFORM: u8 = 2;
-/// Used for marking the a8-h1 anti-diagonal transpose bit in the canonical
-/// transform mask.
-pub const TRANSPOSE_TRANSFORM: u8 = 4;
 /// Used for counting the direct from-square/to-square attention logits.
 ///
 /// Equal to [`TOKENS`] squared.
+#[cfg(feature = "bt4")]
 pub const FROM_TO_POLICY_SIZE: usize = TOKENS * TOKENS;
 /// Used for counting the internal policy planes, including three non-knight
 /// promotion groups.
+#[cfg(feature = "bt4")]
 pub const INTERNAL_POLICY_PLANES: usize = 67;
 /// Used for counting the logits emitted by the uncompressed attention policy
 /// head.
 ///
 /// Equal to [`INTERNAL_POLICY_PLANES`] times [`TOKENS`].
+#[cfg(feature = "bt4")]
 pub const INTERNAL_POLICY_SIZE: usize = INTERNAL_POLICY_PLANES * TOKENS;
 /// Used for counting the geometrically valid logits in the compressed
 /// attention policy.
+#[cfg(feature = "bt4")]
 pub const POLICY_SIZE: usize = 1_858;
-/// Used for sizing one token after appending one square-identity feature to
-/// every token.
-///
-/// Equal to [`INPUT_CHANNELS`] plus [`TOKENS`].
-pub const POSITION_MAP_WIDTH: usize = INPUT_CHANNELS + TOKENS;
-/// Used for sizing a token-major input with an appended position map.
-///
-/// Equal to [`TOKENS`] times [`POSITION_MAP_WIDTH`].
-pub const POSITION_MAP_VALUES: usize = TOKENS * POSITION_MAP_WIDTH;
 
-/// A complete BT4 board input and the canonical transform applied to it.
-///
-/// The transform is kept with the planes because the same spatial permutation
-/// must be applied to policy move indices; separating the two would let board
-/// features and move mapping drift apart.
+/// A complete channel-major `CLASSICAL_112` input.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bt4EncodedInput {
     /// Used for storing the channel-major `[112][64]` feature values.
     planes: Vec<f32>,
-    /// Used for storing the spatial transform that must also be applied to
-    /// policy moves.
-    transform: u8,
 }
 
 impl Bt4EncodedInput {
@@ -97,18 +73,6 @@ impl Bt4EncodedInput {
     #[must_use]
     pub fn planes(&self) -> &[f32] {
         &self.planes
-    }
-
-    /// Used for retrieving the canonical transform used by both board and
-    /// policy encoding.
-    ///
-    /// # Returns
-    ///
-    /// Bitmask combining [`FLIP_TRANSFORM`], [`MIRROR_TRANSFORM`], and
-    /// [`TRANSPOSE_TRANSFORM`].
-    #[must_use]
-    pub const fn transform(&self) -> u8 {
-        self.transform
     }
 }
 
@@ -160,7 +124,7 @@ impl fmt::Display for Bt4EncodingError {
 
 impl std::error::Error for Bt4EncodingError {}
 
-/// Used for encoding one position in the selected 112-plane format.
+/// Used for encoding one position in the `CLASSICAL_112` format.
 ///
 /// Since no earlier positions are supplied, the current placement is repeated
 /// in all eight history slots, matching the Java single-position API.
@@ -168,28 +132,25 @@ impl std::error::Error for Bt4EncodingError {}
 /// # Arguments
 ///
 /// * `position` - current position to encode
-/// * `format` - input-plane interpretation to produce
 ///
 /// # Returns
 ///
-/// Encoded planes together with the canonical transform applied to them.
+/// The channel-major planes for this input.
 #[must_use]
-pub fn encode_position(position: &Position, format: Bt4InputFormat) -> Bt4EncodedInput {
+pub fn encode_position(position: &Position) -> Bt4EncodedInput {
     let mut planes = vec![0.0; INPUT_VALUES];
-    let transform =
-        encode_nonempty_history_into(std::slice::from_ref(position), format, &mut planes);
-    Bt4EncodedInput { planes, transform }
+    encode_nonempty_history_into(std::slice::from_ref(position), &mut planes);
+    Bt4EncodedInput { planes }
 }
 
 /// Used for encoding one FEN-derived position with LC0's known en-passant
 /// predecessor.
 ///
-/// A FEN containing an en-passant target identifies the preceding double pawn
-/// push unambiguously. For non-canonical formats, slot zero stores the current
-/// board and all older missing slots restore that pawn to its source square.
-/// Canonical input stops history at an en-passant boundary, so its older slots
-/// remain zero. Positions without an en-passant target retain the normal
-/// repeated-position fallback from [`encode_position`].
+/// A geometrically valid FEN en-passant target identifies the preceding
+/// double pawn push even if no legal capture exists. Slot zero stores the
+/// current board and all older missing slots restore that pawn to its source
+/// square. Without that history, missing slots use the repeated-position
+/// fallback from [`encode_position`].
 ///
 /// This API is separate so explicit Java-compatible histories and existing
 /// single-position callers do not silently change representation.
@@ -197,18 +158,15 @@ pub fn encode_position(position: &Position, format: Bt4InputFormat) -> Bt4Encode
 /// # Arguments
 ///
 /// * `position` - current FEN-derived position to encode
-/// * `format` - input-plane interpretation to produce
 ///
 /// # Returns
 ///
-/// Encoded planes together with the canonical transform applied to them.
+/// The channel-major planes for this input.
 #[must_use]
-pub fn encode_lc0_fen_position(position: &Position, format: Bt4InputFormat) -> Bt4EncodedInput {
-    let mut planes = vec![0.0; INPUT_VALUES];
-    let transform =
-        encode_nonempty_history_into(std::slice::from_ref(position), format, &mut planes);
-    reconstruct_fen_en_passant_history(position, format, transform, &mut planes);
-    Bt4EncodedInput { planes, transform }
+pub fn encode_lc0_fen_position(position: &Position) -> Bt4EncodedInput {
+    let mut input = encode_position(position);
+    reconstruct_fen_en_passant_history(position, position.side_to_move(), 1, &mut input.planes);
+    input
 }
 
 /// Used for encoding positions ordered from oldest to current.
@@ -220,42 +178,34 @@ pub fn encode_lc0_fen_position(position: &Position, format: Bt4InputFormat) -> B
 /// # Arguments
 ///
 /// * `history_oldest_to_newest` - positions with the current one last
-/// * `format` - input-plane interpretation to produce
 ///
 /// # Returns
 ///
-/// Encoded planes together with the canonical transform applied to them.
+/// The channel-major planes for this input.
 ///
 /// # Errors
 ///
 /// Returns [`Bt4EncodingError::EmptyHistory`] when no current position exists.
 pub fn encode_history(
     history_oldest_to_newest: &[Position],
-    format: Bt4InputFormat,
 ) -> Result<Bt4EncodedInput, Bt4EncodingError> {
     if history_oldest_to_newest.is_empty() {
         return Err(Bt4EncodingError::EmptyHistory);
     }
     let mut planes = vec![0.0; INPUT_VALUES];
-    let transform = encode_nonempty_history_into(history_oldest_to_newest, format, &mut planes);
-    Ok(Bt4EncodedInput { planes, transform })
+    encode_nonempty_history_into(history_oldest_to_newest, &mut planes);
+    Ok(Bt4EncodedInput { planes })
 }
 
 /// Used for writing one repeated-position encoding into an existing
 /// workspace.
 ///
-/// The exact-size destination permits allocation-free evaluator calls. The
-/// returned transform must be retained while mapping that prediction's moves.
+/// The exact-size destination permits allocation-free evaluator calls.
 ///
 /// # Arguments
 ///
 /// * `position` - current position to encode
-/// * `format` - input-plane interpretation to produce
 /// * `planes` - destination workspace of exactly [`INPUT_VALUES`] values
-///
-/// # Returns
-///
-/// Canonical transform mask applied to the written planes.
 ///
 /// # Errors
 ///
@@ -263,32 +213,22 @@ pub fn encode_history(
 /// exactly [`INPUT_VALUES`] elements.
 pub fn encode_position_into(
     position: &Position,
-    format: Bt4InputFormat,
     planes: &mut [f32],
-) -> Result<u8, Bt4EncodingError> {
+) -> Result<(), Bt4EncodingError> {
     validate_length("input workspace", planes.len(), INPUT_VALUES)?;
-    Ok(encode_nonempty_history_into(
-        std::slice::from_ref(position),
-        format,
-        planes,
-    ))
+    encode_nonempty_history_into(std::slice::from_ref(position), planes);
+    Ok(())
 }
 
 /// Used for writing FEN-derived input with LC0's en-passant predecessor
 /// reconstruction.
 ///
 /// This is the allocation-free counterpart to [`encode_lc0_fen_position`].
-/// The returned transform must be used for the prediction's policy moves.
 ///
 /// # Arguments
 ///
 /// * `position` - current FEN-derived position to encode
-/// * `format` - input-plane interpretation to produce
 /// * `planes` - destination workspace of exactly [`INPUT_VALUES`] values
-///
-/// # Returns
-///
-/// Canonical transform mask applied to the written planes.
 ///
 /// # Errors
 ///
@@ -296,13 +236,31 @@ pub fn encode_position_into(
 /// exactly [`INPUT_VALUES`] elements.
 pub fn encode_lc0_fen_position_into(
     position: &Position,
-    format: Bt4InputFormat,
     planes: &mut [f32],
-) -> Result<u8, Bt4EncodingError> {
-    validate_length("input workspace", planes.len(), INPUT_VALUES)?;
-    let transform = encode_nonempty_history_into(std::slice::from_ref(position), format, planes);
-    reconstruct_fen_en_passant_history(position, format, transform, planes);
-    Ok(transform)
+) -> Result<(), Bt4EncodingError> {
+    encode_fen_history_into(std::slice::from_ref(position), planes)
+}
+
+/// Encodes a search history and reconstructs only missing slots before its oldest
+/// position when that position records a double pawn push.
+///
+/// Returns an error for an empty history or a workspace of the wrong length.
+pub(crate) fn encode_fen_history_into(
+    history: &[Position],
+    planes: &mut [f32],
+) -> Result<(), Bt4EncodingError> {
+    encode_history_into(history, planes)?;
+    if history.len() < HISTORY {
+        if let (Some(oldest), Some(current)) = (history.first(), history.last()) {
+            reconstruct_fen_en_passant_history(
+                oldest,
+                current.side_to_move(),
+                history.len(),
+                planes,
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Used for writing an oldest-to-current position history into an existing
@@ -314,12 +272,7 @@ pub fn encode_lc0_fen_position_into(
 /// # Arguments
 ///
 /// * `history_oldest_to_newest` - positions with the current one last
-/// * `format` - input-plane interpretation to produce
 /// * `planes` - destination workspace of exactly [`INPUT_VALUES`] values
-///
-/// # Returns
-///
-/// Canonical transform mask applied to the written planes.
 ///
 /// # Errors
 ///
@@ -327,76 +280,14 @@ pub fn encode_lc0_fen_position_into(
 /// [`INPUT_VALUES`] elements.
 pub fn encode_history_into(
     history_oldest_to_newest: &[Position],
-    format: Bt4InputFormat,
     planes: &mut [f32],
-) -> Result<u8, Bt4EncodingError> {
+) -> Result<(), Bt4EncodingError> {
     if history_oldest_to_newest.is_empty() {
         return Err(Bt4EncodingError::EmptyHistory);
     }
     validate_length("input workspace", planes.len(), INPUT_VALUES)?;
-    Ok(encode_nonempty_history_into(
-        history_oldest_to_newest,
-        format,
-        planes,
-    ))
-}
-
-/// Used for converting channel-major `[112][64]` input into token-major
-/// `[64][112]` data.
-///
-/// # Arguments
-///
-/// * `planes` - channel-major input of exactly [`INPUT_VALUES`] values
-///
-/// # Returns
-///
-/// Newly allocated token-major copy of the input.
-///
-/// # Errors
-///
-/// Returns an error unless `planes` contains exactly [`INPUT_VALUES`] values.
-pub fn to_token_major(planes: &[f32]) -> Result<Vec<f32>, Bt4EncodingError> {
-    validate_length("channel-major input", planes.len(), INPUT_VALUES)?;
-    let mut output = vec![0.0; INPUT_VALUES];
-    for token in 0..TOKENS {
-        let output_base = token * INPUT_CHANNELS;
-        for channel in 0..INPUT_CHANNELS {
-            output[output_base + channel] = planes[channel * TOKENS + token];
-        }
-    }
-    Ok(output)
-}
-
-/// Used for appending a 64-way square identity map to token-major `[64][112]`
-/// input.
-///
-/// This implements the `PositionMap` embedding used by simplified v1 models;
-/// dense-position v2 models consume the original planes through their learned
-/// preprocessing layer instead.
-///
-/// # Arguments
-///
-/// * `token_major` - token-major input of exactly [`INPUT_VALUES`] values
-///
-/// # Returns
-///
-/// Newly allocated `[64][176]` tensor of [`POSITION_MAP_VALUES`] values.
-///
-/// # Errors
-///
-/// Returns an error unless `token_major` contains exactly [`INPUT_VALUES`]
-/// values.
-pub fn append_position_map(token_major: &[f32]) -> Result<Vec<f32>, Bt4EncodingError> {
-    validate_length("token-major input", token_major.len(), INPUT_VALUES)?;
-    let mut output = vec![0.0; POSITION_MAP_VALUES];
-    for token in 0..TOKENS {
-        let source = token * INPUT_CHANNELS;
-        let destination = token * POSITION_MAP_WIDTH;
-        output[destination..destination + INPUT_CHANNELS]
-            .copy_from_slice(&token_major[source..source + INPUT_CHANNELS]);
-        output[destination + INPUT_CHANNELS + token] = 1.0;
-    }
-    Ok(output)
+    encode_nonempty_history_into(history_oldest_to_newest, planes);
+    Ok(())
 }
 
 /// Used for computing the uncompressed attention-policy index for `mv`.
@@ -405,27 +296,21 @@ pub fn append_position_map(token_major: &[f32]) -> Result<Vec<f32>, Bt4EncodingE
 /// Queen, rook, and bishop promotions use the final three groups, in that
 /// order. This is the upstream `LCZero` attention layout and the corrected
 /// `ChessRTK` Java promotion layout.
-/// `transform` must be the mask returned by the corresponding board encoding;
-/// unknown high bits are ignored like the Java reference.
 ///
 /// # Arguments
 ///
 /// * `position` - position the move belongs to
 /// * `mv` - move to map into the attention layout
-/// * `transform` - canonical transform mask from the board encoding
 ///
 /// # Returns
 ///
 /// Index into the internal `[67][64]` policy tensor, or `None` when the move
 /// geometry has no attention representation.
 #[must_use]
-pub fn internal_policy_index(position: &Position, mv: Move, transform: u8) -> Option<usize> {
-    let mut from = perspective_square(position, mv.from());
-    let mut to = perspective_square(position, policy_destination(position, mv));
-    if transform != 0 {
-        from = transform_square(from, transform);
-        to = transform_square(to, transform);
-    }
+#[cfg(feature = "bt4")]
+pub fn internal_policy_index(position: &Position, mv: Move) -> Option<usize> {
+    let from = perspective_square(position, mv.from());
+    let to = perspective_square(position, policy_destination(position, mv));
 
     if let Some(promotion) = mv.promotion() {
         if promotion != PieceKind::Knight {
@@ -452,110 +337,10 @@ pub fn internal_policy_index(position: &Position, mv: Move, transform: u8) -> Op
     Some(from * TOKENS + to)
 }
 
-/// Used for computing the compressed 1,858-entry policy index for `mv`.
-///
-/// `None` means the move geometry is absent from the attention policy. The
-/// function does not perform legality checking; normal callers pass moves from
-/// [`Position::legal_moves`].
-///
-/// # Arguments
-///
-/// * `position` - position the move belongs to
-/// * `mv` - move to map into the compressed layout
-/// * `transform` - canonical transform mask from the board encoding
-///
-/// # Returns
-///
-/// Index in `0..POLICY_SIZE`, or `None` for unrepresented geometry.
-#[must_use]
-pub fn compressed_policy_index(position: &Position, mv: Move, transform: u8) -> Option<usize> {
-    let internal = internal_policy_index(position, mv, transform)?;
-    let compressed = COMPRESSED_BY_INTERNAL[internal];
-    usize::try_from(compressed).ok()
-}
-
-/// Used for gathering the internal 4,288 logits into LC0's 1,858-entry
-/// geometric order.
-///
-/// Invalid geometric entries are discarded. Values, including non-finite
-/// values, are copied without normalization so the evaluator retains control
-/// over numeric sanitization.
-///
-/// # Arguments
-///
-/// * `internal_logits` - uncompressed policy tensor of exactly
-///   [`INTERNAL_POLICY_SIZE`] values
-///
-/// # Returns
-///
-/// Newly allocated compressed vector of [`POLICY_SIZE`] values.
-///
-/// # Errors
-///
-/// Returns an error unless `internal_logits` has [`INTERNAL_POLICY_SIZE`]
-/// values.
-pub fn gather_policy(internal_logits: &[f32]) -> Result<Vec<f32>, Bt4EncodingError> {
-    validate_length(
-        "internal policy tensor",
-        internal_logits.len(),
-        INTERNAL_POLICY_SIZE,
-    )?;
-    let mut output = vec![0.0; POLICY_SIZE];
-    for (internal, &compressed) in COMPRESSED_BY_INTERNAL.iter().enumerate() {
-        if let Ok(compressed) = usize::try_from(compressed) {
-            output[compressed] = internal_logits[internal];
-        }
-    }
-    Ok(output)
-}
-
-/// Used for extracting compressed logits for a caller-supplied legal move
-/// list.
-///
-/// Output preserves the move order and omits only moves without an attention
-/// representation. Values are not normalized or filtered for finiteness.
-///
-/// # Arguments
-///
-/// * `position` - position the moves belong to
-/// * `legal_moves` - moves whose logits should be extracted
-/// * `compressed_logits` - compressed policy tensor of exactly
-///   [`POLICY_SIZE`] values
-/// * `transform` - canonical transform mask from the board encoding
-///
-/// # Returns
-///
-/// Move/logit pairs in the order of `legal_moves`.
-///
-/// # Errors
-///
-/// Returns an error unless `compressed_logits` has [`POLICY_SIZE`] values.
-pub fn gather_legal_policy_logits(
-    position: &Position,
-    legal_moves: &[Move],
-    compressed_logits: &[f32],
-    transform: u8,
-) -> Result<Vec<(Move, f32)>, Bt4EncodingError> {
-    validate_length(
-        "compressed policy tensor",
-        compressed_logits.len(),
-        POLICY_SIZE,
-    )?;
-    let mut output = Vec::with_capacity(legal_moves.len());
-    for &mv in legal_moves {
-        if let Some(index) = compressed_policy_index(position, mv, transform) {
-            output.push((mv, compressed_logits[index]));
-        }
-    }
-    Ok(output)
-}
-
 /// Used for extracting legal move logits directly from the internal attention
 /// tensor.
 ///
-/// This allocation-light path is equivalent to [`gather_policy`] followed by
-/// [`gather_legal_policy_logits`], but avoids constructing the complete
-/// compressed vector during MCTS evaluation.
+/// MCTS reads legal logits directly from the internal tensor.
 ///
 /// # Arguments
 ///
@@ -563,7 +348,6 @@ pub fn gather_legal_policy_logits(
 /// * `legal_moves` - moves whose logits should be extracted
 /// * `internal_logits` - uncompressed policy tensor of exactly
 ///   [`INTERNAL_POLICY_SIZE`] values
-/// * `transform` - canonical transform mask from the board encoding
 ///
 /// # Returns
 ///
@@ -573,11 +357,11 @@ pub fn gather_legal_policy_logits(
 ///
 /// Returns an error unless `internal_logits` has [`INTERNAL_POLICY_SIZE`]
 /// values.
+#[cfg(feature = "bt4")]
 pub fn gather_legal_internal_logits(
     position: &Position,
     legal_moves: &[Move],
     internal_logits: &[f32],
-    transform: u8,
 ) -> Result<Vec<(Move, f32)>, Bt4EncodingError> {
     validate_length(
         "internal policy tensor",
@@ -586,7 +370,7 @@ pub fn gather_legal_internal_logits(
     )?;
     let mut output = Vec::with_capacity(legal_moves.len());
     for &mv in legal_moves {
-        if let Some(index) = internal_policy_index(position, mv, transform) {
+        if let Some(index) = internal_policy_index(position, mv) {
             output.push((mv, internal_logits[index]));
         }
     }
@@ -603,37 +387,9 @@ pub fn gather_legal_internal_logits(
 ///
 /// Reference to the compile-time `COMPRESSED_BY_INTERNAL` map.
 #[must_use]
+#[cfg(feature = "bt4")]
 pub const fn compressed_by_internal_map() -> &'static [i16; INTERNAL_POLICY_SIZE] {
     &COMPRESSED_BY_INTERNAL
-}
-
-/// Used for applying the canonical transform mask to one a1-origin plane
-/// bitboard.
-///
-/// The flip, mirror, and transpose bits are applied in that fixed order;
-/// unknown high bits in the mask are ignored.
-///
-/// # Arguments
-///
-/// * `bits` - a1-origin bitboard to permute
-/// * `transform` - canonical transform mask
-///
-/// # Returns
-///
-/// Permuted bitboard.
-#[must_use]
-pub const fn transform_plane_bits(bits: u64, transform: u8) -> u64 {
-    let mut output = bits;
-    if transform & FLIP_TRANSFORM != 0 {
-        output = flip_files(output);
-    }
-    if transform & MIRROR_TRANSFORM != 0 {
-        output = mirror_ranks(output);
-    }
-    if transform & TRANSPOSE_TRANSFORM != 0 {
-        output = transpose(output);
-    }
-    output
 }
 
 /// Used for encoding a known non-empty history after public validation.
@@ -642,66 +398,47 @@ pub const fn transform_plane_bits(bits: u64, transform: u8) -> u64 {
 /// starting from the current position (reusing the oldest placement for
 /// missing slots), and the auxiliary planes are written for the current
 /// position.
-/// Canonical input additionally selects the deterministic spatial transform.
 ///
 /// # Arguments
 ///
 /// * `history_oldest_to_newest` - non-empty positions with the current one
 ///   last
-/// * `format` - input-plane interpretation to produce
 /// * `planes` - destination workspace of exactly [`INPUT_VALUES`] values
-///
-/// # Returns
-///
-/// Canonical transform mask applied to the written planes.
 ///
 /// # Panics
 ///
 /// Panics when the history is empty or `planes` is too short to hold
 /// [`INPUT_VALUES`] values; debug builds additionally assert both conditions
 /// up front. Public callers validate them first.
-fn encode_nonempty_history_into(
-    history_oldest_to_newest: &[Position],
-    format: Bt4InputFormat,
-    planes: &mut [f32],
-) -> u8 {
+fn encode_nonempty_history_into(history_oldest_to_newest: &[Position], planes: &mut [f32]) {
     debug_assert!(!history_oldest_to_newest.is_empty());
     debug_assert_eq!(planes.len(), INPUT_VALUES);
     planes.fill(0.0);
+    #[allow(clippy::expect_used)] // Invariant: Non-empty BT4 history has a current position.
     let current = history_oldest_to_newest
         .last()
         .expect("non-empty BT4 history has a current position");
     let black_to_move = current.side_to_move() == Color::Black;
-    let current_perspective = to_side_perspective(collect_plane_bits(current), black_to_move);
-    let transform = if format == Bt4InputFormat::Canonical112 {
-        choose_canonical_transform(current, &current_perspective)
-    } else {
-        0
-    };
-
     for slot in 0..HISTORY {
         let history_index = history_oldest_to_newest.len().saturating_sub(slot + 1);
         let historical = &history_oldest_to_newest[history_index];
         let perspective = to_side_perspective(collect_plane_bits(historical), black_to_move);
-        write_history_slot(planes, slot, &perspective, transform);
+        write_history_slot(planes, slot, &perspective);
     }
-    write_aux_planes(planes, current, format, black_to_move, transform);
-    transform
+    write_aux_planes(planes, current, black_to_move);
 }
 
 /// Used for rewriting missing slots using the double pawn push encoded by a
 /// FEN target.
 ///
-/// Positions without an en-passant target are left untouched. Canonical input
-/// zeroes every older history slot instead, matching LC0's history boundary
-/// at an en-passant reset. Otherwise, each older slot's opponent pawn plane
-/// is rewritten with the pushed pawn moved back to its source square.
+/// If the oldest position records a double pawn push, each missing slot's
+/// pawn plane moves the pushed pawn back to its source square.
 ///
 /// # Arguments
 ///
-/// * `position` - current FEN-derived position
-/// * `format` - input-plane interpretation being produced
-/// * `transform` - canonical transform mask already applied to `planes`
+/// * `oldest` - oldest supplied position with possible double-push history
+/// * `current_side` - perspective shared by every slot
+/// * `first_missing` - first slot older than the supplied history
 /// * `planes` - workspace of exactly [`INPUT_VALUES`] values already holding
 ///   the repeated-position encoding
 ///
@@ -710,34 +447,39 @@ fn encode_nonempty_history_into(
 /// Panics in debug builds when the perspective en-passant square falls
 /// outside the sixth-rank index window `40..48`.
 fn reconstruct_fen_en_passant_history(
-    position: &Position,
-    format: Bt4InputFormat,
-    transform: u8,
+    oldest: &Position,
+    current_side: Color,
+    first_missing: usize,
     planes: &mut [f32],
 ) {
-    let Some(en_passant) = position.en_passant_square() else {
+    let Some(en_passant) = oldest.double_push_history_square() else {
         return;
     };
-    if format == Bt4InputFormat::Canonical112 {
-        for slot in 1..HISTORY {
-            let start = slot * PLANES_PER_BOARD * TOKENS;
-            planes[start..start + PLANES_PER_BOARD * TOKENS].fill(0.0);
-        }
+    // Find the precursor from the target's own perspective, then orient the
+    // reconstructed pawn plane from the current position like every real slot.
+    let oldest_black = oldest.side_to_move() == Color::Black;
+    let perspective = to_side_perspective(collect_plane_bits(oldest), oldest_black);
+    // `perspective_square_bit` sets exactly one bit, so the lowest set bit is
+    // the en-passant token index.
+    let Some(en_passant_token) =
+        Square::lowest_in(perspective_square_bit(en_passant, oldest_black))
+    else {
         return;
-    }
-
-    let black_to_move = position.side_to_move() == Color::Black;
-    let perspective = to_side_perspective(collect_plane_bits(position), black_to_move);
-    let en_passant_index =
-        usize::try_from(perspective_square_bit(en_passant, black_to_move).trailing_zeros())
-            .expect("an en-passant square index fits usize");
+    };
+    let en_passant_index = usize::from(en_passant_token.index());
     debug_assert!((40..48).contains(&en_passant_index));
     let destination = 1_u64 << (en_passant_index - 8);
     let source = 1_u64 << (en_passant_index + 8);
     let predecessor_pawns = (perspective[6 + PieceKind::Pawn.index()] & !destination) | source;
-    let predecessor_pawns = transform_plane_bits(predecessor_pawns, transform);
-    for slot in 1..HISTORY {
-        let plane = slot * PLANES_PER_BOARD + 6 + PieceKind::Pawn.index();
+    let reverse = current_side != oldest.side_to_move();
+    let predecessor_pawns = if reverse {
+        predecessor_pawns.swap_bytes()
+    } else {
+        predecessor_pawns
+    };
+    let pawn_plane = if reverse { 0 } else { 6 } + PieceKind::Pawn.index();
+    for slot in first_missing..HISTORY {
+        let plane = slot * PLANES_PER_BOARD + pawn_plane;
         fill_plane(planes, plane, 0.0);
         write_bits(planes, plane, predecessor_pawns);
     }
@@ -803,75 +545,20 @@ fn to_side_perspective(bits: [u64; 12], black_to_move: bool) -> [u64; 12] {
 /// * `planes` - destination channel-major workspace
 /// * `slot` - history slot index, 0 being the current position
 /// * `bits` - perspective-oriented piece bitboards for the slot
-/// * `transform` - canonical transform mask applied to every plane
-fn write_history_slot(planes: &mut [f32], slot: usize, bits: &[u64; 12], transform: u8) {
+fn write_history_slot(planes: &mut [f32], slot: usize, bits: &[u64; 12]) {
     let base = slot * PLANES_PER_BOARD;
     for (piece, &piece_bits) in bits.iter().enumerate() {
-        write_bits(
-            planes,
-            base + piece,
-            transform_plane_bits(piece_bits, transform),
-        );
+        write_bits(planes, base + piece, piece_bits);
     }
 }
 
-/// Used for writing castling, en-passant, clock, and board-constant auxiliary
-/// planes.
-///
-/// Classical input writes four constant castling-rights planes; the other
-/// formats write two rook-identity planes instead. Canonical input encodes
-/// the en-passant square as a plane bit and scales the halfmove clock by 100,
-/// while the other formats use the side-to-move constant plane and the raw
-/// clock. The final constant plane is always filled with ones.
-///
-/// # Arguments
-///
-/// * `planes` - destination channel-major workspace
-/// * `position` - current position supplying the auxiliary state
-/// * `format` - input-plane interpretation being produced
-/// * `black_to_move` - whether Black owns the current perspective
-/// * `transform` - canonical transform mask applied to spatial planes
-fn write_aux_planes(
-    planes: &mut [f32],
-    position: &Position,
-    format: Bt4InputFormat,
-    black_to_move: bool,
-    transform: u8,
-) {
-    if format == Bt4InputFormat::Classical112 {
-        write_classical_castling_planes(planes, position, black_to_move);
-    } else {
-        write_castling_rook_plane(planes, AUX_BASE, position, black_to_move, false, transform);
-        write_castling_rook_plane(
-            planes,
-            AUX_BASE + 1,
-            position,
-            black_to_move,
-            true,
-            transform,
-        );
-    }
-
-    if format == Bt4InputFormat::Canonical112 {
-        let en_passant = position
-            .en_passant_square()
-            .map_or(0, |square| perspective_square_bit(square, black_to_move));
-        write_bits(
-            planes,
-            AUX_BASE + 4,
-            transform_plane_bits(en_passant, transform),
-        );
-    } else if black_to_move {
+/// Writes castling rights, side to move, raw halfmove clock and the constant plane.
+fn write_aux_planes(planes: &mut [f32], position: &Position, black_to_move: bool) {
+    write_classical_castling_planes(planes, position, black_to_move);
+    if black_to_move {
         fill_plane(planes, AUX_BASE + 4, 1.0);
     }
-
-    let halfmove = f32::from(position.halfmove_clock());
-    let halfmove = if format == Bt4InputFormat::Canonical112 {
-        halfmove / 100.0
-    } else {
-        halfmove
-    };
-    fill_plane(planes, AUX_BASE + 5, halfmove);
+    fill_plane(planes, AUX_BASE + 5, f32::from(position.halfmove_clock()));
     fill_plane(planes, AUX_BASE + 7, 1.0);
 }
 
@@ -887,193 +574,23 @@ fn write_aux_planes(
 /// * `position` - current position supplying the castling rights
 /// * `black_to_move` - whether Black owns the current perspective
 fn write_classical_castling_planes(planes: &mut [f32], position: &Position, black_to_move: bool) {
-    let (our_queenside, our_kingside, their_queenside, their_kingside) = if black_to_move {
-        (
-            CastlingRights::BLACK_QUEENSIDE,
-            CastlingRights::BLACK_KINGSIDE,
-            CastlingRights::WHITE_QUEENSIDE,
-            CastlingRights::WHITE_KINGSIDE,
-        )
+    let ours = if black_to_move {
+        Color::Black
     } else {
-        (
-            CastlingRights::WHITE_QUEENSIDE,
-            CastlingRights::WHITE_KINGSIDE,
-            CastlingRights::BLACK_QUEENSIDE,
-            CastlingRights::BLACK_KINGSIDE,
-        )
+        Color::White
     };
+    let theirs = ours.opposite();
     let rights = position.castling_rights();
     for (plane, right) in [
-        (AUX_BASE, our_queenside),
-        (AUX_BASE + 1, our_kingside),
-        (AUX_BASE + 2, their_queenside),
-        (AUX_BASE + 3, their_kingside),
+        (AUX_BASE, CastlingRight::for_side(ours, false)),
+        (AUX_BASE + 1, CastlingRight::for_side(ours, true)),
+        (AUX_BASE + 2, CastlingRight::for_side(theirs, false)),
+        (AUX_BASE + 3, CastlingRight::for_side(theirs, true)),
     ] {
         if rights.contains(right) {
             fill_plane(planes, plane, 1.0);
         }
     }
-}
-
-/// Used for writing the two rook identities that share one castling-side
-/// plane.
-///
-/// Both sides' rooks for the selected board side are marked as perspective
-/// square bits on the same plane, so the network sees which rooks still
-/// participate in castling.
-///
-/// # Arguments
-///
-/// * `planes` - destination channel-major workspace
-/// * `plane` - auxiliary plane index receiving the rook bits
-/// * `position` - current position supplying rights and rook squares
-/// * `black_to_move` - whether Black owns the current perspective
-/// * `kingside` - whether the kingside rather than queenside rooks are
-///   written
-/// * `transform` - canonical transform mask applied to the plane bits
-fn write_castling_rook_plane(
-    planes: &mut [f32],
-    plane: usize,
-    position: &Position,
-    black_to_move: bool,
-    kingside: bool,
-    transform: u8,
-) {
-    let (our_right, their_right) = match (black_to_move, kingside) {
-        (false, false) => (
-            CastlingRights::WHITE_QUEENSIDE,
-            CastlingRights::BLACK_QUEENSIDE,
-        ),
-        (false, true) => (
-            CastlingRights::WHITE_KINGSIDE,
-            CastlingRights::BLACK_KINGSIDE,
-        ),
-        (true, false) => (
-            CastlingRights::BLACK_QUEENSIDE,
-            CastlingRights::WHITE_QUEENSIDE,
-        ),
-        (true, true) => (
-            CastlingRights::BLACK_KINGSIDE,
-            CastlingRights::WHITE_KINGSIDE,
-        ),
-    };
-    let bits = [our_right, their_right]
-        .into_iter()
-        .filter_map(|right| position.castling_rook_square(right))
-        .fold(0_u64, |bits, square| {
-            bits | perspective_square_bit(square, black_to_move)
-        });
-    write_bits(planes, plane, transform_plane_bits(bits, transform));
-}
-
-/// Used for selecting the deterministic spatial canonicalization used by the
-/// Java path.
-///
-/// Positions with any castling right keep the identity transform. Otherwise
-/// the side-to-move king is flipped into the right half of the board; when no
-/// pawns remain it is additionally mirrored into the lower half, a king
-/// beyond the a8-h1 diagonal forces the transpose bit, and a king exactly on
-/// that diagonal decides it through [`compare_transposing`]'s stable
-/// tie-break.
-///
-/// # Arguments
-///
-/// * `position` - current position supplying castling rights
-/// * `perspective` - perspective-oriented piece bitboards of the position
-///
-/// # Returns
-///
-/// Canonical transform mask for the position.
-fn choose_canonical_transform(position: &Position, perspective: &[u64; 12]) -> u8 {
-    if position.castling_rights().bits() != 0 {
-        return 0;
-    }
-    let mut our_king = perspective[PieceKind::King.index()];
-    let mut transform = 0;
-    if our_king & 0x0F0F_0F0F_0F0F_0F0F != 0 {
-        transform |= FLIP_TRANSFORM;
-        our_king = flip_files(our_king);
-    }
-    let pawns = perspective[PieceKind::Pawn.index()] | perspective[6 + PieceKind::Pawn.index()];
-    if pawns != 0 {
-        return transform;
-    }
-    if our_king & 0xFFFF_FFFF_0000_0000 != 0 {
-        transform |= MIRROR_TRANSFORM;
-        our_king = mirror_ranks(our_king);
-    }
-    if our_king & 0x0000_0000_E0C0_8000 != 0 {
-        return transform | TRANSPOSE_TRANSFORM;
-    }
-    if our_king & 0x0000_0000_1020_4080 == 0 {
-        return transform;
-    }
-    if compare_transposing(perspective, transform).is_gt() {
-        transform | TRANSPOSE_TRANSFORM
-    } else {
-        transform
-    }
-}
-
-/// Used for tie-breaking diagonal canonicalization with stable unsigned
-/// bitboard ordering.
-///
-/// A fixed sequence of combined piece bitboards is compared against its own
-/// transpose; the first unequal comparison decides whether transposing yields
-/// the canonically smaller board.
-///
-/// # Arguments
-///
-/// * `perspective` - perspective-oriented piece bitboards of the position
-/// * `transform` - flip/mirror mask already chosen for the position
-///
-/// # Returns
-///
-/// Ordering of the transformed bitboards relative to their transposes.
-fn compare_transposing(perspective: &[u64; 12], transform: u8) -> std::cmp::Ordering {
-    let tests = [
-        union(perspective),
-        own_union(perspective),
-        perspective[PieceKind::King.index()] | perspective[6 + PieceKind::King.index()],
-        perspective[PieceKind::Queen.index()] | perspective[6 + PieceKind::Queen.index()],
-        perspective[PieceKind::Rook.index()] | perspective[6 + PieceKind::Rook.index()],
-        perspective[PieceKind::Knight.index()] | perspective[6 + PieceKind::Knight.index()],
-        perspective[PieceKind::Bishop.index()] | perspective[6 + PieceKind::Bishop.index()],
-    ];
-    for bits in tests {
-        let value = transform_plane_bits(bits, transform);
-        let comparison = value.cmp(&transpose(value));
-        if !comparison.is_eq() {
-            return comparison;
-        }
-    }
-    std::cmp::Ordering::Equal
-}
-
-/// Used for combining all twelve perspective piece planes.
-///
-/// # Arguments
-///
-/// * `bits` - perspective-oriented piece bitboards
-///
-/// # Returns
-///
-/// Bitwise union of every plane.
-fn union(bits: &[u64; 12]) -> u64 {
-    bits.iter().copied().fold(0, std::ops::BitOr::bitor)
-}
-
-/// Used for combining the six side-to-move piece planes.
-///
-/// # Arguments
-///
-/// * `bits` - perspective-oriented piece bitboards
-///
-/// # Returns
-///
-/// Bitwise union of the first six planes.
-fn own_union(bits: &[u64; 12]) -> u64 {
-    bits[..6].iter().copied().fold(0, std::ops::BitOr::bitor)
 }
 
 /// Used for converting one core square to an a1-origin side-to-move plane
@@ -1109,6 +626,7 @@ fn perspective_square_bit(square: Square, black_to_move: bool) -> u64 {
 /// # Returns
 ///
 /// Token index in `0..TOKENS` from the side-to-move perspective.
+#[cfg(feature = "bt4")]
 fn perspective_square(position: &Position, square: Square) -> usize {
     let file = usize::from(square.file());
     let white_rank = usize::from(square.rank() - 1);
@@ -1120,7 +638,7 @@ fn perspective_square(position: &Position, square: Square) -> usize {
     rank * 8 + file
 }
 
-/// Used for converting an internally encoded castle to the attention-policy
+/// Used for converting an internally encoded castle to the neural policy
 /// destination.
 ///
 /// `LCZero` policy always represents castling as king-to-participating-rook.
@@ -1136,7 +654,7 @@ fn perspective_square(position: &Position, square: Square) -> usize {
 ///
 /// The participating rook square for a recognized castle, otherwise the
 /// move's ordinary destination.
-fn policy_destination(position: &Position, mv: Move) -> Square {
+pub(crate) fn policy_destination(position: &Position, mv: Move) -> Square {
     let Some(piece) = position.piece_at(mv.from()) else {
         return mv.to();
     };
@@ -1144,76 +662,20 @@ fn policy_destination(position: &Position, mv: Move) -> Square {
         return mv.to();
     }
     for kingside in [true, false] {
-        let right = castling_right(piece.color, kingside);
+        let right = CastlingRight::for_side(piece.color, kingside);
         let Some(rook) = position.castling_rook_square(right) else {
             continue;
         };
         let internal_target = if position.is_chess960() {
             rook
         } else {
-            castling_king_target(piece.color, kingside)
+            Position::castle_king_target(piece.color, kingside)
         };
         if mv.to() == internal_target {
             return rook;
         }
     }
     mv.to()
-}
-
-/// Used for retrieving one castling permission bit for a color and board
-/// side.
-///
-/// # Arguments
-///
-/// * `color` - side owning the right
-/// * `kingside` - whether the kingside rather than queenside right is
-///   requested
-///
-/// # Returns
-///
-/// Matching [`CastlingRights`] bit constant.
-const fn castling_right(color: Color, kingside: bool) -> u8 {
-    match (color, kingside) {
-        (Color::White, true) => CastlingRights::WHITE_KINGSIDE,
-        (Color::White, false) => CastlingRights::WHITE_QUEENSIDE,
-        (Color::Black, true) => CastlingRights::BLACK_KINGSIDE,
-        (Color::Black, false) => CastlingRights::BLACK_QUEENSIDE,
-    }
-}
-
-/// Used for retrieving the orthodox internal king destination for one castle.
-///
-/// # Arguments
-///
-/// * `color` - side performing the castle
-/// * `kingside` - whether the kingside rather than queenside castle is
-///   requested
-///
-/// # Returns
-///
-/// The g- or c-file king destination on the side's back rank.
-const fn castling_king_target(color: Color, kingside: bool) -> Square {
-    match (color, kingside) {
-        (Color::White, true) => Square::G1,
-        (Color::White, false) => Square::C1,
-        (Color::Black, true) => Square::G8,
-        (Color::Black, false) => Square::C8,
-    }
-}
-
-/// Used for applying a canonical bitboard permutation to one token index.
-///
-/// # Arguments
-///
-/// * `square` - token index in `0..TOKENS`
-/// * `transform` - canonical transform mask
-///
-/// # Returns
-///
-/// Permuted token index.
-fn transform_square(square: usize, transform: u8) -> usize {
-    usize::try_from(transform_plane_bits(1_u64 << square, transform).trailing_zeros())
-        .expect("a transformed single square fits usize")
 }
 
 /// Used for writing set bits into one channel-major plane.
@@ -1227,12 +689,12 @@ fn transform_square(square: usize, transform: u8) -> usize {
 /// # Panics
 ///
 /// Panics when `plane` addresses values beyond the end of `planes`.
-fn write_bits(planes: &mut [f32], plane: usize, mut bits: u64) {
+fn write_bits(planes: &mut [f32], plane: usize, bits: u64) {
     let base = plane * TOKENS;
-    while bits != 0 {
-        let square = usize::try_from(bits.trailing_zeros()).expect("a square index fits usize");
-        planes[base + square] = 1.0;
-        bits &= bits - 1;
+    // Only the bit index is read: it is the token index of this a1-origin
+    // layout, which `Square` merely transports.
+    for token in Square::in_bitboard(bits) {
+        planes[base + usize::from(token.index())] = 1.0;
     }
 }
 
@@ -1289,6 +751,7 @@ fn validate_length(
 /// # Returns
 ///
 /// Absolute difference of the coordinates.
+#[cfg(feature = "bt4")]
 const fn absolute_difference(left: usize, right: usize) -> usize {
     left.abs_diff(right)
 }
@@ -1307,6 +770,7 @@ const fn absolute_difference(left: usize, right: usize) -> usize {
 /// # Returns
 ///
 /// `true` when the pair is queen-like or a knight jump.
+#[cfg(feature = "bt4")]
 const fn is_queen_like_or_knight(from: usize, to: usize) -> bool {
     let file_difference = absolute_difference(from & 7, to & 7);
     let rank_difference = absolute_difference(from >> 3, to >> 3);
@@ -1315,63 +779,6 @@ const fn is_queen_like_or_knight(from: usize, to: usize) -> bool {
         || file_difference == rank_difference
         || (file_difference == 1 && rank_difference == 2)
         || (file_difference == 2 && rank_difference == 1)
-}
-
-/// Used for mirroring all files of one a1-origin bitboard.
-///
-/// Implemented as a three-step bit-parallel swap of adjacent files, file
-/// pairs, and file quads.
-///
-/// # Arguments
-///
-/// * `bits` - bitboard to reflect horizontally
-///
-/// # Returns
-///
-/// File-reflected bitboard.
-const fn flip_files(mut bits: u64) -> u64 {
-    bits = ((bits >> 1) & 0x5555_5555_5555_5555) | ((bits & 0x5555_5555_5555_5555) << 1);
-    bits = ((bits >> 2) & 0x3333_3333_3333_3333) | ((bits & 0x3333_3333_3333_3333) << 2);
-    ((bits >> 4) & 0x0F0F_0F0F_0F0F_0F0F) | ((bits & 0x0F0F_0F0F_0F0F_0F0F) << 4)
-}
-
-/// Used for mirroring all ranks of one a1-origin bitboard.
-///
-/// One rank occupies one byte, so a byte swap reverses the rank order.
-///
-/// # Arguments
-///
-/// * `bits` - bitboard to reflect vertically
-///
-/// # Returns
-///
-/// Rank-reflected bitboard.
-const fn mirror_ranks(bits: u64) -> u64 {
-    bits.swap_bytes()
-}
-
-/// Used for transposing one bitboard across the a8-h1 anti-diagonal.
-///
-/// Implemented as the classical three-step delta-swap exchanging 1x1, 2x2,
-/// and 4x4 blocks around the anti-diagonal, mapping `a1` to `h8`.
-///
-/// # Arguments
-///
-/// * `bits` - bitboard to transpose
-///
-/// # Returns
-///
-/// Transposed bitboard.
-const fn transpose(mut bits: u64) -> u64 {
-    bits = ((bits & 0xAA00_AA00_AA00_AA00) >> 9)
-        | ((bits & 0x0055_0055_0055_0055) << 9)
-        | (bits & 0x55AA_55AA_55AA_55AA);
-    bits = ((bits & 0xCCCC_0000_CCCC_0000) >> 18)
-        | ((bits & 0x0000_3333_0000_3333) << 18)
-        | (bits & 0x3333_CCCC_3333_CCCC);
-    ((bits & 0xF0F0_F0F0_0000_0000) >> 36)
-        | ((bits & 0x0000_0000_0F0F_0F0F) << 36)
-        | (bits & 0x0F0F_0F0F_F0F0_F0F0)
 }
 
 /// Used for building the immutable geometric attention-policy gather map.
@@ -1384,6 +791,7 @@ const fn transpose(mut bits: u64) -> u64 {
 /// # Returns
 ///
 /// Complete internal-to-compressed index map.
+#[cfg(feature = "bt4")]
 const fn build_compressed_by_internal() -> [i16; INTERNAL_POLICY_SIZE] {
     let mut map = [-1_i16; INTERNAL_POLICY_SIZE];
     let mut next = 0_i16;
@@ -1424,4 +832,11 @@ const fn build_compressed_by_internal() -> [i16; INTERNAL_POLICY_SIZE] {
 /// Negative entries mark geometrically invalid logits; the table is built by
 /// [`build_compressed_by_internal`] and exposed through
 /// [`compressed_by_internal_map`].
+#[cfg(feature = "bt4")]
 const COMPRESSED_BY_INTERNAL: [i16; INTERNAL_POLICY_SIZE] = build_compressed_by_internal();
+
+// Test code asserts with unwrap and expect.
+#[cfg(feature = "bt4")]
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

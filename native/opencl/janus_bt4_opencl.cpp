@@ -17,7 +17,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <sstream>
@@ -33,7 +32,7 @@
 
 namespace {
 
-constexpr std::uint32_t kProtocolVersion = 1;
+constexpr std::uint32_t kProtocolVersion = 2;
 constexpr std::size_t kHeaderBytes = 24;
 constexpr std::size_t kInputChannels = 112;
 constexpr std::size_t kTokens = 64;
@@ -54,8 +53,6 @@ constexpr std::size_t kResponseFloats = kInternalPolicy + kWdl;
 constexpr std::size_t kPredictRequestBytes = kInputFloats * sizeof(float);
 constexpr std::size_t kPredictResponseBytes = kResponseFloats * sizeof(float);
 constexpr std::size_t kMaxFramePayload = 64 * 1024;
-constexpr std::uint64_t kMaxModelBytes = 1ULL << 30U;
-constexpr std::uint32_t kMaxStringBytes = 1024;
 
 constexpr std::uint16_t kOpcodeHello = 1;
 constexpr std::uint16_t kOpcodePredict = 2;
@@ -536,7 +533,8 @@ public:
                 "clEnqueueNDRangeKernel");
     }
     void write(const Mem& memory, const float* values, std::size_t count) const {
-        check_cl(clEnqueueWriteBuffer(queue_, memory.get(), CL_FALSE, 0, count * sizeof(float), values,
+        // The caller's input storage can unwind if a subsequent kernel launch fails.
+        check_cl(clEnqueueWriteBuffer(queue_, memory.get(), CL_TRUE, 0, count * sizeof(float), values,
                         0, nullptr, nullptr),
                 "clEnqueueWriteBuffer");
     }
@@ -580,155 +578,69 @@ private:
     cl_program program_ = nullptr;
 };
 
-struct Header {
-    std::string name;
-    float epsilon = 0.0F;
-};
+// Upload bytes come from the Rust loader over stdin before the first frame.
+void read_all(void* data, std::size_t bytes);
 
-class Reader {
+class WeightReader {
 public:
-    explicit Reader(const std::string& path) : input_(path, std::ios::binary) {
-        if (!input_) fail("cannot open BT4 model " + path);
-        input_.seekg(0, std::ios::end);
-        const std::streamoff length = input_.tellg();
-        if (length <= 0 || static_cast<std::uint64_t>(length) > kMaxModelBytes) {
-            fail("BT4 model size is outside the 1 GiB safety bound");
-        }
-        file_bytes_ = static_cast<std::uint64_t>(length);
-        input_.seekg(0, std::ios::beg);
-        header_ = read_header();
+    WeightReader() { marker({'B', 'T', '4', 'W'}); }
+
+    float positive_float(const char* label) {
+        const float value = decode_float(u32());
+        if (!std::isfinite(value) || value <= 0.0F) fail(std::string(label) + " must be finite and positive");
+        return value;
     }
 
-    const Header& header() const { return header_; }
+    std::vector<float> tensor(std::size_t expected, const std::string& label) {
+        const std::uint32_t count = u32();
+        if (count != expected) {
+            std::ostringstream message;
+            message << label << " upload has " << count << " floats; expected " << expected;
+            fail(message.str());
+        }
+        std::vector<float> values(expected);
+        std::array<unsigned char, 16 * 1024> bytes{};
+        for (std::size_t offset = 0; offset < expected;) {
+            const std::size_t size = std::min(bytes.size() / 4, expected - offset);
+            read_all(bytes.data(), size * 4);
+            for (std::size_t index = 0; index < size; ++index) {
+                const float value = decode_float(decode_u32(bytes.data() + index * 4));
+                if (!std::isfinite(value)) fail(label + " upload contains a non-finite weight");
+                values[offset + index] = value;
+            }
+            offset += size;
+        }
+        return values;
+    }
 
-    std::uint32_t u32(const std::string& label) {
+    void finish() { marker({'W', 'E', 'N', 'D'}); }
+
+private:
+    static void marker(const std::array<unsigned char, 4>& expected) {
         std::array<unsigned char, 4> bytes{};
-        read_exact(bytes.data(), bytes.size(), label);
+        read_all(bytes.data(), bytes.size());
+        if (bytes != expected) fail("invalid BT4 tensor upload marker");
+    }
+
+    static std::uint32_t decode_u32(const unsigned char* bytes) {
         return static_cast<std::uint32_t>(bytes[0])
                 | (static_cast<std::uint32_t>(bytes[1]) << 8U)
                 | (static_cast<std::uint32_t>(bytes[2]) << 16U)
                 | (static_cast<std::uint32_t>(bytes[3]) << 24U);
     }
 
-    float f32(const std::string& label) {
-        const std::uint32_t bits = u32(label);
+    static std::uint32_t u32() {
+        std::array<unsigned char, 4> bytes{};
+        read_all(bytes.data(), bytes.size());
+        return decode_u32(bytes.data());
+    }
+
+    static float decode_float(std::uint32_t bits) {
         float value = 0.0F;
         static_assert(sizeof(value) == sizeof(bits), "f32 size");
         std::memcpy(&value, &bits, sizeof(value));
-        if (!std::isfinite(value)) fail(label + " is not finite");
         return value;
     }
-
-    std::string string(const std::string& label) {
-        const std::uint32_t length = u32(label + " length");
-        if (length > kMaxStringBytes) fail(label + " exceeds string safety bound");
-        std::string value(length, '\0');
-        if (length != 0) read_exact(value.data(), length, label);
-        return value;
-    }
-
-    bool boolean(const std::string& label) {
-        unsigned char value = 0;
-        read_exact(&value, 1, label);
-        if (value > 1) fail(label + " is not a canonical boolean");
-        return value == 1;
-    }
-
-    std::vector<float> tensor(std::size_t expected, const std::string& label) {
-        const std::uint32_t count = u32(label + " length");
-        if (count != expected) {
-            std::ostringstream message;
-            message << label << " has " << count << " elements; expected " << expected;
-            fail(message.str());
-        }
-        std::vector<float> values(expected);
-        std::vector<unsigned char> bytes(expected * sizeof(float));
-        if (!bytes.empty()) read_exact(bytes.data(), bytes.size(), label);
-        for (std::size_t index = 0; index < expected; ++index) {
-            const std::size_t base = index * 4;
-            const std::uint32_t bits = static_cast<std::uint32_t>(bytes[base])
-                    | (static_cast<std::uint32_t>(bytes[base + 1]) << 8U)
-                    | (static_cast<std::uint32_t>(bytes[base + 2]) << 16U)
-                    | (static_cast<std::uint32_t>(bytes[base + 3]) << 24U);
-            std::memcpy(&values[index], &bits, sizeof(bits));
-            if (!std::isfinite(values[index])) fail(label + " contains a non-finite weight");
-        }
-        return values;
-    }
-
-    void count(std::size_t expected, const std::string& label) {
-        const std::uint32_t actual = u32(label);
-        if (actual != expected) {
-            std::ostringstream message;
-            message << label << " is " << actual << "; expected " << expected;
-            fail(message.str());
-        }
-    }
-
-    void activation(const char* expected, const std::string& label) {
-        const std::string actual = string(label);
-        if (actual != expected) fail(label + " is " + actual + "; expected " + expected);
-    }
-
-    void finish() {
-        const int extra = input_.peek();
-        if (extra != std::char_traits<char>::eof()) fail("BT4 model has trailing bytes");
-        if (position_ != file_bytes_) fail("BT4 reader position does not match file length");
-    }
-
-private:
-    Header read_header() {
-        std::array<char, 4> magic{};
-        read_exact(magic.data(), magic.size(), "BT4 magic");
-        if (magic != std::array<char, 4>{'B', 'T', '4', 'J'}) fail("invalid BT4 magic");
-        if (u32("BT4 version") != 2) fail("OpenCL worker requires BT4J v2");
-        Header header;
-        header.name = string("architecture name");
-        if (header.name.empty()) fail("BT4 architecture name is empty");
-        if (string("input format") != "CLASSICAL_112") fail("worker requires CLASSICAL_112");
-        if (string("input embedding") != "PE_DENSE") fail("worker requires PE_DENSE");
-        exact(u32("input channels"), kInputChannels, "input channels");
-        exact(u32("tokens"), kTokens, "tokens");
-        exact(u32("embedding"), kEmbedding, "embedding");
-        exact(u32("encoder layers"), kEncoderLayers, "encoder layers");
-        exact(u32("attention heads"), kAttentionHeads, "attention heads");
-        exact(u32("policy size"), 1858, "policy size");
-        header.epsilon = f32("layer norm epsilon");
-        if (!(header.epsilon > 0.0F)) fail("layer norm epsilon must be positive");
-        exact(u32("FFN hidden"), kFfnHidden, "FFN hidden");
-        exact(u32("smolgen channels"), kSmolgenChannels, "smolgen channels");
-        exact(u32("smolgen hidden"), kSmolgenHidden, "smolgen hidden");
-        exact(u32("smolgen per head"), kSmolgenPerHead, "smolgen per head");
-        exact(u32("smolgen global"), kAttentionMap, "smolgen global");
-        activation("MISH", "default activation");
-        activation("SWISH", "smolgen activation");
-        activation("MISH", "FFN activation");
-        if (!boolean("has input preproc") || !boolean("has input FFN")
-                || !boolean("has input gates") || !boolean("has smolgen")) {
-            fail("worker requires all pinned BT4J-v2 extensions");
-        }
-        return header;
-    }
-
-    static void exact(std::uint32_t actual, std::size_t expected, const char* label) {
-        if (actual != expected) {
-            std::ostringstream message;
-            message << label << " is " << actual << "; expected " << expected;
-            fail(message.str());
-        }
-    }
-
-    void read_exact(void* destination, std::size_t bytes, const std::string& label) {
-        if (bytes > file_bytes_ - position_) fail("truncated BT4 model while reading " + label);
-        input_.read(static_cast<char*>(destination), static_cast<std::streamsize>(bytes));
-        if (!input_) fail("cannot read " + label);
-        position_ += bytes;
-    }
-
-    std::ifstream input_;
-    std::uint64_t file_bytes_ = 0;
-    std::uint64_t position_ = 0;
-    Header header_;
 };
 
 struct Dense {
@@ -765,7 +677,6 @@ struct Block {
     Dense ffn_out;
     Norm norm1;
     Norm norm2;
-    float alpha = 0.0F;
 };
 
 struct InputWeights {
@@ -794,23 +705,22 @@ struct ValueWeights {
 
 class Model {
 public:
-    Model(Runtime& runtime, Reader& reader) : runtime_(runtime), epsilon_(reader.header().epsilon) {
-        const float expected_alpha = static_cast<float>(std::pow(2.0 * static_cast<double>(kEncoderLayers), -0.25));
+    Model(Runtime& runtime, WeightReader& reader)
+        : runtime_(runtime), epsilon_(reader.positive_float("layer norm epsilon")),
+          alpha_(reader.positive_float("residual scale")) {
         input_.preproc = read_dense(reader, kPreprocChannels * kTokens, kPreprocPerToken * kTokens,
                 "input.preproc");
         input_.embedding = read_dense(reader, kInputChannels + kPreprocPerToken, kEmbedding, "input.embedding");
         input_.embedding_norm = read_norm(reader, kEmbedding, "input.embedding_ln");
-        input_.mult_gate = read_gate(reader, "input.mult_gate");
-        input_.add_gate = read_gate(reader, "input.add_gate");
+        input_.mult_gate = runtime_.upload(reader.tensor(kTokens * kEmbedding, "input.mult_gate"), "input.mult_gate");
+        input_.add_gate = runtime_.upload(reader.tensor(kTokens * kEmbedding, "input.add_gate"), "input.add_gate");
         input_.ffn_in = read_dense(reader, kEmbedding, kFfnHidden, "input.ffn.in");
         input_.ffn_out = read_dense(reader, kFfnHidden, kEmbedding, "input.ffn.out");
         input_.ffn_norm = read_norm(reader, kEmbedding, "input.ffn_ln");
 
-        reader.count(kEncoderLayers, "body encoder count");
         blocks_.reserve(kEncoderLayers);
         for (std::size_t index = 0; index < kEncoderLayers; ++index) {
             const std::string prefix = "body.encoder[" + std::to_string(index) + "]";
-            reader.count(kAttentionHeads, prefix + ".attention.heads");
             Block block;
             block.attention.query = read_dense(reader, kEmbedding, kEmbedding, prefix + ".attention.query");
             block.attention.key = read_dense(reader, kEmbedding, kEmbedding, prefix + ".attention.key");
@@ -829,32 +739,20 @@ public:
             block.ffn_out = read_dense(reader, kFfnHidden, kEmbedding, prefix + ".ffn.out");
             block.norm1 = read_norm(reader, kEmbedding, prefix + ".ln1");
             block.norm2 = read_norm(reader, kEmbedding, prefix + ".ln2");
-            reader.activation("MISH", prefix + ".activation");
-            block.alpha = reader.f32(prefix + ".alpha");
-            if (std::fabs(block.alpha - expected_alpha) > 1.0e-5F) {
-                fail(prefix + " has unexpected residual alpha");
-            }
-            // The safe-Rust reference intentionally executes the pinned
-            // architecture constant. Accept the exporter rounding above, then
-            // use that same value so CPU and OpenCL cannot drift by metadata.
-            block.alpha = expected_alpha;
             blocks_.push_back(std::move(block));
         }
         shared_smolgen_ = runtime_.upload(reader.tensor(kSmolgenPerHead * kAttentionMap, "body.smolgen_w"),
                 "body.smolgen_w");
 
         policy_.embedding = read_dense(reader, kEmbedding, kEmbedding, "policy.embedding");
-        reader.count(0, "policy encoder count");
         policy_.query = read_dense(reader, kEmbedding, kEmbedding, "policy.query");
         policy_.key = read_dense(reader, kEmbedding, kEmbedding, "policy.key");
         policy_.promotion = runtime_.upload(reader.tensor(4 * kEmbedding, "policy.promotion_weights"),
                 "policy.promotion_weights");
-        reader.activation("MISH", "policy.activation");
 
         value_.embedding = read_dense(reader, kEmbedding, 128, "value.embedding");
         value_.fc1 = read_dense(reader, 128 * kTokens, 128, "value.fc1");
         value_.fc2 = read_dense(reader, 128, kWdl, "value.fc2");
-        reader.activation("MISH", "value.activation");
         reader.finish();
         allocate_scratch();
     }
@@ -880,41 +778,22 @@ public:
     }
 
 private:
-    Dense read_dense(Reader& reader, std::size_t expected_input, std::size_t expected_output,
-            const std::string& label) {
-        const std::uint32_t input = reader.u32(label + ".input");
-        const std::uint32_t output = reader.u32(label + ".output");
-        if (input != expected_input || output != expected_output) {
-            std::ostringstream message;
-            message << label << " is " << input << "x" << output << "; expected "
-                    << expected_input << "x" << expected_output;
-            fail(message.str());
-        }
+    Dense read_dense(WeightReader& reader, std::uint32_t expected_input,
+            std::uint32_t expected_output, const std::string& label) {
         Dense dense;
-        dense.input = input;
-        dense.output = output;
-        dense.weights = runtime_.upload(reader.tensor(expected_input * expected_output, label + ".weights"),
+        dense.input = expected_input;
+        dense.output = expected_output;
+        dense.weights = runtime_.upload(reader.tensor(static_cast<std::size_t>(expected_input) * expected_output, label + ".weights"),
                 label + ".weights");
         dense.bias = runtime_.upload(reader.tensor(expected_output, label + ".bias"), label + ".bias");
         return dense;
     }
 
-    Norm read_norm(Reader& reader, std::size_t width, const std::string& label) {
+    Norm read_norm(WeightReader& reader, std::size_t width, const std::string& label) {
         Norm norm;
         norm.gamma = runtime_.upload(reader.tensor(width, label + "_gamma"), label + "_gamma");
         norm.beta = runtime_.upload(reader.tensor(width, label + "_beta"), label + "_beta");
         return norm;
-    }
-
-    Mem read_gate(Reader& reader, const std::string& label) {
-        const std::vector<float> serialized = reader.tensor(kTokens * kEmbedding, label);
-        std::vector<float> transposed(serialized.size());
-        for (std::size_t token = 0; token < kTokens; ++token) {
-            for (std::size_t feature = 0; feature < kEmbedding; ++feature) {
-                transposed[feature * kTokens + token] = serialized[token * kEmbedding + feature];
-            }
-        }
-        return runtime_.upload(transposed, label);
     }
 
     void allocate_scratch() {
@@ -1024,19 +903,18 @@ private:
         dense(input_.ffn_in, flow_, kTokens, ffn_hidden_);
         activate(ffn_hidden_, kFfnHidden * kTokens, 2);
         dense(input_.ffn_out, ffn_hidden_, kTokens, next_);
-        const float alpha = static_cast<float>(std::pow(2.0 * static_cast<double>(kEncoderLayers), -0.25));
-        residual(next_, flow_, alpha, kEmbedding * kTokens);
+        residual(next_, flow_, alpha_, kEmbedding * kTokens);
         normalize(next_, input_.ffn_norm, kTokens, kEmbedding);
         std::swap(flow_, next_);
 
         for (const Block& block : blocks_) {
             run_attention(block);
-            residual(next_, flow_, block.alpha, kEmbedding * kTokens);
+            residual(next_, flow_, alpha_, kEmbedding * kTokens);
             normalize(next_, block.norm1, kTokens, kEmbedding);
             dense(block.ffn_in, next_, kTokens, ffn_hidden_);
             activate(ffn_hidden_, kFfnHidden * kTokens, 2);
             dense(block.ffn_out, ffn_hidden_, kTokens, flow_);
-            residual(flow_, next_, block.alpha, kEmbedding * kTokens);
+            residual(flow_, next_, alpha_, kEmbedding * kTokens);
             normalize(flow_, block.norm2, kTokens, kEmbedding);
         }
     }
@@ -1098,7 +976,8 @@ private:
     }
 
     Runtime& runtime_;
-    float epsilon_ = 0.0F;
+    float epsilon_;
+    float alpha_;
     InputWeights input_;
     std::vector<Block> blocks_;
     Mem shared_smolgen_;
@@ -1131,7 +1010,6 @@ private:
 };
 
 struct Options {
-    std::string model;
     std::string vendor = "auto";
     std::uint32_t device = 0;
     bool allow_cpu = false;
@@ -1161,8 +1039,7 @@ Options parse_options(int argc, char** argv) {
             if (++index >= argc) fail(std::string(flag) + " requires a value");
             return argv[index];
         };
-        if (argument == "--model") options.model = value("--model");
-        else if (argument == "--vendor") options.vendor = lower(value("--vendor"));
+        if (argument == "--vendor") options.vendor = lower(value("--vendor"));
         else if (argument == "--device") options.device = parse_device(value("--device"));
         else if (argument == "--protocol") options.protocol = parse_device(value("--protocol"));
         else if (argument == "--worker") options.worker = true;
@@ -1180,7 +1057,7 @@ Options parse_options(int argc, char** argv) {
 
 void print_usage() {
     std::cout
-        << "Usage: janus-bt4-opencl --worker --protocol 1 --model PATH"
+        << "Usage: janus-bt4-opencl --worker --protocol 2"
            " [--vendor auto|nvidia|amd|intel] [--device 0..15]\n"
         << "       janus-bt4-opencl --list [--vendor auto|nvidia|amd|intel] [--allow-cpu]\n"
         << "\n--allow-cpu is test-only; protocol mode otherwise accepts GPU devices only.\n";
@@ -1424,6 +1301,9 @@ int main(int argc, char** argv) {
             print_usage();
             return 0;
         }
+        if (!options.list && (!options.worker || options.protocol != kProtocolVersion)) {
+            fail("protocol mode requires --worker --protocol 2");
+        }
         const std::vector<Candidate> candidates = enumerate_devices(options.vendor, options.allow_cpu);
         if (options.list) {
             for (std::size_t index = 0; index < candidates.size(); ++index) {
@@ -1434,9 +1314,6 @@ int main(int argc, char** argv) {
             }
             return 0;
         }
-        if (!options.worker) fail("protocol mode requires --worker");
-        if (options.protocol != kProtocolVersion) fail("protocol mode requires --protocol 1");
-        if (options.model.empty()) fail("--model PATH is required");
         if (options.device >= candidates.size()) {
             std::ostringstream message;
             message << "OpenCL device index " << options.device << " is unavailable; "
@@ -1447,8 +1324,8 @@ int main(int argc, char** argv) {
         if (!options.allow_cpu && (selected.type & CL_DEVICE_TYPE_GPU) == 0) {
             fail("CPU OpenCL devices require the test-only --allow-cpu option");
         }
-        Reader reader(options.model);
-        std::cerr << "loading " << reader.header().name << " on " << selected.vendor << " " << selected.name << '\n';
+        WeightReader reader;
+        std::cerr << "loading validated BT4 tensors on " << selected.vendor << " " << selected.name << '\n';
         Runtime runtime(selected);
         Model model(runtime, reader);
         return serve(model, selected, options.device);

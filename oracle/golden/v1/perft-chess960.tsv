@@ -1,0 +1,16 @@
+# Chess960 perft counts, collected from Stockfish 18 and confirmed
+# against Janus (TEST-20260914-643). Castling rights are Shredder-FEN
+# rook-file letters, kingside before queenside, White before Black.
+# id	fen	depth1	depth2	depth3	depth4	depth5
+chess960-rnbqkbnr	rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w HAha - 0 1	20	400	8902	197281	4865609
+chess960-bqnbrkrn	bqnbrkrn/pppppppp/8/8/8/8/PPPPPPPP/BQNBRKRN w GEge - 0 1	20	400	8912	197094	4826286
+chess960-rbbqnnkr	rbbqnnkr/pppppppp/8/8/8/8/PPPPPPPP/RBBQNNKR w HAha - 0 1	20	400	9072	204305	5116256
+chess960-qrbnnbkr	qrbnnbkr/pppppppp/8/8/8/8/PPPPPPPP/QRBNNBKR w HBhb - 0 1	20	400	8934	197897	4838530
+chess960-nrbbnkqr	nrbbnkqr/pppppppp/8/8/8/8/PPPPPPPP/NRBBNKQR w HBhb - 0 1	19	361	7805	167939	4031106
+chess960-bbqnnrkr	bbqnnrkr/pppppppp/8/8/8/8/PPPPPPPP/BBQNNRKR w HFhf - 0 1	20	400	9006	201143	4975808
+chess960-qnrbbnkr	qnrbbnkr/pppppppp/8/8/8/8/PPPPPPPP/QNRBBNKR w HChc - 0 1	20	400	9000	200999	4940558
+chess960-rknbbnqr	rknbbnqr/pppppppp/8/8/8/8/PPPPPPPP/RKNBBNQR w HAha - 0 1	20	400	9014	201602	4983003
+chess960-nrknbbqr	nrknbbqr/pppppppp/8/8/8/8/PPPPPPPP/NRKNBBQR w HBhb - 0 1	19	361	7843	169678	4114083
+chess960-rqnkbbnr	rqnkbbnr/pppppppp/8/8/8/8/PPPPPPPP/RQNKBBNR w HAha - 0 1	20	400	8998	201613	4994041
+chess960-nnrkqbbr	nnrkqbbr/pppppppp/8/8/8/8/PPPPPPPP/NNRKQBBR w HChc - 0 1	20	400	8876	196079	4813582
+chess960-rnnkqbbr	rnnkqbbr/pppppppp/8/8/8/8/PPPPPPPP/RNNKQBBR w HAha - 0 1	20	400	8956	199685	4959387

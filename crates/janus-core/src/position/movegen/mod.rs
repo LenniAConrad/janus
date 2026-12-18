@@ -8,11 +8,11 @@
 mod sliding;
 
 use super::{
-    Position, BISHOP_DIRECTIONS, KING_OFFSETS, KNIGHT_OFFSETS, QUEEN_DIRECTIONS, ROOK_DIRECTIONS,
+    CastlingRight, Position, BISHOP_DIRECTIONS, KING_OFFSETS, KNIGHT_OFFSETS, QUEEN_DIRECTIONS,
+    ROOK_DIRECTIONS,
 };
 use crate::{Color, Move, Piece, PieceKind, Square};
 pub use sliding::{bishop_attacks, rook_attacks};
-use std::sync::OnceLock;
 
 /// Used for sizing the fixed per-ply move scratch, a capacity inherited from
 /// CRTK's default that no reachable chess position exceeds.
@@ -37,9 +37,14 @@ const RANK_1: u64 = 0xff00_0000_0000_0000;
 /// that emits slider targets in stable near-to-far order.
 const SLIDER_RAY_ASCENDING: [bool; 8] = [false, true, false, true, false, true, false, true];
 
-/// Used for storing the lazily initialized non-slider attack tables and
-/// empty-board line guards shared by every position.
-static ATTACKS: OnceLock<AttackTables> = OnceLock::new();
+/// Used for storing the non-slider attack tables and empty-board line guards
+/// shared by every position, built at compile time.
+///
+/// The tables have no runtime input, so evaluating [`AttackTables::new`] in
+/// the compiler yields exactly the tables the former lazy initializer built.
+/// A lookup is then a plain static read with no readiness check, and the
+/// callers carry no cold initializer call.
+static ATTACKS: AttackTables = AttackTables::new();
 
 /// Reusable bounded move storage for one generation ply.
 ///
@@ -118,7 +123,21 @@ impl MoveBuffer {
     }
 }
 
-/// Precomputed pawn, leaper, and empty-board slider-line masks.
+/// On-board leaper destinations in Janus offset order.
+#[derive(Clone, Copy)]
+struct JumpDestinations {
+    squares: [u8; 8],
+    len: u8,
+}
+
+impl JumpDestinations {
+    const EMPTY: Self = Self {
+        squares: [0; 8],
+        len: 0,
+    };
+}
+
+/// Precomputed pawn and leaper attacks and empty-board slider lines.
 ///
 /// Every table is indexed by the 0..64 square index. The empty-board line
 /// masks guard slider lookups and pin scans so magic-table queries only run
@@ -128,6 +147,10 @@ struct AttackTables {
     knights: [u64; 64],
     /// Used for looking up king attacks indexed by origin square.
     kings: [u64; 64],
+    /// Ordered knight destinations indexed by origin square.
+    knight_destinations: [JumpDestinations; 64],
+    /// Ordered king destinations indexed by origin square.
+    king_destinations: [JumpDestinations; 64],
     /// Used for looking up pawn attacks indexed first by color and then by
     /// origin square.
     pawns: [[u64; 64]; 2],
@@ -153,44 +176,54 @@ impl AttackTables {
     /// # Returns
     ///
     /// Fully populated table set for all 64 squares.
-    fn new() -> Self {
+    const fn new() -> Self {
         let mut tables = Self {
             knights: [0; 64],
             kings: [0; 64],
+            knight_destinations: [JumpDestinations::EMPTY; 64],
+            king_destinations: [JumpDestinations::EMPTY; 64],
             pawns: [[0; 64]; 2],
             rook_lines: [0; 64],
             bishop_lines: [0; 64],
             slider_rays: [[0; 8]; 64],
         };
-        for square in 0_u8..64 {
+        let mut square = 0_u8;
+        while square < 64 {
             let index = square as usize;
-            tables.knights[index] = jump_attacks(square, &KNIGHT_OFFSETS);
-            tables.kings[index] = jump_attacks(square, &KING_OFFSETS);
+            (tables.knights[index], tables.knight_destinations[index]) =
+                jump_attacks(square, &KNIGHT_OFFSETS);
+            (tables.kings[index], tables.king_destinations[index]) =
+                jump_attacks(square, &KING_OFFSETS);
             tables.pawns[Color::White.index()][index] = pawn_attacks(square, Color::White);
             tables.pawns[Color::Black.index()][index] = pawn_attacks(square, Color::Black);
-            tables.rook_lines[index] =
-                line(square, 1, 0) | line(square, -1, 0) | line(square, 0, 1) | line(square, 0, -1);
-            tables.bishop_lines[index] = line(square, 1, 1)
-                | line(square, 1, -1)
-                | line(square, -1, 1)
-                | line(square, -1, -1);
-            for (direction, &(file_delta, row_delta)) in QUEEN_DIRECTIONS.iter().enumerate() {
-                tables.slider_rays[index][direction] = line(square, file_delta, row_delta);
+            tables.rook_lines[index] = ray_mask(square, 1, 0)
+                | ray_mask(square, -1, 0)
+                | ray_mask(square, 0, 1)
+                | ray_mask(square, 0, -1);
+            tables.bishop_lines[index] = ray_mask(square, 1, 1)
+                | ray_mask(square, 1, -1)
+                | ray_mask(square, -1, 1)
+                | ray_mask(square, -1, -1);
+            let mut direction = 0;
+            while direction < QUEEN_DIRECTIONS.len() {
+                let (file_delta, row_delta) = QUEEN_DIRECTIONS[direction];
+                tables.slider_rays[index][direction] = ray_mask(square, file_delta, row_delta);
+                direction += 1;
             }
+            square += 1;
         }
         tables
     }
 }
 
-/// Used for retrieving the shared non-slider attack tables, initializing them
-/// exactly once on first use.
+/// Used for retrieving the shared non-slider attack tables.
 ///
 /// # Returns
 ///
-/// Reference to the process-wide [`AttackTables`] singleton.
+/// Reference to the process-wide [`AttackTables`] static.
 #[inline]
 fn attacks() -> &'static AttackTables {
-    ATTACKS.get_or_init(AttackTables::new)
+    &ATTACKS
 }
 
 /// Used for producing the translated pseudo-legal sequence in pre-entry Janus
@@ -209,8 +242,8 @@ pub(crate) fn pseudo_legal_moves(position: &Position) -> Vec<Move> {
     moves.to_vec()
 }
 
-/// Used for producing every legal move while leaving the caller's immutable
-/// position unchanged.
+/// Used for producing the translated tactical pseudo-legal subsequence in
+/// Janus order.
 ///
 /// # Arguments
 ///
@@ -218,12 +251,33 @@ pub(crate) fn pseudo_legal_moves(position: &Position) -> Vec<Move> {
 ///
 /// # Returns
 ///
-/// Vector of fully legal moves in stable Janus order.
-pub(crate) fn legal_moves_into(position: &Position, out: &mut Vec<Move>) {
-    let mut legal = MoveBuffer::default();
-    generate_legal_moves(position, &mut legal, false);
+/// Vector of pseudo-legal captures, en passant, and promotions only.
+#[cfg(test)]
+pub(crate) fn pseudo_legal_tactical_moves(position: &Position) -> Vec<Move> {
+    let mut moves = MoveBuffer::default();
+    generate_pseudo_legal_tacticals(position, &mut moves);
+    moves.to_vec()
+}
+
+/// Selects stable subsequences of the ordered generator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum MoveSet {
+    /// All moves, including castles.
+    All,
+    /// Captures, en passant, and all promotions.
+    Tactical,
+    /// Non-captures excluding promotions, including castles.
+    Quiet,
+}
+
+/// Fills the caller's vector directly, retaining its allocation.
+fn legal_moves_into(info: &mut CheckInfo<'_>, out: &mut Vec<Move>, moves: MoveSet) {
     out.clear();
-    out.extend_from_slice(legal.as_slice());
+    let mut emitter = LegalEmitter {
+        legality: info.legality(),
+        push: |mv| out.push(mv),
+    };
+    generate_ordered_moves(info.position, moves, &mut emitter);
 }
 
 /// Used for producing every legal move as a freshly allocated vector.
@@ -237,7 +291,7 @@ pub(crate) fn legal_moves_into(position: &Position, out: &mut Vec<Move>) {
 /// The complete ordered legal move list.
 pub(crate) fn legal_moves(position: &Position) -> Vec<Move> {
     let mut legal = MoveBuffer::default();
-    generate_legal_moves(position, &mut legal, false);
+    generate_legal_moves(position, &mut legal);
     legal.to_vec()
 }
 
@@ -252,26 +306,27 @@ pub(crate) fn legal_moves(position: &Position) -> Vec<Move> {
 ///
 /// Vector of legal tactical moves in stable Janus order.
 pub(crate) fn legal_tactical_moves(position: &Position) -> Vec<Move> {
-    let mut legal = MoveBuffer::default();
-    generate_legal_moves(position, &mut legal, true);
-    legal.to_vec()
+    let mut legal = Vec::new();
+    position.check_info().legal_tactical_moves_into(&mut legal);
+    legal
 }
 
 /// Used for filling caller-owned scratch directly with legal moves in stable
 /// Janus order.
 ///
-/// `tactical` selects the capture/promotion subsequence used by quiescence.
 /// The buffer is cleared before generation so it can be reused across plies.
 ///
 /// # Arguments
 ///
 /// * `position` - position whose side to move is generated for
 /// * `legal` - reusable output buffer receiving the legal moves
-/// * `tactical` - `true` to restrict output to captures and promotions
-pub(crate) fn generate_legal_moves(position: &Position, legal: &mut MoveBuffer, tactical: bool) {
+pub(crate) fn generate_legal_moves(position: &Position, legal: &mut MoveBuffer) {
     legal.clear();
-    let mut emitter = LegalEmitter::new(position, legal);
-    generate_ordered_moves(position, tactical, &mut emitter);
+    let mut emitter = LegalEmitter {
+        legality: MoveLegality::new(position),
+        push: |mv| legal.push(mv),
+    };
+    generate_ordered_moves(position, MoveSet::All, &mut emitter);
 }
 
 /// Used for counting legal moves without materializing the full move list.
@@ -295,23 +350,22 @@ pub(crate) fn generate_legal_moves(position: &Position, legal: &mut MoveBuffer, 
 ///
 /// Number of fully legal moves for the side to move.
 pub(crate) fn count_legal_moves(position: &Position, scratch: &mut MoveBuffer) -> usize {
+    count_legal_moves_with(MoveLegality::new(position), scratch)
+}
+
+/// Counts using already prepared geometry, including the existence fallback.
+fn count_legal_moves_with(legality: MoveLegality<'_>, scratch: &mut MoveBuffer) -> usize {
+    let position = legality.position;
     let color = position.side_to_move;
-    let constraints = LegalConstraints::new(position, color);
-    let common_case = constraints.king.is_some()
-        && constraints.non_king_targets == u64::MAX
-        && constraints.pinned == 0
-        && en_passant_mask(position, color) == 0;
+    let common_case = legality.constraints.bulk_count_is_safe(position);
     scratch.clear();
     let mut emitter = LegalEmitter {
-        position,
-        color,
-        constraints,
-        moves: scratch,
-        probe: None,
+        legality,
+        push: |mv| scratch.push(mv),
     };
     if !common_case {
-        generate_ordered_moves(position, false, &mut emitter);
-        return emitter.moves.as_slice().len();
+        generate_ordered_moves(position, MoveSet::All, &mut emitter);
+        return scratch.as_slice().len();
     }
 
     let bulk = count_pawn_moves(position, color) + count_piece_moves(position, color);
@@ -319,19 +373,18 @@ pub(crate) fn count_legal_moves(position: &Position, scratch: &mut MoveBuffer) -
         position,
         color,
         PieceKind::King,
-        &KING_OFFSETS,
         &mut emitter,
-        false,
+        piece_targets(position, color, MoveSet::All),
     );
     generate_castles(position, color, &mut emitter);
-    bulk + emitter.moves.as_slice().len()
+    bulk + scratch.as_slice().len()
 }
 
 /// Used for deciding only whether the side to move has any legal move.
 ///
 /// Callers that ask this question are testing for mate or stalemate, and the
 /// answer is overwhelmingly `true`, so the cost that matters is the cost of
-/// the affirmative case. In the same common case [`count_legal_moves`]
+/// the affirmative case. In the same common case [`count_legal_moves_with`]
 /// identifies — a present unchecked king, no absolutely pinned friendly
 /// piece, and no usable en-passant target — every movement-correct pawn,
 /// knight, and slider move is legal, so a non-zero bulk popcount already
@@ -340,35 +393,32 @@ pub(crate) fn count_legal_moves(position: &Position, scratch: &mut MoveBuffer) -
 /// count.
 ///
 /// The result is identical to `!legal_moves(position).is_empty()` by
-/// construction, since the fallback is [`count_legal_moves`], whose count is
+/// construction, since the fallback is [`count_legal_moves_with`], whose count is
 /// pinned to the generated list length by the perft cross-checks.
 ///
 /// # Arguments
 ///
 /// * `position` - position whose side to move is queried
+/// * `constraints` - its prepared legality constraints
 ///
 /// # Returns
 ///
 /// `true` when at least one fully legal move exists.
-pub(crate) fn has_legal_move(position: &Position) -> bool {
+fn has_legal_move(position: &Position, constraints: LegalConstraints) -> bool {
     let color = position.side_to_move;
-    let constraints = LegalConstraints::new(position, color);
-    let common_case = constraints.king.is_some()
-        && constraints.non_king_targets == u64::MAX
-        && constraints.pinned == 0
-        && en_passant_mask(position, color) == 0;
     // Both operands are non-negative popcount sums, so `a + b > 0` is exactly
     // `a > 0 || b > 0` -- but `||` stops at the first non-zero instead of
     // always paying for both. Pawns answer first because they do so most
-    // often. `count_legal_moves` still backs the uncommon cases, and the sum
+    // often. Exact counting still backs the uncommon cases, and the sum
     // at the other call site is left alone: there the value IS the count.
-    if common_case
+    if constraints.bulk_count_is_safe(position)
         && (count_pawn_moves(position, color) > 0 || count_piece_moves(position, color) > 0)
     {
         return true;
     }
     let mut scratch = MoveBuffer::default();
-    count_legal_moves(position, &mut scratch) > 0
+    let legality = MoveLegality::with_constraints(position, constraints);
+    count_legal_moves_with(legality, &mut scratch) > 0
 }
 
 /// Used for computing the geometric attacks produced by the piece occupying
@@ -451,12 +501,9 @@ pub(crate) fn is_square_attacked(position: &Position, square: Square, by: Color)
 ///
 /// # Returns
 ///
-/// `true` when the king exists and its square is attacked by the opponent;
-/// `false` when the king is absent.
+/// `true` when the king's square is attacked by the opponent.
 pub(crate) fn is_king_attacked(position: &Position, color: Color) -> bool {
-    position
-        .king_square(color)
-        .is_some_and(|king| is_square_attacked(position, king, color.opposite()))
+    is_square_attacked(position, position.king_square(color), color.opposite())
 }
 
 /// Used for finding the `color` pawns that attack `target` geometrically.
@@ -487,6 +534,9 @@ trait MoveEmitter {
     /// * `kind` - piece family performing the move
     /// * `mv` - encoded movement-correct move
     fn emit(&mut self, kind: PieceKind, mv: Move);
+
+    /// Emits one slider's reachable destinations in the stable ray order.
+    fn emit_sliders(&mut self, kind: PieceKind, from: Square, targets: u64);
 }
 
 /// Unfiltered sink backing the public pseudo-legal contracts.
@@ -507,15 +557,92 @@ impl MoveEmitter for PseudoEmitter<'_> {
     fn emit(&mut self, _kind: PieceKind, mv: Move) {
         self.moves.push(mv);
     }
+
+    #[inline]
+    fn emit_sliders(&mut self, kind: PieceKind, from: Square, targets: u64) {
+        emit_slider_targets(kind, from, targets, |mv| self.moves.push(mv));
+    }
+}
+
+/// Side-to-move check information shared by legal move queries at a node.
+///
+/// The immutable position borrow prevents reuse after a board change. Pin
+/// and evasion masks are prepared on the first legal move query, so a search
+/// that exits after checking the king pays only for the checker mask.
+pub struct CheckInfo<'a> {
+    /// Board held immutable for the lifetime of the view.
+    position: &'a Position,
+    /// Enemy pieces attacking the side-to-move king.
+    checkers: u64,
+    /// Non-king legality masks, populated only on a move query.
+    constraints: Option<LegalConstraints>,
+}
+
+impl<'a> CheckInfo<'a> {
+    /// Starts a view of the unchanged position with its checker mask.
+    pub(super) fn new(position: &'a Position) -> Self {
+        Self {
+            position,
+            checkers: position.side_to_move_checkers(),
+            constraints: None,
+        }
+    }
+
+    /// Returns the bitboard of pieces checking the side to move.
+    #[must_use]
+    pub const fn checkers(&self) -> u64 {
+        self.checkers
+    }
+
+    /// Returns whether the side to move is in check.
+    #[must_use]
+    pub const fn in_check(&self) -> bool {
+        self.checkers != 0
+    }
+
+    /// Clears and refills `out` with [`Position::legal_moves`] in order.
+    pub fn legal_moves_into(&mut self, out: &mut Vec<Move>) {
+        legal_moves_into(self, out, MoveSet::All);
+    }
+
+    /// Clears and refills `out` with [`Position::legal_tactical_moves`] in order.
+    pub fn legal_tactical_moves_into(&mut self, out: &mut Vec<Move>) {
+        legal_moves_into(self, out, MoveSet::Tactical);
+    }
+
+    /// Clears and refills `out` with [`Position::legal_quiet_moves_into`] output.
+    pub fn legal_quiet_moves_into(&mut self, out: &mut Vec<Move>) {
+        legal_moves_into(self, out, MoveSet::Quiet);
+    }
+
+    /// Returns whether the side to move has any fully legal move.
+    #[must_use]
+    pub fn has_legal_move(&mut self) -> bool {
+        has_legal_move(self.position, self.constraints())
+    }
+
+    /// Reuses the node's cached king, pin and evasion information.
+    fn legality(&mut self) -> MoveLegality<'a> {
+        MoveLegality::with_constraints(self.position, self.constraints())
+    }
+
+    /// Prepares the masks only when a move query first needs them.
+    fn constraints(&mut self) -> LegalConstraints {
+        let position = self.position;
+        let checkers = self.checkers;
+        *self
+            .constraints
+            .get_or_insert_with(|| LegalConstraints::new(position, checkers))
+    }
 }
 
 /// Immutable geometry shared by every move in one direct legal generation.
+#[derive(Clone, Copy)]
 struct LegalConstraints {
-    /// Used for anchoring absolute-pin rays at the friendly king, when one
-    /// exists.
-    king: Option<Square>,
-    /// Used for restricting non-king destinations to squares that resolve
-    /// zero or one checks; zero denotes double check.
+    /// Used for anchoring absolute-pin rays at the friendly king.
+    king: Square,
+    /// Evasion destinations for non-kings. All bits set means no check,
+    /// a capture-or-block mask means single check, and zero means double check.
     non_king_targets: u64,
     /// Used for marking friendly sources whose departure can uncover an
     /// enemy slider.
@@ -523,46 +650,84 @@ struct LegalConstraints {
 }
 
 impl LegalConstraints {
-    /// Used for deriving checker, evasion, and pin geometry once for one
-    /// side to move.
+    /// Derives evasion and pin geometry from the side-to-move checker mask.
     ///
-    /// Without a friendly king every destination is allowed and nothing is
-    /// pinned. With one checker the non-king targets shrink to that
+    /// With one checker the non-king targets shrink to that
     /// checker's capture-or-block squares; with two or more checkers they
     /// become empty so only king moves survive.
     ///
     /// # Arguments
     ///
     /// * `position` - position supplying attack and pin state
-    /// * `color` - side to move whose constraints are derived
+    /// * `checkers` - pieces found attacking the side-to-move king
     ///
     /// # Returns
     ///
     /// Constraint set valid for every move of one generation pass.
-    fn new(position: &Position, color: Color) -> Self {
-        let Some(king) = position.king_square(color) else {
-            return Self {
-                king: None,
-                non_king_targets: u64::MAX,
-                pinned: 0,
-            };
-        };
-        let checkers = attackers_to(position, king, color.opposite());
+    fn new(position: &Position, checkers: u64) -> Self {
+        #[cfg(test)]
+        existence_tests::CONSTRAINT_BUILDS.set(existence_tests::CONSTRAINT_BUILDS.get() + 1);
+        let color = position.side_to_move;
+        let king = position.king_square(color);
         let non_king_targets = match checkers.count_ones() {
             0 => u64::MAX,
-            1 => evasion_targets(position, king, square(checkers.trailing_zeros() as u8)),
+            // A pawn or king checker is adjacent and a knight is unaligned,
+            // so only a slider can have any blocking squares.
+            1 => checkers | BETWEEN[king.index() as usize][checkers.trailing_zeros() as usize],
             _ => 0,
         };
         Self {
-            king: Some(king),
+            king,
             non_king_targets,
             pinned: pinned_pieces(position, color),
         }
     }
+
+    /// Bulk popcounts are legal only when no non-king move needs a check,
+    /// pin, or en-passant test.
+    fn bulk_count_is_safe(self, position: &Position) -> bool {
+        self.non_king_targets == u64::MAX
+            && self.pinned == 0
+            && en_passant_mask(position, position.side_to_move) == 0
+    }
 }
 
-/// Direct legal sink shared by immutable search and mutable perft callers.
-struct LegalEmitter<'a> {
+/// Retains a geometrically valid double-push target if any capture leaves
+/// the capturing side's king safe.
+pub(super) fn legal_en_passant(
+    position: &Position,
+    color: Color,
+    target: Option<Square>,
+) -> Option<Square> {
+    let target = target?;
+    let mut pawns = pawn_attackers(position, target, color);
+    while pawns != 0 {
+        let from = square(pawns.trailing_zeros() as u8);
+        if en_passant_is_safe(position, color, from, target) {
+            return Some(target);
+        }
+        pawns &= pawns - 1;
+    }
+    None
+}
+
+/// The capturing pawn leaves its rank, the passed pawn disappears from
+/// that same rank, and the destination can block a checking line. Exclude
+/// the passed pawn from the attack masks as well as from occupancy.
+fn en_passant_is_safe(position: &Position, color: Color, from: Square, target: Square) -> bool {
+    let captured = square(from.row() * 8 + target.file()).bit();
+    let occupied = (position.occupancy() & !(from.bit() | captured)) | target.bit();
+    !is_square_attacked_with(
+        position,
+        position.king_square(color),
+        color.opposite(),
+        occupied,
+        captured,
+    )
+}
+
+/// Validates one or more movement-correct candidates from the same position.
+struct MoveLegality<'a> {
     /// Used for reading rules and attack state from the unchanged root
     /// position.
     position: &'a Position,
@@ -570,34 +735,20 @@ struct LegalEmitter<'a> {
     color: Color,
     /// Used for applying the generation-wide legality geometry.
     constraints: LegalConstraints,
-    /// Used for storing accepted moves in caller-owned fixed-capacity legal
-    /// output.
-    moves: &'a mut MoveBuffer,
-    /// Used for probing en passant and castling on one lazily cloned state,
-    /// reused across probes within the generation.
-    probe: Option<Position>,
 }
 
-impl<'a> LegalEmitter<'a> {
-    /// Used for creating one direct sink after deriving the immutable
-    /// constraints.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - unchanged root position for the whole generation
-    /// * `moves` - caller-owned output buffer for accepted legal moves
-    ///
-    /// # Returns
-    ///
-    /// Emitter bound to the position's side to move with no probe clone yet.
-    fn new(position: &'a Position, moves: &'a mut MoveBuffer) -> Self {
-        let color = position.side_to_move;
+impl<'a> MoveLegality<'a> {
+    /// Derives the immutable constraints once for the position's side to move.
+    fn new(position: &'a Position) -> Self {
+        CheckInfo::new(position).legality()
+    }
+
+    /// Reuses known geometry for another query of the same board.
+    fn with_constraints(position: &'a Position, constraints: LegalConstraints) -> Self {
         Self {
             position,
-            color,
-            constraints: LegalConstraints::new(position, color),
-            moves,
-            probe: None,
+            color: position.side_to_move,
+            constraints,
         }
     }
 
@@ -628,69 +779,51 @@ impl<'a> LegalEmitter<'a> {
         )
     }
 
-    /// Used for testing a castle's final king square under the post-castle
-    /// occupancy without cloning or mutating the position.
-    ///
-    /// Both castle participants are relocated to their FIDE destinations in a
-    /// derived occupancy, then the king's final square is scanned for enemy
-    /// attackers through the shared occupancy-parameterized attack query. This
-    /// reproduces exactly the make/unmake destination probe it replaces —
-    /// castling never captures, so the enemy attacker sets are unchanged — at
-    /// the cost of one attack scan instead of a full working clone.
+    /// Tests the king's source, transit and destination for a path-clear castle.
     ///
     /// # Arguments
     ///
-    /// * `right` - single castling permission bit identifying the castle
-    ///
-    /// # Returns
-    ///
-    /// `true` when the king's final square is unattacked after the castle, and
-    /// `false` when the castle geometry cannot be resolved.
-    fn castle_destination_is_safe(&self, right: u8) -> bool {
-        match self.position.castle_destination_and_occupancy(right) {
-            Some((king_to, occupancy)) => !is_square_attacked_with(
-                self.position,
-                king_to,
-                self.color.opposite(),
-                occupancy,
-                0,
-            ),
-            None => false,
+    /// * `right` - the castle whose king and rook paths have been cleared
+    fn castle_is_safe(&self, right: CastlingRight) -> bool {
+        if self.constraints.non_king_targets != u64::MAX {
+            return false;
         }
-    }
-
-    /// Used for performing a bounded exact special-move probe on one reused
-    /// clone.
-    ///
-    /// The clone is created on first use, mutated with the candidate move,
-    /// checked for a safe king, and restored, so the root position is never
-    /// touched.
-    ///
-    /// # Arguments
-    ///
-    /// * `mv` - candidate en-passant or castling move
-    ///
-    /// # Returns
-    ///
-    /// `true` when the move applies cleanly and leaves the friendly king
-    /// unattacked.
-    fn probe_is_legal(&mut self, mv: Move) -> bool {
-        let probe = self.probe.get_or_insert_with(|| self.position.clone());
-        let Ok(undo) = probe.make_move(mv) else {
+        let Some((king_to, final_occupancy)) =
+            self.position.castle_destination_and_occupancy(right)
+        else {
             return false;
         };
-        let legal = !is_king_attacked(probe, self.color);
-        probe.unmake_move(mv, undo);
-        legal
+        let king_from = self.constraints.king;
+        let enemy = self.color.opposite();
+        let transit_occupancy = self.position.occupancy() & !king_from.bit();
+        let first_file = king_from.file().min(king_to.file()) + 1;
+        let end_file = king_from.file().max(king_to.file());
+        for file in first_file..end_file {
+            let transit = square(king_from.row() * 8 + file);
+            // The rook stays on its source during transit. If the king crosses
+            // that square in Chess960, it takes over the same occupancy bit.
+            // Both participants are friendly, so the attacker sets stay intact.
+            if is_square_attacked_with(
+                self.position,
+                transit,
+                enemy,
+                transit_occupancy | transit.bit(),
+                0,
+            ) {
+                return false;
+            }
+        }
+        !is_square_attacked_with(self.position, king_to, enemy, final_occupancy, 0)
     }
 
     /// Used for applying the direct ordinary constraints or the exact
     /// special-move boundary.
     ///
-    /// Castling requires a safe transit plus an exact probe; other king
-    /// moves use the adjusted-occupancy destination test; en passant always
-    /// probes exactly. Remaining moves must land inside the evasion targets
-    /// and, when pinned, stay on their king ray.
+    /// Castling uses the cached source check and probes attacks across the
+    /// king's transit and final squares under the corresponding occupancies.
+    /// Other king moves use the adjusted-occupancy destination test. En passant
+    /// uses the occupancy after both pawns leave their squares. Remaining moves must land inside the evasion
+    /// targets and, when pinned, stay on their king ray.
     ///
     /// # Arguments
     ///
@@ -700,12 +833,11 @@ impl<'a> LegalEmitter<'a> {
     /// # Returns
     ///
     /// `true` when the move is fully legal for the side to move.
-    fn move_is_legal(&mut self, moving_kind: PieceKind, mv: Move) -> bool {
+    fn move_is_legal(&self, moving_kind: PieceKind, mv: Move) -> bool {
         if moving_kind == PieceKind::King {
             let king_piece = Piece::new(self.color, PieceKind::King);
             if let Some(right) = self.position.castle_right_for_move(king_piece, mv.to()) {
-                return self.position.castle_transit_is_safe(mv)
-                    && self.castle_destination_is_safe(right);
+                return self.castle_is_safe(right);
             }
             return self.king_destination_is_safe(mv);
         }
@@ -715,16 +847,14 @@ impl<'a> LegalEmitter<'a> {
                 .position
                 .is_en_passant_move(Piece::new(self.color, PieceKind::Pawn), mv)
         {
-            return self.probe_is_legal(mv);
+            return en_passant_is_safe(self.position, self.color, mv.from(), mv.to());
         }
 
         if self.constraints.non_king_targets & mv.to().bit() == 0 {
             return false;
         }
         if self.constraints.pinned & mv.from().bit() != 0 {
-            let Some(king_square) = self.constraints.king else {
-                return false;
-            };
+            let king_square = self.constraints.king;
             if !same_king_ray(king_square, mv.from(), mv.to()) {
                 return false;
             }
@@ -733,7 +863,13 @@ impl<'a> LegalEmitter<'a> {
     }
 }
 
-impl MoveEmitter for LegalEmitter<'_> {
+/// Sends legal moves straight to caller-owned storage, preserving order.
+struct LegalEmitter<'a, Push> {
+    legality: MoveLegality<'a>,
+    push: Push,
+}
+
+impl<Push: FnMut(Move)> MoveEmitter for LegalEmitter<'_, Push> {
     /// Used for appending one move only when the direct shared constraints
     /// accept it.
     ///
@@ -743,10 +879,54 @@ impl MoveEmitter for LegalEmitter<'_> {
     /// * `mv` - encoded movement-correct candidate move
     #[inline]
     fn emit(&mut self, kind: PieceKind, mv: Move) {
-        if self.move_is_legal(kind, mv) {
-            self.moves.push(mv);
+        if self.legality.move_is_legal(kind, mv) {
+            (self.push)(mv);
         }
     }
+
+    #[inline]
+    fn emit_sliders(&mut self, kind: PieceKind, from: Square, targets: u64) {
+        let constraints = self.legality.constraints;
+        let mut targets = targets & constraints.non_king_targets;
+        if constraints.pinned & from.bit() != 0 {
+            // A pinned slider can only move along the ray through its origin.
+            let king_rays = &attacks().slider_rays[constraints.king.index() as usize];
+            let pin_ray = king_rays
+                .iter()
+                .copied()
+                .find(|ray| ray & from.bit() != 0)
+                .unwrap_or(0);
+            targets &= pin_ray;
+        }
+        emit_slider_targets(kind, from, targets, &mut self.push);
+    }
+}
+
+/// Checks an internally encoded candidate without walking any piece list.
+pub(super) fn is_legal(position: &Position, mv: Move) -> bool {
+    let Some(moving) = position.piece_at(mv.from()) else {
+        return false;
+    };
+    let color = position.side_to_move;
+    if moving.color != color {
+        return false;
+    }
+
+    let to = mv.to().bit();
+    let movement_matches = if moving.kind == PieceKind::Pawn {
+        let targets = pawn_target_masks(position, color, mv.from().bit());
+        let promotes = to & (RANK_8 | RANK_1) != 0;
+        mv.promotion().is_some() == promotes
+            && to & (targets.single | targets.double | targets.left | targets.right) != 0
+    } else if mv.promotion().is_some() {
+        false
+    } else if let Some(right) = position.castle_right_for_move(moving, mv.to()) {
+        position.castle_path_is_clear(right)
+    } else {
+        let attacks = piece_attacks(moving.kind, mv.from().index(), position.occupancy());
+        to & attacks & piece_targets(position, color, MoveSet::All) != 0
+    };
+    movement_matches && MoveLegality::new(position).move_is_legal(moving.kind, mv)
 }
 
 /// Used for emitting all pseudo-legal moves through the translated bitboard
@@ -759,7 +939,20 @@ impl MoveEmitter for LegalEmitter<'_> {
 fn generate_pseudo_legal_moves(position: &Position, moves: &mut MoveBuffer) {
     moves.clear();
     let mut emitter = PseudoEmitter { moves };
-    generate_ordered_moves(position, false, &mut emitter);
+    generate_ordered_moves(position, MoveSet::All, &mut emitter);
+}
+
+/// Used for emitting captures, en passant, and quiet/capture promotions only.
+///
+/// # Arguments
+///
+/// * `position` - position whose side to move is generated for
+/// * `moves` - reusable output buffer, cleared before generation
+#[cfg(test)]
+fn generate_pseudo_legal_tacticals(position: &Position, moves: &mut MoveBuffer) {
+    moves.clear();
+    let mut emitter = PseudoEmitter { moves };
+    generate_ordered_moves(position, MoveSet::Tactical, &mut emitter);
 }
 
 /// Used for walking every piece family once in the stable observable Janus
@@ -771,32 +964,43 @@ fn generate_pseudo_legal_moves(position: &Position, moves: &mut MoveBuffer) {
 /// # Arguments
 ///
 /// * `position` - position whose side to move is generated for
-/// * `tactical` - `true` to restrict emission to captures and promotions
+/// * `moves` - selected subsequence of the complete list
 /// * `emitter` - sink deciding whether emitted moves are kept
-fn generate_ordered_moves(position: &Position, tactical: bool, emitter: &mut impl MoveEmitter) {
+fn generate_ordered_moves(position: &Position, moves: MoveSet, emitter: &mut impl MoveEmitter) {
     let color = position.side_to_move;
-    generate_pawns(position, color, emitter, tactical);
-    generate_jumps(
-        position,
-        color,
-        PieceKind::Knight,
-        &KNIGHT_OFFSETS,
-        emitter,
-        tactical,
-    );
-    generate_sliders(position, color, PieceKind::Bishop, emitter, tactical);
-    generate_sliders(position, color, PieceKind::Rook, emitter, tactical);
-    generate_sliders(position, color, PieceKind::Queen, emitter, tactical);
-    generate_jumps(
-        position,
-        color,
-        PieceKind::King,
-        &KING_OFFSETS,
-        emitter,
-        tactical,
-    );
-    if !tactical {
+    let allowed = piece_targets(position, color, moves);
+    generate_pawns(position, color, emitter, moves);
+    generate_jumps(position, color, PieceKind::Knight, emitter, allowed);
+    generate_sliders(position, color, PieceKind::Bishop, emitter, allowed);
+    generate_sliders(position, color, PieceKind::Rook, emitter, allowed);
+    generate_sliders(position, color, PieceKind::Queen, emitter, allowed);
+    generate_jumps(position, color, PieceKind::King, emitter, allowed);
+    if moves != MoveSet::Tactical {
         generate_castles(position, color, emitter);
+    }
+}
+
+/// Board-wide destination mask for non-pawns. Castling has its own emitter
+/// because its internal target can be occupied by the friendly rook.
+fn piece_targets(position: &Position, color: Color, moves: MoveSet) -> u64 {
+    let enemy_king = position.piece_bitboard(Piece::new(color.opposite(), PieceKind::King));
+    match moves {
+        MoveSet::All => !position.color_occupancy(color) & !enemy_king,
+        MoveSet::Tactical => position.color_occupancy(color.opposite()) & !enemy_king,
+        MoveSet::Quiet => !position.occupancy(),
+    }
+}
+
+/// Movement geometry for non-pawns, before masking friendly or enemy targets.
+#[inline]
+fn piece_attacks(kind: PieceKind, from: u8, occupancy: u64) -> u64 {
+    match kind {
+        PieceKind::Knight => attacks().knights[from as usize],
+        PieceKind::King => attacks().kings[from as usize],
+        PieceKind::Bishop => bishop_attacks(from, occupancy),
+        PieceKind::Rook => rook_attacks(from, occupancy),
+        PieceKind::Queen => bishop_attacks(from, occupancy) | rook_attacks(from, occupancy),
+        PieceKind::Pawn => unreachable!("pawns use direction-specific target masks"),
     }
 }
 
@@ -814,53 +1018,51 @@ fn generate_ordered_moves(position: &Position, tactical: bool, emitter: &mut imp
 /// * `position` - position supplying pawn, occupancy, and en-passant state
 /// * `color` - side whose pawns are generated
 /// * `emitter` - sink deciding whether emitted moves are kept
-/// * `tactical` - `true` to emit only captures, en passant, and promotions
+/// * `moves` - selected subsequence of pawn moves
 fn generate_pawns(
     position: &Position,
     color: Color,
     emitter: &mut impl MoveEmitter,
-    tactical: bool,
+    moves: MoveSet,
 ) {
     let pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
     let PawnTargets {
-        single,
-        double,
-        left: left_capture,
-        right: right_capture,
-    } = pawn_target_masks(position, color);
+        mut single,
+        mut double,
+        mut left,
+        mut right,
+    } = pawn_target_masks(position, color, pawns);
 
-    let (single_sources, double_sources, left_sources, right_sources, promotion_sources) =
-        if color == Color::White {
-            (
-                single << 8,
-                double << 16,
-                left_capture << 9,
-                right_capture << 7,
-                (single & RANK_8) << 8,
-            )
-        } else {
-            (
-                single >> 8,
-                double >> 16,
-                left_capture >> 7,
-                right_capture >> 9,
-                (single & RANK_1) >> 8,
-            )
-        };
-    let emitted_single_sources = if tactical {
-        promotion_sources
+    let promotion_rank = if color == Color::White {
+        RANK_8
     } else {
-        single_sources
+        RANK_1
     };
-    let emitted_double_sources = if tactical { 0 } else { double_sources };
-    let mut sources = pawns;
+    match moves {
+        MoveSet::All => {}
+        MoveSet::Tactical => {
+            single &= promotion_rank;
+            double = 0;
+        }
+        MoveSet::Quiet => {
+            single &= !promotion_rank;
+            left = 0;
+            right = 0;
+        }
+    }
+    let (single_sources, double_sources, left_sources, right_sources) = if color == Color::White {
+        (single << 8, double << 16, left << 9, right << 7)
+    } else {
+        (single >> 8, double >> 16, left >> 7, right >> 9)
+    };
+    let mut sources = single_sources | double_sources | left_sources | right_sources;
     while sources != 0 {
         let from_index = sources.trailing_zeros() as u8;
         sources &= sources - 1;
         let from = square(from_index);
         let from_bit = 1_u64 << from_index;
 
-        if emitted_single_sources & from_bit != 0 {
+        if single_sources & from_bit != 0 {
             let target = if color == Color::White {
                 from_index - 8
             } else {
@@ -869,7 +1071,7 @@ fn generate_pawns(
             emit_pawn_move(from, square(target), emitter);
         }
 
-        if emitted_double_sources & from_bit != 0 {
+        if double_sources & from_bit != 0 {
             let target = if color == Color::White {
                 from_index - 16
             } else {
@@ -923,14 +1125,14 @@ struct PawnTargets {
 ///
 /// # Arguments
 ///
-/// * `position` - position supplying pawn, occupancy, and en-passant state
+/// * `position` - position supplying occupancy and en-passant state
 /// * `color` - side whose pawn destinations are computed
+/// * `pawns` - sources to consider, either all friendly pawns or one pawn
 ///
 /// # Returns
 ///
 /// The four whole-board destination masks for `color`'s pawns.
-fn pawn_target_masks(position: &Position, color: Color) -> PawnTargets {
-    let pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
+fn pawn_target_masks(position: &Position, color: Color, pawns: u64) -> PawnTargets {
     let empty = !position.occupancy();
     let enemies = position.color_occupancy(color.opposite())
         & !position.piece_bitboard(Piece::new(color.opposite(), PieceKind::King));
@@ -973,7 +1175,8 @@ fn pawn_target_masks(position: &Position, color: Color) -> PawnTargets {
 ///
 /// Number of legal pawn moves including every promotion choice.
 fn count_pawn_moves(position: &Position, color: Color) -> usize {
-    let targets = pawn_target_masks(position, color);
+    let pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
+    let targets = pawn_target_masks(position, color, pawns);
     let promotion_rank = if color == Color::White {
         RANK_8
     } else {
@@ -1059,21 +1262,18 @@ fn emit_pawn_move(from: Square, to: Square, emitter: &mut impl MoveEmitter) {
     }
 }
 
-/// Used for emitting leaper targets through translated masks and the stable
-/// Janus delta order.
+/// Emits leaper moves in the stable Janus offset order.
 ///
-/// Attack masks come from the shared tables, but targets are walked in the
-/// caller's offset order so emission matches the pre-existing observable
-/// sequence. The enemy king is never a target.
+/// The shared tables provide the attack mask and the destinations in offset
+/// order. The enemy king is never a target.
 ///
 /// # Arguments
 ///
 /// * `position` - position supplying piece bitboards and occupancies
 /// * `color` - side whose leapers are generated
 /// * `kind` - leaper family, either knight or king
-/// * `offsets` - file/row deltas fixing the per-origin emission order
 /// * `emitter` - sink deciding whether emitted moves are kept
-/// * `captures_only` - `true` to restrict targets to enemy pieces
+/// * `allowed` - destinations admitted by the selected move set
 ///
 /// # Panics
 ///
@@ -1083,33 +1283,28 @@ fn generate_jumps(
     position: &Position,
     color: Color,
     kind: PieceKind,
-    offsets: &[(i8, i8)],
     emitter: &mut impl MoveEmitter,
-    captures_only: bool,
+    allowed: u64,
 ) {
-    let own = position.color_occupancy(color);
-    let enemy_king = position.piece_bitboard(Piece::new(color.opposite(), PieceKind::King));
-    let captures = position.color_occupancy(color.opposite()) & !enemy_king;
+    let tables = attacks();
+    let (masks, destinations) = match kind {
+        PieceKind::Knight => (&tables.knights, &tables.knight_destinations),
+        PieceKind::King => (&tables.kings, &tables.king_destinations),
+        _ => unreachable!("only knights and kings make jumps"),
+    };
     let mut pieces = position.piece_bitboard(Piece::new(color, kind));
     while pieces != 0 {
         let from_index = pieces.trailing_zeros() as u8;
         pieces &= pieces - 1;
+        let targets = masks[from_index as usize] & allowed;
+        if targets == 0 {
+            continue;
+        }
         let from = square(from_index);
-        let attacks = match kind {
-            PieceKind::Knight => attacks().knights[from_index as usize],
-            PieceKind::King => attacks().kings[from_index as usize],
-            _ => unreachable!("jump generation requires a leaper"),
-        };
-        let targets = if captures_only {
-            attacks & captures
-        } else {
-            attacks & !own & !enemy_king
-        };
-        for &(file_delta, row_delta) in offsets {
-            if let Some(to_index) = offset(from_index, file_delta, row_delta) {
-                if targets & (1_u64 << to_index) != 0 {
-                    emitter.emit(kind, Move::new(from, square(to_index), None));
-                }
+        let ordered = &destinations[from_index as usize];
+        for &to in &ordered.squares[..ordered.len as usize] {
+            if targets & (1_u64 << to) != 0 {
+                emitter.emit(kind, Move::new(from, square(to), None));
             }
         }
     }
@@ -1128,20 +1323,17 @@ fn generate_jumps(
 /// * `kind` - slider family selecting the ray range
 /// * `from` - slider origin square
 /// * `targets` - precomputed reachable-target bitboard
-/// * `rays` - empty-board rays of the origin in [`QUEEN_DIRECTIONS`] order
-/// * `emitter` - sink deciding whether emitted moves are kept
+/// * `push` - sink receiving the moves in order
 ///
 /// # Panics
 ///
 /// Panics via `unreachable!` when `kind` is not a bishop, rook, or queen.
 #[inline]
-fn emit_slider_targets(
-    kind: PieceKind,
-    from: Square,
-    targets: u64,
-    rays: &[u64; 8],
-    emitter: &mut impl MoveEmitter,
-) {
+fn emit_slider_targets(kind: PieceKind, from: Square, targets: u64, mut push: impl FnMut(Move)) {
+    if targets == 0 {
+        return;
+    }
+    let rays = &attacks().slider_rays[from.index() as usize];
     let directions = match kind {
         PieceKind::Bishop => 0..4,
         PieceKind::Rook => 4..8,
@@ -1157,7 +1349,7 @@ fn emit_slider_targets(
                 (u64::BITS - 1 - ray_targets.leading_zeros()) as u8
             };
             ray_targets ^= 1_u64 << to_index;
-            emitter.emit(kind, Move::new(from, square(to_index), None));
+            push(Move::new(from, square(to_index), None));
         }
     }
 }
@@ -1175,7 +1367,7 @@ fn emit_slider_targets(
 /// * `color` - side whose sliders are generated
 /// * `kind` - slider family, one of bishop, rook, or queen
 /// * `emitter` - sink deciding whether emitted moves are kept
-/// * `captures_only` - `true` to restrict targets to enemy pieces
+/// * `allowed` - destinations admitted by the selected move set
 ///
 /// # Panics
 ///
@@ -1185,38 +1377,15 @@ fn generate_sliders(
     color: Color,
     kind: PieceKind,
     emitter: &mut impl MoveEmitter,
-    captures_only: bool,
+    allowed: u64,
 ) {
     let occupancy = position.occupancy();
-    let own = position.color_occupancy(color);
-    let enemy_king = position.piece_bitboard(Piece::new(color.opposite(), PieceKind::King));
-    let captures = position.color_occupancy(color.opposite()) & !enemy_king;
-    let slider_rays = &attacks().slider_rays;
     let mut pieces = position.piece_bitboard(Piece::new(color, kind));
     while pieces != 0 {
         let from_index = pieces.trailing_zeros() as u8;
         pieces &= pieces - 1;
-        let from = square(from_index);
-        let attacks = match kind {
-            PieceKind::Bishop => bishop_attacks(from_index, occupancy),
-            PieceKind::Rook => rook_attacks(from_index, occupancy),
-            PieceKind::Queen => {
-                bishop_attacks(from_index, occupancy) | rook_attacks(from_index, occupancy)
-            }
-            _ => unreachable!("slider generation requires bishop, rook, or queen"),
-        };
-        let targets = if captures_only {
-            attacks & captures
-        } else {
-            attacks & !own & !enemy_king
-        };
-        emit_slider_targets(
-            kind,
-            from,
-            targets,
-            &slider_rays[from_index as usize],
-            emitter,
-        );
+        let targets = piece_attacks(kind, from_index, occupancy) & allowed;
+        emitter.emit_sliders(kind, square(from_index), targets);
     }
 }
 
@@ -1233,11 +1402,9 @@ fn generate_sliders(
 /// * `color` - side whose castles are generated
 /// * `emitter` - sink deciding whether emitted moves are kept
 fn generate_castles(position: &Position, color: Color, emitter: &mut impl MoveEmitter) {
-    let Some(king) = position.kings[color.index()] else {
-        return;
-    };
+    let king = position.king_square(color);
     for kingside in [true, false] {
-        let right = Position::right_for(color, kingside);
+        let right = CastlingRight::for_side(color, kingside);
         if position.castling_rights.contains(right) && position.castle_path_is_clear(right) {
             if let Some(target) = position.castle_move_target(right) {
                 emitter.emit(PieceKind::King, Move::new(king, target, None));
@@ -1293,7 +1460,7 @@ fn en_passant_mask(position: &Position, color: Color) -> u64 {
 ///
 /// Bitboard of every `by` piece attacking `target` under the current
 /// occupancy.
-fn attackers_to(position: &Position, target: Square, by: Color) -> u64 {
+pub(super) fn attackers_to(position: &Position, target: Square, by: Color) -> u64 {
     attackers_to_with(position, target, by, position.occupancy())
 }
 
@@ -1344,56 +1511,6 @@ pub(crate) fn attackers_to_with(
         | rook_checkers
 }
 
-/// Used for computing the capture-or-block destinations that resolve one
-/// concrete checker.
-///
-/// Non-slider checkers (and sliders not aligned with the king) can only be
-/// captured, so the result is the checker's own bit. An aligned bishop,
-/// rook, or queen additionally allows every square between the king and the
-/// checker as a blocking destination.
-///
-/// # Arguments
-///
-/// * `position` - position supplying the checker's identity
-/// * `king` - checked king's square
-/// * `checker` - the single checking piece's square
-///
-/// # Returns
-///
-/// Bitboard of destinations that end the check for non-king moves.
-fn evasion_targets(position: &Position, king: Square, checker: Square) -> u64 {
-    let Some(piece) = position.piece_at(checker) else {
-        return checker.bit();
-    };
-    let file_delta = checker.file() as i8 - king.file() as i8;
-    let row_delta = checker.row() as i8 - king.row() as i8;
-    let orthogonal = (file_delta == 0 || row_delta == 0) && (file_delta != 0 || row_delta != 0);
-    let diagonal = file_delta != 0 && file_delta.abs() == row_delta.abs();
-    let aligned_slider = match piece.kind {
-        PieceKind::Bishop => diagonal,
-        PieceKind::Rook => orthogonal,
-        PieceKind::Queen => orthogonal || diagonal,
-        _ => false,
-    };
-    if !aligned_slider {
-        return checker.bit();
-    }
-
-    let file_step = file_delta.signum();
-    let row_step = row_delta.signum();
-    let mut targets = 0_u64;
-    let mut distance = 1_i8;
-    while let Some(index) = offset(king.index(), file_step * distance, row_step * distance) {
-        let candidate = square(index);
-        targets |= candidate.bit();
-        if candidate == checker {
-            return targets;
-        }
-        distance += 1;
-    }
-    checker.bit()
-}
-
 /// Used for testing whether `to` remains on the pinned source's ray from
 /// `king`.
 ///
@@ -1418,99 +1535,29 @@ fn same_king_ray(king: Square, from: Square, to: Square) -> bool {
     from_file * to_row == from_row * to_file && from_file * to_file + from_row * to_row > 0
 }
 
-/// Used for finding friendly pieces absolutely pinned to `color`'s king.
-///
-/// Rook and bishop directions are scanned from the king outward, but only
-/// when the empty-board line guards show a matching enemy slider on a shared
-/// line. A missing king pins nothing.
-///
-/// # Arguments
-///
-/// * `position` - position supplying piece bitboards and occupancy
-/// * `color` - side whose pinned pieces are collected
-///
-/// # Returns
-///
-/// Bitboard of `color` pieces whose departure would expose the king to an
-/// enemy slider.
+/// Finds friendly pieces whose departure would expose their king to an enemy
+/// slider. Only a single occupied interior square on an aligned enemy
+/// slider's ray can be pinned, and the blocker must be friendly.
 pub(crate) fn pinned_pieces(position: &Position, color: Color) -> u64 {
-    let Some(king) = position.king_square(color) else {
-        return 0;
-    };
+    let king = position.king_square(color).index() as usize;
     let enemy = color.opposite();
-    let enemy_rook_queen = position.piece_bitboard(Piece::new(enemy, PieceKind::Rook))
-        | position.piece_bitboard(Piece::new(enemy, PieceKind::Queen));
-    let enemy_bishop_queen = position.piece_bitboard(Piece::new(enemy, PieceKind::Bishop))
-        | position.piece_bitboard(Piece::new(enemy, PieceKind::Queen));
+    let queens = position.piece_bitboard(Piece::new(enemy, PieceKind::Queen));
+    let rooks = position.piece_bitboard(Piece::new(enemy, PieceKind::Rook));
+    let bishops = position.piece_bitboard(Piece::new(enemy, PieceKind::Bishop));
+    let mut sliders = (attacks().rook_lines[king] & (rooks | queens))
+        | (attacks().bishop_lines[king] & (bishops | queens));
     let own = position.color_occupancy(color);
     let occupied = position.occupancy();
-    let mut pinned = 0_u64;
-    if attacks().rook_lines[king.index() as usize] & enemy_rook_queen != 0 {
-        for &(file_delta, row_delta) in &ROOK_DIRECTIONS {
-            pinned |=
-                pinned_in_direction(king, own, occupied, enemy_rook_queen, file_delta, row_delta);
-        }
-    }
-    if attacks().bishop_lines[king.index() as usize] & enemy_bishop_queen != 0 {
-        for &(file_delta, row_delta) in &BISHOP_DIRECTIONS {
-            pinned |= pinned_in_direction(
-                king,
-                own,
-                occupied,
-                enemy_bishop_queen,
-                file_delta,
-                row_delta,
-            );
+    let mut pinned = 0;
+    while sliders != 0 {
+        let target = sliders.trailing_zeros() as usize;
+        sliders &= sliders - 1;
+        let blockers = BETWEEN[king][target] & occupied;
+        if blockers.is_power_of_two() {
+            pinned |= blockers & own;
         }
     }
     pinned
-}
-
-/// Used for finding the single friendly blocker pinned on one ray, if any.
-///
-/// Walking outward from the king, the first occupied square must hold a
-/// friendly piece and the next occupied square must hold a matching enemy
-/// slider for a pin to exist; any other arrangement yields no pin.
-///
-/// # Arguments
-///
-/// * `king` - friendly king anchoring the ray
-/// * `own` - friendly occupancy bitboard
-/// * `occupied` - full-board occupancy bitboard
-/// * `enemy_sliders` - enemy sliders able to pin along this ray family
-/// * `file_delta` - per-step file component of the ray
-/// * `row_delta` - per-step row component of the ray
-///
-/// # Returns
-///
-/// Single-bit mask of the pinned friendly piece, or `0` when nothing is
-/// pinned on this ray.
-fn pinned_in_direction(
-    king: Square,
-    own: u64,
-    occupied: u64,
-    enemy_sliders: u64,
-    file_delta: i8,
-    row_delta: i8,
-) -> u64 {
-    let mut candidate = 0_u64;
-    let mut distance = 1_i8;
-    while let Some(index) = offset(king.index(), file_delta * distance, row_delta * distance) {
-        let bit = 1_u64 << index;
-        if occupied & bit != 0 {
-            if candidate == 0 && own & bit != 0 {
-                candidate = bit;
-            } else {
-                return if candidate != 0 && enemy_sliders & bit != 0 {
-                    candidate
-                } else {
-                    0
-                };
-            }
-        }
-        distance += 1;
-    }
-    0
 }
 
 /// Used for testing attacks with a caller-supplied occupancy and optional
@@ -1569,7 +1616,7 @@ fn is_square_attacked_with(
         && rook_attacks(square.index(), occupancy) & rook_queens != 0
 }
 
-/// Used for building an edge-clipped jump attack mask for one origin square.
+/// Builds the attack mask and the ordered, on-board jumps from one origin.
 ///
 /// # Arguments
 ///
@@ -1578,11 +1625,21 @@ fn is_square_attacked_with(
 ///
 /// # Returns
 ///
-/// Bitboard of every offset target that stays on the board.
-fn jump_attacks(square: u8, offsets: &[(i8, i8)]) -> u64 {
-    offsets.iter().fold(0_u64, |mask, &(file, row)| {
-        mask | offset(square, file, row).map_or(0, |target| 1_u64 << target)
-    })
+/// The attack bitboard and destination indices in offset order.
+const fn jump_attacks(square: u8, offsets: &[(i8, i8); 8]) -> (u64, JumpDestinations) {
+    let mut mask = 0_u64;
+    let mut destinations = JumpDestinations::EMPTY;
+    let mut next = 0;
+    while next < offsets.len() {
+        let (file, row) = offsets[next];
+        if let Some(target) = Square::offset_index(square, file, row) {
+            mask |= 1_u64 << target;
+            destinations.squares[destinations.len as usize] = target;
+            destinations.len += 1;
+        }
+        next += 1;
+    }
+    (mask, destinations)
 }
 
 /// Used for building a one-direction empty-board line excluding its origin.
@@ -1596,15 +1653,43 @@ fn jump_attacks(square: u8, offsets: &[(i8, i8)]) -> u64 {
 /// # Returns
 ///
 /// Bitboard of every square along the direction until the board edge.
-fn line(square: u8, file_delta: i8, row_delta: i8) -> u64 {
+const fn ray_mask(square: u8, file_delta: i8, row_delta: i8) -> u64 {
     let mut mask = 0_u64;
     let mut distance = 1_i8;
-    while let Some(target) = offset(square, file_delta * distance, row_delta * distance) {
+    while let Some(target) =
+        Square::offset_index(square, file_delta * distance, row_delta * distance)
+    {
         mask |= 1_u64 << target;
         distance += 1;
     }
     mask
 }
+
+/// Strictly interior squares on each rank, file, or diagonal, indexed by its
+/// two endpoints. Identical or unaligned endpoints give an empty mask.
+///
+/// Store the accumulated mask before adding the destination to exclude both
+/// ends. The array is built in the static initializer at compile time.
+static BETWEEN: [[u64; 64]; 64] = {
+    let mut between = [[0; 64]; 64];
+    let mut from = 0;
+    while from < 64 {
+        let mut direction = 0;
+        while direction < QUEEN_DIRECTIONS.len() {
+            let (file, row) = QUEEN_DIRECTIONS[direction];
+            let mut mask = 0;
+            let mut distance = 1;
+            while let Some(to) = Square::offset_index(from, file * distance, row * distance) {
+                between[from as usize][to as usize] = mask;
+                mask |= 1_u64 << to;
+                distance += 1;
+            }
+            direction += 1;
+        }
+        from += 1;
+    }
+    between
+};
 
 /// Used for building pawn attacks from one origin square for the requested
 /// color.
@@ -1620,34 +1705,16 @@ fn line(square: u8, file_delta: i8, row_delta: i8) -> u64 {
 /// # Returns
 ///
 /// Bitboard of at most two diagonal attack targets.
-fn pawn_attacks(square: u8, color: Color) -> u64 {
-    let row_delta = if color == Color::White { -1 } else { 1 };
-    [-1, 1].into_iter().fold(0_u64, |mask, file_delta| {
-        mask | offset(square, file_delta, row_delta).map_or(0, |target| 1_u64 << target)
-    })
-}
-
-/// Used for applying a signed file/top-origin-row delta to a validated
-/// square index.
-///
-/// # Arguments
-///
-/// * `square` - origin square index in 0..64
-/// * `file_delta` - signed file displacement
-/// * `row_delta` - signed top-origin row displacement
-///
-/// # Returns
-///
-/// `Some` target index when the displaced coordinates stay on the board,
-/// `None` otherwise.
-fn offset(square: u8, file_delta: i8, row_delta: i8) -> Option<u8> {
-    let file = (square & 7) as i8 + file_delta;
-    let row = (square >> 3) as i8 + row_delta;
-    if (0..8).contains(&file) && (0..8).contains(&row) {
-        Some((row * 8 + file) as u8)
-    } else {
-        None
+const fn pawn_attacks(square: u8, color: Color) -> u64 {
+    let row_delta = if matches!(color, Color::White) { -1 } else { 1 };
+    let mut mask = 0_u64;
+    if let Some(target) = Square::offset_index(square, -1, row_delta) {
+        mask |= 1_u64 << target;
     }
+    if let Some(target) = Square::offset_index(square, 1, row_delta) {
+        mask |= 1_u64 << target;
+    }
+    mask
 }
 
 /// Used for converting a proven in-range board index to its typed square.
@@ -1660,11 +1727,187 @@ fn offset(square: u8, file_delta: i8, row_delta: i8) -> Option<u8> {
 ///
 /// Typed square for the given index.
 ///
-/// # Panics
-///
-/// Panics when `index` is not a valid board index, which would indicate a
-/// violated move-generation invariant.
+/// Generator indices are produced from bit scans and offsets proven on the
+/// board, so the mask applied here never changes a valid index. Debug builds
+/// assert that: an index of 64 or more (for example the `trailing_zeros` of an
+/// empty bitboard) would otherwise wrap silently to a valid square.
 #[inline]
 fn square(index: u8) -> Square {
-    Square::new(index).expect("move-generation index is on board")
+    debug_assert!(index < 64, "square index {index} is off the board");
+    Square::from_low_bits(u16::from(index))
+}
+
+/// Tests pinning the debug-build guard on generator square indices.
+#[cfg(test)]
+mod square_index_tests {
+    use super::square;
+
+    /// Used for proving the last on-board index converts exactly.
+    #[test]
+    fn the_last_board_index_is_h1() {
+        assert_eq!(square(63).index(), 63);
+    }
+
+    /// Used for proving an off-board index is a loud failure in debug builds.
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "off the board")]
+    fn an_off_board_index_panics_in_debug_builds() {
+        let _ = square(64);
+    }
+}
+
+/// Tests pinning the short-circuited legal-move existence predicate.
+#[cfg(test)]
+mod existence_tests {
+    use crate::{Position, Square};
+    use std::cell::Cell;
+
+    std::thread_local! {
+        /// Counts geometry builds on the current test thread.
+        pub(super) static CONSTRAINT_BUILDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// A pin forces the existence query through the exact-count fallback.
+    #[test]
+    fn existence_fallback_builds_constraints_once() {
+        let position =
+            Position::from_fen("k3r3/8/8/8/8/8/4R3/4K3 w - - 0 1").expect("fixture parses");
+        CONSTRAINT_BUILDS.set(0);
+        assert!(position.has_legal_move());
+        assert_eq!(CONSTRAINT_BUILDS.get(), 1);
+    }
+
+    /// Make and undo carry only the checker mask for the current board.
+    #[test]
+    fn checker_cache_follows_real_and_null_moves() {
+        let fixtures = [
+            ("k7/8/8/8/8/8/8/1R5K w - - 0 1", "b1b8", "b8"),
+            ("4k3/8/8/3pP3/8/8/8/K3R3 w - d6 0 1", "e5d6", "e1"),
+            ("7k/P7/8/8/8/8/8/7K w - - 0 1", "a7a8q", "a8"),
+            ("5k2/8/8/8/8/8/8/4K2R w K - 0 1", "e1g1", "f1"),
+        ];
+        for (fen, mv, checker) in fixtures {
+            let mut position = Position::from_fen(fen).expect("fixture parses");
+            assert!(!position.in_check_cached());
+            assert_eq!(position.checkers, 0);
+            let mv = position.parse_uci_move(mv).expect("fixture move is legal");
+            let undo = position.make_move(mv).expect("fixture move applies");
+            assert_eq!(position.checkers, super::super::CHECKERS_UNKNOWN);
+            assert!(position.in_check_cached());
+            let checker = checker.parse::<Square>().expect("checker square parses");
+            assert_eq!(position.check_info().checkers(), checker.bit());
+            let child = position.clone();
+            assert!(position.make_null().is_err());
+            assert_eq!(position.checkers, child.checkers);
+            position.unmake_move(mv, undo);
+            assert_eq!(position.checkers, 0);
+            assert!(!position.check_info().in_check());
+
+            let undo = position.make_null().expect("root is not in check");
+            assert_eq!(position.checkers, super::super::CHECKERS_UNKNOWN);
+            let in_check = super::is_king_attacked(&position, position.side_to_move());
+            assert_eq!(position.in_check_cached(), in_check);
+            position.unmake_null(undo);
+            assert_eq!(position.checkers, 0);
+        }
+    }
+
+    /// Multiple move queries at the same node share the check and pin masks.
+    #[test]
+    fn check_info_reuses_geometry_across_move_queries() {
+        let bit = |name: &str| name.parse::<Square>().expect("fixture square").bit();
+        let fixtures = [
+            ("k3r3/8/8/8/8/8/4R3/4K3 w - - 0 1", 0, bit("e2")),
+            ("k7/8/8/8/1b6/8/3R4/4K3 w - - 0 1", 0, bit("d2")),
+            ("k3r3/8/8/8/8/4R3/4R3/4K3 w - - 0 1", 0, 0),
+            ("k3r3/8/8/8/8/8/4n3/4K3 w - - 0 1", 0, 0),
+            ("k3r3/8/8/8/8/8/8/2B1K3 w - - 0 1", bit("e8"), 0),
+            ("k3r3/8/8/8/1b6/8/8/4K3 w - - 0 1", bit("e8") | bit("b4"), 0),
+            ("k7/8/8/8/8/5n2/8/4K3 w - - 0 1", bit("f3"), 0),
+            ("k7/8/8/4KPpr/8/8/8/8 w - g6 0 1", 0, 0),
+            ("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1", 0, 0),
+        ];
+        for (fen, checkers, pinned) in fixtures {
+            let position = Position::from_fen(fen).expect("fixture parses");
+            let expected = position.legal_moves_slow();
+            let mut moves = Vec::new();
+            CONSTRAINT_BUILDS.set(0);
+            let mut checks = position.check_info();
+            assert_eq!(checks.checkers(), checkers, "{fen}");
+            assert_eq!(
+                checks.in_check(),
+                position.in_check(position.side_to_move())
+            );
+            assert_eq!(CONSTRAINT_BUILDS.get(), 0, "{fen}");
+            checks.legal_tactical_moves_into(&mut moves);
+            assert!(
+                moves.iter().copied().eq(expected
+                    .iter()
+                    .copied()
+                    .filter(|mv| position.is_capture(*mv) || mv.promotion().is_some())),
+                "{fen}"
+            );
+            checks.legal_quiet_moves_into(&mut moves);
+            assert!(
+                moves.iter().copied().eq(expected
+                    .iter()
+                    .copied()
+                    .filter(|mv| !position.is_capture(*mv) && mv.promotion().is_none())),
+                "{fen}"
+            );
+            assert_eq!(checks.has_legal_move(), !expected.is_empty(), "{fen}");
+            checks.legal_moves_into(&mut moves);
+            assert_eq!(moves, expected, "{fen}");
+            assert_eq!(checks.constraints().pinned, pinned, "{fen}");
+            assert_eq!(CONSTRAINT_BUILDS.get(), 1, "{fen}");
+        }
+    }
+
+    /// Used for proving the short-circuited `has_legal_move` matches ground truth.
+    ///
+    /// `STR-20260817-426` replaced `count_pawn_moves + count_piece_moves > 0`
+    /// with `||`. THE PERFT ORACLES DO NOT COVER THIS: perft enumerates moves
+    /// and never consults this predicate, so a wrong answer here would leave
+    /// every perft count intact while mis-reporting mate and stalemate. The
+    /// only meaningful oracle is the full legal move list, so that is what
+    /// this compares against -- including one ply deeper, where the pinned,
+    /// in-check and en-passant states the `common_case` guard rejects live.
+    #[test]
+    fn has_legal_move_agrees_with_the_full_move_list() {
+        let fens = [
+            "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+            "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+            "8/2p5/3p4/KP5r/1R3p1k/8/4P1P1/8 w - - 0 1",
+            "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+            "k7/8/1Q6/8/8/8/8/7K b - - 0 1",
+            "rnbqkbnr/pppp1ppp/8/4p3/6P1/5P2/PPPPP2P/RNBQKBNR b KQkq - 0 2",
+            "4k3/8/8/8/8/8/4p3/4K3 w - - 0 1",
+            "8/8/8/2k5/8/8/2K5/8 w - - 0 1",
+            "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5Q2/PPPP1PPP/RNB1K1NR b KQkq - 0 1",
+        ];
+        let mut compared = 0;
+        for fen in fens {
+            let position = Position::from_fen(fen).expect("fixture parses");
+            assert_eq!(
+                position.has_legal_move(),
+                !position.legal_moves().is_empty(),
+                "{fen}"
+            );
+            compared += 1;
+            for mv in position.legal_moves() {
+                let mut child = position.clone();
+                if child.make_move(mv).is_err() {
+                    continue;
+                }
+                assert_eq!(
+                    child.has_legal_move(),
+                    !child.legal_moves().is_empty(),
+                    "{fen} after {mv}"
+                );
+                compared += 1;
+            }
+        }
+        assert!(compared >= 163, "coverage shrank: {compared}");
+    }
 }

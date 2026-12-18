@@ -12,9 +12,14 @@
 //! checked tensor manifest, so model inspection and execution cannot disagree
 //! about tensor boundaries or resource limits.
 
-use std::fmt;
+// Parses untrusted input: failures are `Err`, never a panic. Tests keep their
+// unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use crate::loader_error::{loader_error, try_filled_vec};
+use std::borrow::Cow;
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Used for identifying a CRTK BT4 container by its four-byte signature.
@@ -22,23 +27,19 @@ use std::path::{Path, PathBuf};
 /// The structural parser rejects any file whose first four bytes are not
 /// exactly `b"BT4J"`.
 const MAGIC: [u8; 4] = *b"BT4J";
-/// Used for bounding the oldest container layout understood by the
-/// structural parser.
-///
-/// Versions below this value are rejected with
-/// [`Bt4ErrorKind::UnsupportedVersion`].
-const MIN_VERSION: u32 = 1;
-/// Used for bounding the newest container layout understood by the
-/// structural parser.
-///
-/// Versions above this value are rejected with
-/// [`Bt4ErrorKind::UnsupportedVersion`].
-const MAX_VERSION: u32 = 2;
+/// The only CRTK container version accepted by the parser.
+const VERSION: u32 = 2;
 /// Used for capping the byte length of any length-prefixed header string.
 ///
 /// [`Parser::string`] rejects longer declared lengths before allocating the
 /// string buffer.
 const MAX_STRING_BYTES: u32 = 1_000_000;
+/// Used for capping how many characters of an unrecognised header string an
+/// error message quotes.
+///
+/// [`unsupported`] keeps a rejected string of up to [`MAX_STRING_BYTES`]
+/// from becoming a megabyte-long diagnostic or `info string` line.
+const MAX_ECHOED_STRING_CHARS: usize = 64;
 /// Used for capping the value of one architecture dimension.
 ///
 /// [`Parser::dimension`] and [`checked_add`] enforce this bound so later
@@ -46,8 +47,7 @@ const MAX_STRING_BYTES: u32 = 1_000_000;
 const MAX_DIMENSION: u32 = 65_536;
 /// Used for capping the number of encoder blocks accepted in one sequence.
 ///
-/// Both the main transformer body and the policy-head encoder sequence are
-/// counted against this limit through [`Parser::count`].
+/// The transformer body is counted against this limit by [`Parser::count`].
 const MAX_ENCODER_BLOCKS: u32 = 256;
 /// Used for capping the number of `f32` values accepted in one tensor.
 ///
@@ -85,8 +85,7 @@ pub enum Bt4ErrorKind {
     /// Used for reporting that the byte stream is truncated or otherwise
     /// malformed.
     Format,
-    /// Used for reporting a container version outside the supported v1/v2
-    /// range.
+    /// Used for reporting a container version other than BT4J v2.
     UnsupportedVersion,
     /// Used for reporting tensor dimensions that do not implement the
     /// architecture they advertise.
@@ -99,135 +98,36 @@ pub enum Bt4ErrorKind {
     Backend,
 }
 
-/// Error returned while parsing or loading a CRTK BT4 file.
-///
-/// Combines a stable [`Bt4ErrorKind`] category with a human-readable message
-/// and, for filesystem failures, the underlying [`io::Error`] exposed through
-/// the standard `source` chain.
-#[derive(Debug)]
-pub struct Bt4Error {
-    /// Used for storing the stable category suitable for programmatic
-    /// handling.
-    kind: Bt4ErrorKind,
-    /// Used for storing human-readable context for the failed field or
-    /// operation.
-    message: String,
-    /// Used for storing the underlying I/O error when the failure originated
-    /// in the filesystem.
-    source: Option<io::Error>,
-}
-
-impl Bt4Error {
-    /// Used for creating a format or architecture error without an underlying
-    /// source.
-    ///
-    /// # Arguments
-    ///
-    /// * `kind` - stable error category
-    /// * `message` - human-readable context for the failed field or operation
-    ///
-    /// # Returns
-    ///
-    /// Error carrying the category and message with no source error.
-    pub(crate) fn new(kind: Bt4ErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-            source: None,
-        }
-    }
-
-    /// Used for wrapping an I/O error while preserving a task-specific
-    /// diagnostic.
-    ///
-    /// # Arguments
-    ///
-    /// * `message` - task-specific context for the failed operation
-    /// * `source` - underlying filesystem or read error
-    ///
-    /// # Returns
-    ///
-    /// Error of kind [`Bt4ErrorKind::Io`] chaining the source error.
-    fn io(message: impl Into<String>, source: io::Error) -> Self {
-        Self {
-            kind: Bt4ErrorKind::Io,
-            message: message.into(),
-            source: Some(source),
-        }
-    }
-
-    /// Used for retrieving the stable error category.
-    ///
-    /// # Returns
-    ///
-    /// The [`Bt4ErrorKind`] recorded when the error was constructed.
-    #[must_use]
-    pub const fn kind(&self) -> Bt4ErrorKind {
-        self.kind
-    }
-}
-
-impl fmt::Display for Bt4Error {
-    /// Used for writing the context-rich diagnostic without duplicating the
-    /// source text.
-    ///
-    /// The wrapped I/O error, when present, remains reachable through
-    /// `std::error::Error::source` instead of being repeated here.
-    ///
-    /// # Arguments
-    ///
-    /// * `f` - destination formatter
-    ///
-    /// # Returns
-    ///
-    /// Propagated formatter result.
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", self.message)
-    }
-}
-
-impl std::error::Error for Bt4Error {
-    /// Used for exposing the wrapped I/O failure, when one exists.
-    ///
-    /// # Returns
-    ///
-    /// The underlying [`io::Error`] for I/O failures, otherwise `None`.
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        self.source
-            .as_ref()
-            .map(|source| source as &(dyn std::error::Error + 'static))
+loader_error! {
+    /// A categorized BT4 load or backend failure with a diagnostic.
+    /// Filesystem failures expose their original I/O error through the source chain.
+    pub struct Bt4Error {
+        kind: Bt4ErrorKind,
+        io: "BT4 I/O error",
+        new: pub(crate),
+        format: Format,
+        source: source
     }
 }
 
 /// LC0 input-plane interpretation recorded in a BT4 model.
 ///
-/// The header stores this choice as a string; the parser accepts exactly the
-/// three spellings listed on the variants and rejects everything else.
+/// The parser accepts the legacy `CLASSICAL_112` plane layout.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bt4InputFormat {
     /// Used for selecting the classical 112 LC0 planes with the legacy
     /// auxiliary-plane semantics (`CLASSICAL_112`).
     Classical112,
-    /// Used for selecting the classical 112 planes whose castling state is
-    /// encoded explicitly (`CASTLING_PLANE_112`).
-    CastlingPlane112,
-    /// Used for selecting BT4's canonical side-to-move-oriented 112-plane
-    /// representation (`BT4_CANONICAL_112`).
-    Canonical112,
 }
 
 /// Position embedding strategy recorded in a BT4 model.
 ///
-/// The header stores this choice as a string; `PE_DENSE` is only accepted for
-/// version-2 containers.
+/// The v2 header records whether the input uses learned dense preprocessing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bt4InputEmbedding {
     /// Used for indicating that no learned positional representation is
     /// appended or projected (`NONE`).
     None,
-    /// Used for indicating that a one-hot square-identity position map is
-    /// appended to every input token (`PE_MAP`).
-    PositionMap,
     /// Used for indicating the v2 dense positional projection and
     /// normalization tensors (`PE_DENSE`).
     PositionDense,
@@ -295,7 +195,7 @@ pub struct Bt4V2Extensions {
     pub has_smolgen: bool,
 }
 
-/// Architecture metadata shared by the v1 and v2 CRTK BT4 containers.
+/// Architecture metadata for CRTK BT4J v2 containers.
 ///
 /// All fields are validated by `Parser::parse_header` before any tensor is
 /// accepted, so a constructed value always describes a self-consistent
@@ -331,7 +231,7 @@ pub struct Bt4Architecture {
     pub layer_norm_epsilon: f32,
     /// Used for storing the version-2-only dimensions and optional-block
     /// flags.
-    pub v2: Option<Bt4V2Extensions>,
+    pub v2: Bt4V2Extensions,
 }
 
 /// Location of one length-prefixed float32 tensor inside the model file.
@@ -361,8 +261,6 @@ pub struct Bt4Model {
     /// Used for storing the path reopened by lazy tensor loading and numeric
     /// validation.
     path: PathBuf,
-    /// Used for storing the validated container version.
-    version: u32,
     /// Used for storing the parsed architecture header.
     architecture: Bt4Architecture,
     /// Used for storing the ordered tensor locations established by the
@@ -375,7 +273,7 @@ pub struct Bt4Model {
 }
 
 impl Bt4Model {
-    /// Used for opening a v1 or v2 CRTK BT4 file and validating its complete
+    /// Used for opening a CRTK BT4J v2 file and validating its complete
     /// tensor layout.
     ///
     /// Weight payloads are seeked over rather than retained, keeping peak
@@ -392,12 +290,13 @@ impl Bt4Model {
     ///
     /// # Errors
     ///
-    /// Returns an error when the file cannot be read, is not a v1/v2 CRTK BT4
-    /// container, contains an invalid or unsupported tensor layout, or
-    /// exceeds a file-size or parameter-count safety limit.
+    /// Returns an error when the path does not name a regular file, the file
+    /// cannot be read, it is not a CRTK BT4J v2 container, it contains an
+    /// invalid or unsupported tensor layout, or it exceeds a file-size or
+    /// parameter-count safety limit.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Bt4Error> {
         let path = path.as_ref();
-        let file = File::open(path).map_err(|error| {
+        let file = crate::regular_file::open_regular_file(path).map_err(|error| {
             Bt4Error::io(format!("cannot open BT4 model {}", path.display()), error)
         })?;
         let file_bytes = file
@@ -405,45 +304,32 @@ impl Bt4Model {
             .map_err(|error| Bt4Error::io("cannot read BT4 model metadata", error))?
             .len();
         if file_bytes > MAX_MODEL_BYTES {
-            return Err(Bt4Error::new(
-                Bt4ErrorKind::ResourceLimit,
-                format!("BT4 model is {file_bytes} bytes; safety limit is {MAX_MODEL_BYTES}"),
-            ));
+            return Err(Bt4Error::resource_limit(format!(
+                "BT4 model is {file_bytes} bytes; safety limit is {MAX_MODEL_BYTES}"
+            )));
         }
         let mut parser = Parser::new(file, file_bytes);
-        let (version, architecture) = parser.parse_header()?;
-        parser.parse_weights(version, &architecture)?;
+        let architecture = parser.parse_header()?;
+        parser.parse_weights(&architecture)?;
         if parser.position != file_bytes {
-            return Err(Bt4Error::new(
-                Bt4ErrorKind::Format,
-                format!(
-                    "unexpected trailing bytes in BT4 model: parsed {}, file has {}",
-                    parser.position, file_bytes
-                ),
-            ));
+            return Err(Bt4Error::invalid_format(format!(
+                "unexpected trailing bytes in BT4 model: parsed {}, file has {}",
+                parser.position, file_bytes
+            )));
         }
         if parser.parameter_count > MAX_MODEL_PARAMETERS {
-            return Err(Bt4Error::new(
-                Bt4ErrorKind::ResourceLimit,
-                format!(
-                    "BT4 model has {} parameters; safety limit is {MAX_MODEL_PARAMETERS}",
-                    parser.parameter_count
-                ),
-            ));
+            return Err(Bt4Error::resource_limit(format!(
+                "BT4 model has {} parameters; safety limit is {MAX_MODEL_PARAMETERS}",
+                parser.parameter_count
+            )));
         }
         let mut owned_path = PathBuf::new();
         owned_path
             .try_reserve(path.as_os_str().len())
-            .map_err(|_| {
-                Bt4Error::new(
-                    Bt4ErrorKind::ResourceLimit,
-                    "cannot reserve the BT4 model path",
-                )
-            })?;
+            .map_err(|_| Bt4Error::resource_limit("cannot reserve the BT4 model path"))?;
         owned_path.push(path);
         Ok(Self {
             path: owned_path,
-            version,
             architecture,
             parameter_count: parser.parameter_count,
             tensors: parser.tensors,
@@ -451,12 +337,10 @@ impl Bt4Model {
         })
     }
 
-    /// Used for retrieving the CRTK BT4 container version (1 or 2).
-    ///
-    /// Only versions inside the supported range survive [`Self::open`].
+    /// Returns the CRTK container version validated by [`Self::open`].
     #[must_use]
     pub const fn version(&self) -> u32 {
-        self.version
+        VERSION
     }
 
     /// Used for retrieving the parsed architecture metadata.
@@ -492,14 +376,43 @@ impl Bt4Model {
     /// Used for retrieving the exact file size observed when the manifest was
     /// parsed.
     ///
-    /// Later lazy reads compare the live file length against this value and
-    /// refuse to touch a model that changed on disk.
+    /// Later lazy reads require a regular file and compare its live length
+    /// against this value. Same-length content changes are not detected.
     #[must_use]
     pub const fn file_bytes(&self) -> u64 {
         self.file_bytes
     }
 
-    /// Used for loading one tensor by manifest index.
+    /// Used for reopening regular payload storage and checking its length against admission.
+    ///
+    /// The regular-file guard follows symlinks and refuses special files before
+    /// opening them. It does not defend against a local process racing the
+    /// metadata check and open. Nor does the length check establish content
+    /// identity: callers must preserve the model after parsing. Same-length
+    /// replacements and changes after this check are not detected here.
+    /// The returned handle owns the subsequent reads.
+    ///
+    /// # Errors
+    ///
+    /// Reports a non-regular path, open/metadata failures or a length different
+    /// from the manifest's.
+    fn reopen_tensor_file(&self) -> Result<File, Bt4Error> {
+        let file = crate::regular_file::open_regular_file(&self.path)
+            .map_err(|error| Bt4Error::io("cannot reopen BT4 model", error))?;
+        let actual = file
+            .metadata()
+            .map_err(|error| Bt4Error::io("cannot read BT4 model metadata", error))?
+            .len();
+        if actual != self.file_bytes {
+            return Err(Bt4Error::invalid_format(format!(
+                "BT4 model changed after parsing: {} bytes became {actual}",
+                self.file_bytes
+            )));
+        }
+        Ok(file)
+    }
+
+    /// Used for decoding one tensor by manifest index through the finite-value validator.
     ///
     /// The model file is reopened, checked against the recorded length, and
     /// the requested payload is decoded through the finite-value validator.
@@ -515,18 +428,14 @@ impl Bt4Model {
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid index, a file that changed after it was
-    /// opened, an I/O failure, or a non-finite tensor value.
+    /// Returns an error for an invalid index, a non-regular path, a changed file
+    /// length, an I/O failure, a failed allocation, or a non-finite tensor value.
+    /// The caller must preserve the file's contents after manifest admission.
     pub fn load_tensor(&self, index: usize) -> Result<Vec<f32>, Bt4Error> {
         let tensor = self.tensors.get(index).ok_or_else(|| {
-            Bt4Error::new(
-                Bt4ErrorKind::Format,
-                format!("BT4 tensor index {index} is out of range"),
-            )
+            Bt4Error::invalid_format(format!("BT4 tensor index {index} is out of range"))
         })?;
-        let mut file = File::open(&self.path)
-            .map_err(|error| Bt4Error::io("cannot reopen BT4 model", error))?;
-        ensure_same_file_length(&file, self.file_bytes)?;
+        let mut file = self.reopen_tensor_file()?;
         let mut buffer = zeroed_bytes(TENSOR_READ_BUFFER_BYTES, "BT4 tensor read buffer")?;
         load_tensor_values(&mut file, tensor, &mut buffer)
     }
@@ -541,19 +450,16 @@ impl Bt4Model {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file changed, an allocation cannot be reserved,
-    /// an I/O operation fails, or any decoded parameter is non-finite.
+    /// Returns an error if the path is no longer a regular file, its length
+    /// changed, an allocation cannot be reserved, an I/O operation fails, or any
+    /// decoded parameter is non-finite. The caller must preserve the file's
+    /// contents after manifest admission.
     pub(crate) fn load_all_tensors(&self) -> Result<Vec<Vec<f32>>, Bt4Error> {
-        let mut file = File::open(&self.path)
-            .map_err(|error| Bt4Error::io("cannot reopen BT4 model", error))?;
-        ensure_same_file_length(&file, self.file_bytes)?;
+        let mut file = self.reopen_tensor_file()?;
         let mut tensors = Vec::new();
-        tensors.try_reserve_exact(self.tensors.len()).map_err(|_| {
-            Bt4Error::new(
-                Bt4ErrorKind::ResourceLimit,
-                "cannot reserve BT4 tensor table",
-            )
-        })?;
+        tensors
+            .try_reserve_exact(self.tensors.len())
+            .map_err(|_| Bt4Error::resource_limit("cannot reserve BT4 tensor table"))?;
         let mut buffer = zeroed_bytes(TENSOR_READ_BUFFER_BYTES, "BT4 tensor read buffer")?;
         for tensor in &self.tensors {
             tensors.push(load_tensor_values(&mut file, tensor, &mut buffer)?);
@@ -570,12 +476,12 @@ impl Bt4Model {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file changed, cannot be read, or contains a NaN
-    /// or infinite parameter.
+    /// Returns an error if the path is no longer a regular file, its length
+    /// changed, the read buffer cannot be allocated, the file cannot be read, or
+    /// a parameter is NaN or infinite. The caller must preserve the file's
+    /// contents after manifest admission.
     pub fn validate_numeric_weights(&self) -> Result<(), Bt4Error> {
-        let mut file = File::open(&self.path)
-            .map_err(|error| Bt4Error::io("cannot reopen BT4 model", error))?;
-        ensure_same_file_length(&file, self.file_bytes)?;
+        let mut file = self.reopen_tensor_file()?;
         let mut buffer = zeroed_bytes(TENSOR_READ_BUFFER_BYTES, "BT4 tensor read buffer")?;
         let chunk_capacity = u64::try_from(buffer.len() / 4)
             .map_err(|_| shape("numeric validation buffer size overflows u64"))?;
@@ -596,10 +502,10 @@ impl Bt4Model {
                         chunk[0], chunk[1], chunk[2], chunk[3],
                     ]));
                     if !value.is_finite() {
-                        return Err(Bt4Error::new(
-                            Bt4ErrorKind::Format,
-                            format!("{} contains a non-finite value at {index}", tensor.name),
-                        ));
+                        return Err(Bt4Error::invalid_format(format!(
+                            "{} contains a non-finite value at {index}",
+                            tensor.name
+                        )));
                     }
                     index += 1;
                 }
@@ -667,17 +573,14 @@ fn load_tensor_values(
 ) -> Result<Vec<f32>, Bt4Error> {
     debug_assert_eq!(buffer.len() % 4, 0);
     let count = usize::try_from(tensor.elements).map_err(|_| {
-        Bt4Error::new(
-            Bt4ErrorKind::ResourceLimit,
-            format!("{} does not fit in addressable memory", tensor.name),
-        )
+        Bt4Error::resource_limit(format!(
+            "{} does not fit in addressable memory",
+            tensor.name
+        ))
     })?;
     let mut values = Vec::new();
     values.try_reserve_exact(count).map_err(|_| {
-        Bt4Error::new(
-            Bt4ErrorKind::ResourceLimit,
-            format!("cannot reserve {} float values", tensor.name),
-        )
+        Bt4Error::resource_limit(format!("cannot reserve {} float values", tensor.name))
     })?;
     file.seek(SeekFrom::Start(tensor.byte_offset))
         .map_err(|error| Bt4Error::io(format!("cannot seek to {}", tensor.name), error))?;
@@ -692,10 +595,10 @@ fn load_tensor_values(
             let value =
                 f32::from_bits(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]));
             if !value.is_finite() {
-                return Err(Bt4Error::new(
-                    Bt4ErrorKind::Format,
-                    format!("{} contains a non-finite value at {element}", tensor.name),
-                ));
+                return Err(Bt4Error::invalid_format(format!(
+                    "{} contains a non-finite value at {element}",
+                    tensor.name
+                )));
             }
             values.push(value);
             element += 1;
@@ -726,44 +629,9 @@ fn load_tensor_values(
 /// Returns [`Bt4ErrorKind::ResourceLimit`] when the capacity overflows or the
 /// allocator refuses it.
 fn zeroed_bytes(length: usize, label: &str) -> Result<Vec<u8>, Bt4Error> {
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(length).map_err(|_| {
-        Bt4Error::new(
-            Bt4ErrorKind::ResourceLimit,
-            format!("cannot reserve {length} bytes for {label}"),
-        )
-    })?;
-    bytes.resize(length, 0);
-    Ok(bytes)
-}
-
-/// Used for rejecting a model whose length changed after its manifest was
-/// established.
-///
-/// Lazy tensor reads trust byte offsets recorded during the structural pass;
-/// a resized file would silently invalidate them, so it is refused instead.
-///
-/// # Arguments
-///
-/// * `file` - freshly reopened model file
-/// * `expected` - byte length captured by the structural pass
-///
-/// # Errors
-///
-/// Returns an error when the metadata cannot be read or the current length
-/// differs from `expected`.
-fn ensure_same_file_length(file: &File, expected: u64) -> Result<(), Bt4Error> {
-    let actual = file
-        .metadata()
-        .map_err(|error| Bt4Error::io("cannot read BT4 model metadata", error))?
-        .len();
-    if actual != expected {
-        return Err(Bt4Error::new(
-            Bt4ErrorKind::Format,
-            format!("BT4 model changed after parsing: {expected} bytes became {actual}"),
-        ));
-    }
-    Ok(())
+    try_filled_vec(length, 0, || {
+        Bt4Error::resource_limit(format!("cannot reserve {length} bytes for {label}"))
+    })
 }
 
 /// Input/output dimensions of one serialized row-major dense layer.
@@ -823,34 +691,33 @@ impl Parser {
         }
     }
 
-    /// Used for reading and validating the common container header and v2
-    /// extension.
+    /// Used for reading and validating the v2 container header and its extensions.
     ///
-    /// Checks the magic signature, the supported version range, the input
+    /// Checks the magic signature, the supported container version, the input
     /// format and embedding vocabulary, dimension bounds, the positivity of
-    /// the layer-norm epsilon, head divisibility, and — for version 2 — the
+    /// the layer-norm epsilon, head divisibility, and the
     /// extension flags including the `tokens * tokens` smolgen constraint.
     ///
     /// # Returns
     ///
-    /// Validated container version paired with the parsed architecture.
+    /// Validated v2 architecture.
     ///
     /// # Errors
     ///
     /// Returns an error for a bad magic value, an unsupported version, an
     /// unknown format, embedding, or activation string, an out-of-range
     /// dimension, or an inconsistent v2 extension header.
-    fn parse_header(&mut self) -> Result<(u32, Bt4Architecture), Bt4Error> {
+    fn parse_header(&mut self) -> Result<Bt4Architecture, Bt4Error> {
         let mut magic = [0_u8; 4];
         self.read_exact(&mut magic, "BT4 magic")?;
         if magic != MAGIC {
-            return Err(Bt4Error::new(Bt4ErrorKind::Format, "invalid BT4 magic"));
+            return Err(Bt4Error::invalid_format("invalid BT4 magic"));
         }
         let version = self.u32("BT4 version")?;
-        if !(MIN_VERSION..=MAX_VERSION).contains(&version) {
+        if version != VERSION {
             return Err(Bt4Error::new(
                 Bt4ErrorKind::UnsupportedVersion,
-                format!("unsupported BT4 version {version}; expected 1 or 2"),
+                format!("unsupported BT4 version {version}; expected {VERSION}"),
             ));
         }
         let name = self.string("architecture name")?;
@@ -859,15 +726,12 @@ impl Parser {
         }
         let input_format = match self.string("input format")?.as_str() {
             "CLASSICAL_112" => Bt4InputFormat::Classical112,
-            "CASTLING_PLANE_112" => Bt4InputFormat::CastlingPlane112,
-            "BT4_CANONICAL_112" => Bt4InputFormat::Canonical112,
-            other => return Err(shape(format!("unsupported BT4 input format {other}"))),
+            other => return Err(unsupported("BT4 input format", other)),
         };
         let input_embedding = match self.string("input embedding")?.as_str() {
             "NONE" => Bt4InputEmbedding::None,
-            "PE_MAP" => Bt4InputEmbedding::PositionMap,
-            "PE_DENSE" if version == 2 => Bt4InputEmbedding::PositionDense,
-            other => return Err(shape(format!("unsupported BT4 input embedding {other}"))),
+            "PE_DENSE" => Bt4InputEmbedding::PositionDense,
+            other => return Err(unsupported("BT4 input embedding", other)),
         };
         let input_channels = self.dimension("input channels")?;
         let tokens = self.dimension("tokens")?;
@@ -882,136 +746,68 @@ impl Parser {
         if embedding_size % attention_heads != 0 {
             return Err(shape("embedding size is not divisible by attention heads"));
         }
-        let v2 = if version == 2 {
-            let ffn_hidden_size = self.dimension("FFN hidden size")?;
-            let smolgen_hidden_channels = self.dimension("smolgen hidden channels")?;
-            let smolgen_hidden_size = self.dimension("smolgen hidden size")?;
-            let smolgen_per_head_dim = self.dimension("smolgen per-head dimension")?;
-            let smolgen_global_size = self.dimension("smolgen global size")?;
-            let default_activation = self.activation("default activation")?;
-            let smolgen_activation = self.activation("smolgen activation")?;
-            let ffn_activation = self.activation("FFN activation")?;
-            let has_input_preproc = self.boolean("has input preproc")?;
-            let has_input_embedding_ffn = self.boolean("has input embedding FFN")?;
-            let has_input_gates = self.boolean("has input gates")?;
-            let has_smolgen = self.boolean("has smolgen")?;
-            if input_embedding == Bt4InputEmbedding::PositionDense && !has_input_preproc {
-                return Err(shape("PE_DENSE requires input preprocessing"));
+        let ffn_hidden_size = self.dimension("FFN hidden size")?;
+        let smolgen_hidden_channels = self.dimension("smolgen hidden channels")?;
+        let smolgen_hidden_size = self.dimension("smolgen hidden size")?;
+        let smolgen_per_head_dim = self.dimension("smolgen per-head dimension")?;
+        let smolgen_global_size = self.dimension("smolgen global size")?;
+        let default_activation = self.activation("default activation")?;
+        let smolgen_activation = self.activation("smolgen activation")?;
+        let ffn_activation = self.activation("FFN activation")?;
+        let has_input_preproc = self.boolean("has input preproc")?;
+        let has_input_embedding_ffn = self.boolean("has input embedding FFN")?;
+        let has_input_gates = self.boolean("has input gates")?;
+        let has_smolgen = self.boolean("has smolgen")?;
+        if input_embedding == Bt4InputEmbedding::PositionDense && !has_input_preproc {
+            return Err(shape("PE_DENSE requires input preprocessing"));
+        }
+        if has_smolgen {
+            let expected = checked_mul(tokens, tokens, "tokens squared")?;
+            if smolgen_global_size != expected {
+                return Err(shape("smolgen global size must equal tokens squared"));
             }
-            if has_smolgen {
-                let expected = checked_mul(tokens, tokens, "tokens squared")?;
-                if smolgen_global_size != expected {
-                    return Err(shape("smolgen global size must equal tokens squared"));
-                }
-            }
-            Some(Bt4V2Extensions {
-                ffn_hidden_size,
-                smolgen_hidden_channels,
-                smolgen_hidden_size,
-                smolgen_per_head_dim,
-                smolgen_global_size,
-                default_activation,
-                smolgen_activation,
-                ffn_activation,
-                has_input_preproc,
-                has_input_embedding_ffn,
-                has_input_gates,
-                has_smolgen,
-            })
-        } else {
-            None
+        }
+        let v2 = Bt4V2Extensions {
+            ffn_hidden_size,
+            smolgen_hidden_channels,
+            smolgen_hidden_size,
+            smolgen_per_head_dim,
+            smolgen_global_size,
+            default_activation,
+            smolgen_activation,
+            ffn_activation,
+            has_input_preproc,
+            has_input_embedding_ffn,
+            has_input_gates,
+            has_smolgen,
         };
-        Ok((
-            version,
-            Bt4Architecture {
-                name,
-                input_format,
-                input_embedding,
-                input_channels,
-                tokens,
-                embedding_size,
-                encoder_layers,
-                attention_heads,
-                policy_size,
-                layer_norm_epsilon,
-                v2,
-            },
-        ))
+        Ok(Bt4Architecture {
+            name,
+            input_format,
+            input_embedding,
+            input_channels,
+            tokens,
+            embedding_size,
+            encoder_layers,
+            attention_heads,
+            policy_size,
+            layer_norm_epsilon,
+            v2,
+        })
     }
 
-    /// Used for walking the version-specific tensor grammar and validating
-    /// cross-layer shapes.
+    /// Walks the v2 tensor grammar and checks cross-layer shapes before payload reads.
     ///
-    /// Version 1 reads a single input embedding sized for the optional
-    /// position map; version 2 delegates to [`Self::parse_v2_input`]. Both
-    /// versions then parse the encoder body (with the v2 residual-alpha
-    /// constant when applicable), the optional shared smolgen tensor, and the
-    /// policy and value heads.
-    ///
-    /// # Arguments
-    ///
-    /// * `version` - validated container version (1 or 2)
-    /// * `architecture` - parsed header the tensor stream must implement
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when any tensor dimension, count, activation, or
-    /// residual-alpha value contradicts the architecture header.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the v2 extensions are absent when the shared smolgen tensor
-    /// is parsed; the preceding `is_some_and` guard makes this unreachable.
-    fn parse_weights(
-        &mut self,
-        version: u32,
-        architecture: &Bt4Architecture,
-    ) -> Result<(), Bt4Error> {
-        if version == 1 {
-            let projected = match architecture.input_embedding {
-                Bt4InputEmbedding::None => architecture.input_channels,
-                Bt4InputEmbedding::PositionMap => checked_add(
-                    architecture.input_channels,
-                    architecture.tokens,
-                    "position-map width",
-                )?,
-                Bt4InputEmbedding::PositionDense => {
-                    return Err(shape("PE_DENSE is not part of BT4 v1"));
-                }
-            };
-            let embedding = self.dense("input.embedding")?;
-            expect_dense(
-                embedding,
-                projected,
-                architecture.embedding_size,
-                "input embedding",
-            )?;
-        } else {
-            self.parse_v2_input(architecture)?;
-        }
-        #[allow(
-            // The serialized model stores f32, while the Java exporter derives
-            // this pinned constant in double precision before narrowing it.
-            clippy::cast_possible_truncation
-        )]
-        let expected_residual_alpha = architecture
-            .v2
-            .as_ref()
-            .map(|_| (2.0_f64 * f64::from(architecture.encoder_layers)).powf(-0.25) as f32);
-        self.encoder_blocks(
-            "body",
-            architecture.encoder_layers,
-            architecture.embedding_size,
-            Some(architecture.attention_heads),
-            architecture.v2.as_ref(),
-            expected_residual_alpha,
-        )?;
-        if architecture
-            .v2
-            .as_ref()
-            .is_some_and(|extensions| extensions.has_smolgen)
-        {
-            let extensions = architecture.v2.as_ref().expect("checked above");
+    /// Returns an error for inconsistent tensor dimensions, counts or metadata.
+    fn parse_weights(&mut self, architecture: &Bt4Architecture) -> Result<(), Bt4Error> {
+        self.parse_v2_input(architecture)?;
+        let extensions = &architecture.v2;
+        // The Java exporter computes the pinned residual scale in double precision.
+        #[allow(clippy::cast_possible_truncation)]
+        let expected_residual_alpha =
+            (2.0_f64 * f64::from(architecture.encoder_layers)).powf(-0.25) as f32;
+        self.encoder_blocks(architecture, expected_residual_alpha)?;
+        if extensions.has_smolgen {
             let expected = u64::from(checked_mul(
                 extensions.smolgen_per_head_dim,
                 extensions.smolgen_global_size,
@@ -1040,16 +836,8 @@ impl Parser {
     ///
     /// Returns an error when a preprocessing, embedding, gate, or FFN tensor
     /// contradicts the widths declared by the architecture header.
-    ///
-    /// # Panics
-    ///
-    /// Panics if called for an architecture without v2 extensions;
-    /// [`Self::parse_weights`] only invokes it for version-2 containers.
     fn parse_v2_input(&mut self, architecture: &Bt4Architecture) -> Result<(), Bt4Error> {
-        let extension = architecture
-            .v2
-            .as_ref()
-            .expect("v2 parser requires extensions");
+        let extension = &architecture.v2;
         let projected = if extension.has_input_preproc {
             let preproc = self.dense("input.preproc")?;
             let expected_input = checked_mul(architecture.tokens, 12, "input preproc width")?;
@@ -1070,16 +858,7 @@ impl Parser {
                 "preprocessed input width",
             )?
         } else {
-            match architecture.input_embedding {
-                Bt4InputEmbedding::None | Bt4InputEmbedding::PositionDense => {
-                    architecture.input_channels
-                }
-                Bt4InputEmbedding::PositionMap => checked_add(
-                    architecture.input_channels,
-                    architecture.tokens,
-                    "position-map width",
-                )?,
-            }
+            architecture.input_channels
         };
         let embedding = self.dense("input.embedding")?;
         expect_dense(
@@ -1134,44 +913,23 @@ impl Parser {
         Ok(())
     }
 
-    /// Used for parsing an exact-size sequence of transformer encoder blocks.
-    ///
-    /// # Arguments
-    ///
-    /// * `prefix` - hierarchical name prefix recorded for block tensors
-    /// * `expected_count` - block count the serialized sequence must match
-    /// * `width` - token width shared by all blocks in the sequence
-    /// * `expected_heads` - required head count, or `None` when each block
-    ///   carries its own
-    /// * `extension` - v2 extensions governing smolgen and FFN checks
-    /// * `expected_residual_alpha` - pinned residual scale, when the
-    ///   architecture defines one
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the serialized block count differs from
-    /// `expected_count` or any contained block fails validation.
+    /// Checks the transformer's block count and each body block in serialized order.
     fn encoder_blocks(
         &mut self,
-        prefix: &str,
-        expected_count: u32,
-        width: u32,
-        expected_heads: Option<u32>,
-        extension: Option<&Bt4V2Extensions>,
-        expected_residual_alpha: Option<f32>,
+        architecture: &Bt4Architecture,
+        expected_residual_alpha: f32,
     ) -> Result<(), Bt4Error> {
-        let count = self.count(&format!("{prefix} encoder blocks"), MAX_ENCODER_BLOCKS)?;
-        if count != expected_count {
+        let count = self.count("body encoder blocks", MAX_ENCODER_BLOCKS)?;
+        if count != architecture.encoder_layers {
             return Err(shape(format!(
-                "{prefix} encoder count {count} does not match architecture {expected_count}"
+                "body encoder count {count} does not match architecture {}",
+                architecture.encoder_layers
             )));
         }
         for block in 0..count {
             self.encoder_block(
-                &format!("{prefix}.encoder[{block}]"),
-                width,
-                expected_heads,
-                extension,
+                &format!("body.encoder[{block}]"),
+                architecture,
                 expected_residual_alpha,
             )?;
         }
@@ -1189,12 +947,8 @@ impl Parser {
     /// # Arguments
     ///
     /// * `prefix` - hierarchical name prefix recorded for block tensors
-    /// * `width` - token width of the block input and output
-    /// * `expected_heads` - required head count, or `None` when the block
-    ///   carries its own
-    /// * `extension` - v2 extensions governing smolgen and FFN checks
-    /// * `expected_residual_alpha` - pinned residual scale, when the
-    ///   architecture defines one
+    /// * `architecture` - body widths, attention heads and v2 extensions
+    /// * `expected_residual_alpha` - pinned residual scale for the body
     ///
     /// # Errors
     ///
@@ -1203,18 +957,17 @@ impl Parser {
     fn encoder_block(
         &mut self,
         prefix: &str,
-        width: u32,
-        expected_heads: Option<u32>,
-        extension: Option<&Bt4V2Extensions>,
-        expected_residual_alpha: Option<f32>,
+        architecture: &Bt4Architecture,
+        expected_residual_alpha: f32,
     ) -> Result<(), Bt4Error> {
+        let width = architecture.embedding_size;
+        let extension = &architecture.v2;
         let heads = self.dimension(&format!("{prefix} attention heads"))?;
-        if let Some(expected_heads) = expected_heads {
-            if heads != expected_heads {
-                return Err(shape(format!(
-                    "{prefix} has {heads} attention heads; expected {expected_heads}"
-                )));
-            }
+        if heads != architecture.attention_heads {
+            return Err(shape(format!(
+                "{prefix} has {heads} attention heads; expected {}",
+                architecture.attention_heads
+            )));
         }
         if width % heads != 0 {
             return Err(shape(format!(
@@ -1225,7 +978,7 @@ impl Parser {
             let dense = self.dense(&format!("{prefix}.attention.{name}"))?;
             expect_dense(dense, width, width, &format!("{prefix} attention {name}"))?;
         }
-        if let Some(extension) = extension.filter(|extension| extension.has_smolgen) {
+        if extension.has_smolgen {
             let compress = self.dense(&format!("{prefix}.smolgen.compress"))?;
             expect_dense(
                 compress,
@@ -1276,10 +1029,8 @@ impl Parser {
         if ffn_in.input != width {
             return Err(shape(format!("{prefix} FFN input width mismatch")));
         }
-        if let Some(extension) = extension {
-            if ffn_in.output != extension.ffn_hidden_size {
-                return Err(shape(format!("{prefix} FFN hidden width mismatch")));
-            }
+        if ffn_in.output != extension.ffn_hidden_size {
+            return Err(shape(format!("{prefix} FFN hidden width mismatch")));
         }
         let ffn_out = self.dense(&format!("{prefix}.ffn.out"))?;
         expect_dense(
@@ -1292,7 +1043,7 @@ impl Parser {
             self.array(&format!("{prefix}.{name}"), Some(u64::from(width)))?;
         }
         let activation = self.activation(&format!("{prefix} activation"))?;
-        if extension.is_some_and(|extension| activation != extension.default_activation) {
+        if activation != extension.default_activation {
             return Err(shape(format!(
                 "{prefix} activation does not match the v2 default"
             )));
@@ -1301,7 +1052,7 @@ impl Parser {
         if !alpha.is_finite() || alpha <= 0.0 {
             return Err(shape(format!("{prefix} residual alpha must be positive")));
         }
-        if expected_residual_alpha.is_some_and(|expected| (alpha - expected).abs() > 1.0e-5) {
+        if (alpha - expected_residual_alpha).abs() > 1.0e-5 {
             return Err(shape(format!(
                 "{prefix} residual alpha does not match the architecture"
             )));
@@ -1311,8 +1062,8 @@ impl Parser {
 
     /// Used for parsing the policy transformer and promotion tensors.
     ///
-    /// Reads the policy embedding, a policy-only encoder sequence whose blocks
-    /// carry their own head counts, the query/key projection pair, the
+    /// Reads the policy embedding, the required zero encoder count, the
+    /// query/key projection pair, the
     /// four-row promotion weight tensor, and the policy activation.
     ///
     /// # Arguments
@@ -1329,16 +1080,8 @@ impl Parser {
         if embedding.input != architecture.embedding_size {
             return Err(shape("policy embedding input width mismatch"));
         }
-        let count = self.count("policy encoder blocks", MAX_ENCODER_BLOCKS)?;
-        for block in 0..count {
-            self.encoder_block(
-                &format!("policy.encoder[{block}]"),
-                embedding.output,
-                // Policy-only encoders carry their own head count.
-                None,
-                None,
-                None,
-            )?;
+        if self.u32("policy encoder blocks")? != 0 {
+            return Err(shape("BT4 policy-only encoders are unsupported"));
         }
         let query = self.dense("policy.query")?;
         let key = self.dense("policy.key")?;
@@ -1357,11 +1100,7 @@ impl Parser {
             )?)),
         )?;
         let activation = self.activation("policy activation")?;
-        if architecture
-            .v2
-            .as_ref()
-            .is_some_and(|extension| activation != extension.default_activation)
-        {
+        if activation != architecture.v2.default_activation {
             return Err(shape("policy activation does not match the v2 default"));
         }
         Ok(())
@@ -1400,11 +1139,7 @@ impl Parser {
         let fc2 = self.dense("value.fc2")?;
         expect_dense(fc2, fc1.output, 3, "value WDL output")?;
         let activation = self.activation("value activation")?;
-        if architecture
-            .v2
-            .as_ref()
-            .is_some_and(|extension| activation != extension.default_activation)
-        {
+        if activation != architecture.v2.default_activation {
             return Err(shape("value activation does not match the v2 default"));
         }
         Ok(())
@@ -1477,10 +1212,9 @@ impl Parser {
             .checked_add(bytes)
             .ok_or_else(|| shape(format!("{name} file offset overflows")))?;
         if end > self.file_bytes {
-            return Err(Bt4Error::new(
-                Bt4ErrorKind::Format,
-                format!("{name} extends beyond the BT4 file"),
-            ));
+            return Err(Bt4Error::invalid_format(format!(
+                "{name} extends beyond the BT4 file"
+            )));
         }
         let parameter_count = self
             .parameter_count
@@ -1488,18 +1222,12 @@ impl Parser {
             .ok_or_else(|| shape("BT4 parameter count overflows"))?;
         let mut owned_name = String::new();
         owned_name.try_reserve_exact(name.len()).map_err(|_| {
-            Bt4Error::new(
-                Bt4ErrorKind::ResourceLimit,
-                format!("cannot reserve the BT4 tensor name {name}"),
-            )
+            Bt4Error::resource_limit(format!("cannot reserve the BT4 tensor name {name}"))
         })?;
         owned_name.push_str(name);
-        self.tensors.try_reserve(1).map_err(|_| {
-            Bt4Error::new(
-                Bt4ErrorKind::ResourceLimit,
-                "cannot extend the BT4 tensor manifest",
-            )
-        })?;
+        self.tensors
+            .try_reserve(1)
+            .map_err(|_| Bt4Error::resource_limit("cannot extend the BT4 tensor manifest"))?;
         self.tensors.push(Bt4TensorInfo {
             name: owned_name,
             elements,
@@ -1535,7 +1263,7 @@ impl Parser {
             "MISH" => Ok(Bt4Activation::Mish),
             "SWISH" => Ok(Bt4Activation::Swish),
             "TANH" => Ok(Bt4Activation::Tanh),
-            other => Err(shape(format!("unsupported {label} {other}"))),
+            other => Err(unsupported(label, other)),
         }
     }
 
@@ -1558,10 +1286,9 @@ impl Parser {
         match byte[0] {
             0 => Ok(false),
             1 => Ok(true),
-            value => Err(Bt4Error::new(
-                Bt4ErrorKind::Format,
-                format!("{label} has invalid boolean byte {value}"),
-            )),
+            value => Err(Bt4Error::invalid_format(format!(
+                "{label} has invalid boolean byte {value}"
+            ))),
         }
     }
 
@@ -1628,26 +1355,29 @@ impl Parser {
     /// # Errors
     ///
     /// Returns an error when the declared length exceeds
-    /// [`MAX_STRING_BYTES`], its allocation cannot be reserved, the bytes
-    /// cannot be read, or they are not valid UTF-8.
+    /// [`MAX_STRING_BYTES`] or the bytes left in the file, its allocation
+    /// cannot be reserved, the bytes cannot be read, or they are not valid
+    /// UTF-8.
     fn string(&mut self, label: &str) -> Result<String, Bt4Error> {
         let length = self.u32(&format!("{label} length"))?;
         if length > MAX_STRING_BYTES {
-            return Err(Bt4Error::new(
-                Bt4ErrorKind::Format,
-                format!("{label} is too long: {length} bytes"),
-            ));
+            return Err(Bt4Error::invalid_format(format!(
+                "{label} is too long: {length} bytes"
+            )));
+        }
+        let remaining = self.file_bytes.saturating_sub(self.position);
+        if u64::from(length) > remaining {
+            return Err(Bt4Error::invalid_format(format!(
+                "truncated BT4 model: {label} declares {length} bytes; {remaining} remain"
+            )));
         }
         let length = usize::try_from(length).map_err(|_| {
-            Bt4Error::new(
-                Bt4ErrorKind::ResourceLimit,
-                format!("{label} length does not fit addressable memory"),
-            )
+            Bt4Error::resource_limit(format!("{label} length does not fit addressable memory"))
         })?;
         let mut bytes = zeroed_bytes(length, label)?;
         self.read_exact(&mut bytes, label)?;
         String::from_utf8(bytes)
-            .map_err(|_| Bt4Error::new(Bt4ErrorKind::Format, format!("{label} is not valid UTF-8")))
+            .map_err(|_| Bt4Error::invalid_format(format!("{label} is not valid UTF-8")))
     }
 
     /// Used for reading one little-endian IEEE-754 bit pattern.
@@ -1705,15 +1435,15 @@ impl Parser {
     fn read_exact(&mut self, output: &mut [u8], label: &str) -> Result<(), Bt4Error> {
         let end = self
             .position
-            .checked_add(u64::try_from(output.len()).map_err(|_| {
-                Bt4Error::new(Bt4ErrorKind::Format, "BT4 read length does not fit u64")
-            })?)
-            .ok_or_else(|| Bt4Error::new(Bt4ErrorKind::Format, "BT4 offset overflow"))?;
+            .checked_add(
+                u64::try_from(output.len())
+                    .map_err(|_| Bt4Error::invalid_format("BT4 read length does not fit u64"))?,
+            )
+            .ok_or_else(|| Bt4Error::invalid_format("BT4 offset overflow"))?;
         if end > self.file_bytes {
-            return Err(Bt4Error::new(
-                Bt4ErrorKind::Format,
-                format!("truncated BT4 model while reading {label}"),
-            ));
+            return Err(Bt4Error::invalid_format(format!(
+                "truncated BT4 model while reading {label}"
+            )));
         }
         self.input
             .read_exact(output)
@@ -1825,6 +1555,50 @@ fn expect_dense(actual: DenseShape, input: u32, output: u32, label: &str) -> Res
 /// # Returns
 ///
 /// Error of kind [`Bt4ErrorKind::UnsupportedShape`] carrying the message.
-fn shape(message: impl Into<String>) -> Bt4Error {
+fn shape(message: impl Into<Cow<'static, str>>) -> Bt4Error {
     Bt4Error::new(Bt4ErrorKind::UnsupportedShape, message)
 }
+
+/// Used for constructing the unsupported-shape error for a header string
+/// outside its accepted vocabulary, quoting at most
+/// [`MAX_ECHOED_STRING_CHARS`] characters of it.
+///
+/// # Arguments
+///
+/// * `label` - diagnostic name of the field that was read
+/// * `text` - decoded string, up to [`MAX_STRING_BYTES`] of file text
+///
+/// # Returns
+///
+/// Error of kind [`Bt4ErrorKind::UnsupportedShape`] naming the field and
+/// quoting the string through [`echoed`].
+fn unsupported(label: &str, text: &str) -> Bt4Error {
+    shape(format!("unsupported {label} {}", echoed(text)))
+}
+
+/// Used for capping how much of an untrusted header string a diagnostic
+/// copies.
+///
+/// # Arguments
+///
+/// * `text` - decoded string to quote
+///
+/// # Returns
+///
+/// `text` itself when it has at most [`MAX_ECHOED_STRING_CHARS`]
+/// characters; otherwise its first [`MAX_ECHOED_STRING_CHARS`] characters,
+/// an ellipsis and the string's total byte length.
+fn echoed(text: &str) -> String {
+    let mut chars = text.chars();
+    let head: String = chars.by_ref().take(MAX_ECHOED_STRING_CHARS).collect();
+    if chars.next().is_none() {
+        head
+    } else {
+        format!("{head}... ({} bytes)", text.len())
+    }
+}
+
+// Test code asserts with unwrap and expect.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

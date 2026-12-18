@@ -1,19 +1,23 @@
 //! Shared value and policy evaluation contracts.
 //!
-//! Scores exposed through [`Evaluator::evaluate`] are centipawns from the
-//! side-to-move perspective. MCTS uses [`PolicyValue`] so neural backends can
-//! supply policy logits without changing the search interface. All floating
-//! outputs are sanitized at the public constructor boundary.
+//! Static scores use each evaluator's native unit from the side-to-move
+//! perspective; the interfaces do not normalize neural scores to centipawns.
+//! MCTS uses [`PolicyValue`] for bounded game-result values and optional policy
+//! logits. Its constructors sanitize value/draw fields, but retain raw logits;
+//! callers constructing or mutating the public fields must preserve the
+//! documented value/draw ranges themselves.
 
-use janus_core::{Color, Move, Piece, PieceKind, Position, Undo};
+use janus_core::{Color, Move, Piece, PieceKind, Position, Square, Undo};
 use std::error::Error;
 use std::fmt;
+use std::time::Duration;
 
 /// A combined policy/value prediction from the side-to-move perspective.
 ///
-/// Both public constructors keep `value` and `draw` inside their documented
-/// ranges, so downstream MCTS code never sees an unbounded or non-finite
-/// prediction.
+/// Both constructors keep `value` and `draw` finite and inside their documented
+/// ranges. The fields are public, so direct construction or later mutation
+/// carries the same caller obligation. Policy logits may be non-finite; MCTS
+/// filters them while matching the legal move list.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PolicyValue {
     /// Used for reporting the expected game result in `[-1, 1]`.
@@ -90,8 +94,12 @@ impl PolicyValue {
 /// receiver. The trait is `Send` so the search coordinator can own one
 /// evaluator per worker.
 pub trait Evaluator: Send {
-    /// Used for scoring a position in centipawns from the side-to-move
-    /// perspective.
+    /// Used for scoring a position from the side-to-move perspective.
+    ///
+    /// The unit is the evaluator's own: the search compares scores only with
+    /// other scores from the same evaluator and never converts them. The
+    /// result must lie strictly inside the static band the search clamps to,
+    /// far below the mate and tablebase bands.
     ///
     /// # Arguments
     ///
@@ -99,7 +107,7 @@ pub trait Evaluator: Send {
     ///
     /// # Returns
     ///
-    /// Centipawn score from the side to move.
+    /// The static score from the side to move, in the evaluator's unit.
     fn evaluate(&mut self, position: &Position) -> i32;
 
     /// Used for returning an optional move-ordering term consumed by
@@ -114,7 +122,8 @@ pub trait Evaluator: Send {
     ///
     /// # Returns
     ///
-    /// Evaluator-specific ordering term; the default returns zero.
+    /// Evaluator-specific ordering term; the full `i32` range is accepted and
+    /// converted before addition to tactical priors. The default returns zero.
     fn move_ordering_score(&mut self, _position: &Position, _mv: Move) -> i32 {
         0
     }
@@ -162,8 +171,10 @@ pub trait Evaluator: Send {
     /// Used for returning a combined value and optional neural policy
     /// prediction.
     ///
-    /// The default derives a bounded value from [`Self::evaluate`] and
-    /// supplies no policy logits.
+    /// The default passes [`Self::evaluate`] to
+    /// [`PolicyValue::from_centipawns`] and supplies no policy logits. It uses
+    /// that fixed heuristic conversion even when the evaluator's native unit
+    /// is not a centipawn; this is not a model-specific calibration.
     ///
     /// # Arguments
     ///
@@ -175,6 +186,23 @@ pub trait Evaluator: Send {
     /// A [`PolicyValue`] prediction for the position.
     fn evaluate_policy_value(&mut self, position: &Position, _legal_moves: &[Move]) -> PolicyValue {
         PolicyValue::from_centipawns(self.evaluate(position))
+    }
+
+    /// Clears invocation-local state before MCTS begins, even for zero-work searches.
+    fn begin_mcts_search(&mut self) {}
+
+    /// Evaluates an MCTS leaf, or returns `None` to stop without backing up this simulation.
+    ///
+    /// `remaining` returns the live hard budget, with zero also indicating external
+    /// cancellation. A backend that blocks on external work can check it during
+    /// the call. In-process evaluators keep their usual prediction by default.
+    fn evaluate_mcts_leaf(
+        &mut self,
+        position: &Position,
+        legal_moves: &[Move],
+        _remaining: &dyn Fn() -> Option<Duration>,
+    ) -> Option<PolicyValue> {
+        Some(self.evaluate_policy_value(position, legal_moves))
     }
 }
 
@@ -207,6 +235,48 @@ impl fmt::Display for SearchStateError {
 
 impl Error for SearchStateError {}
 
+/// Used for validating the per-search ply bound before evaluator-owned allocations.
+///
+/// Zero cannot provide the root slot required by incremental evaluators, and
+/// `usize::MAX` cannot be incremented safely when an implementation allocates
+/// one extra sentinel slot. Treating either boundary as resource exhaustion
+/// keeps all evaluator implementations on the fallible lifecycle contract.
+pub(crate) fn validate_search_plies(max_plies: usize) -> Result<(), SearchStateError> {
+    if max_plies == 0 || max_plies == usize::MAX {
+        Err(SearchStateError::ResourceExhausted)
+    } else {
+        Ok(())
+    }
+}
+
+/// Identity and lifetime admitted for alpha-beta's exact static-score cache.
+///
+/// The repetition-key variants promise equal scores for equal
+/// [`Position::key()`] values, including across different FEN clocks and
+/// double-push history. They therefore require an explicit opt-in;
+/// wrappers must declare their own policy instead of inheriting a base
+/// evaluator's promise. Policies must remain fixed for an evaluator instance.
+/// This controls static-score reuse and cross-root learned-state resets, and
+/// it also selects alpha-beta's TT key.
+///
+/// - An opt-in variant is searched under the repetition key bucketed by
+///   halfmove clock, with scores withheld near the fifty-move limit.
+/// - [`Self::Disabled`] keeps an exact-clock key with double-push history
+///   for complete-position evaluators.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum EvaluationCachePolicy {
+    /// Used for disabling static-score reuse; the evaluator may inspect the complete
+    /// position and may change its scoring function in `begin_search`.
+    #[default]
+    Disabled,
+    /// Used for repetition-key reuse within one search only. Scores and ordering may
+    /// change when the next search begins, so learned score state is cleared.
+    Position,
+    /// Used for repetition-key reuse across roots. Scores and ordering are stable for
+    /// the evaluator's lifetime, including across `begin_search` calls.
+    PersistentPosition,
+}
+
 /// Narrow evaluator contract consumed by alpha-beta search.
 ///
 /// Implementations must be position-pure for the duration of a search: calling
@@ -216,8 +286,21 @@ impl Error for SearchStateError {}
 /// depend on side effects from the most recent evaluation. Alpha-beta relies on
 /// this contract when it reuses exact-key static evaluations.
 pub trait SearchEvaluator: Send {
-    /// Used for scoring a position in centipawns from the side-to-move
-    /// perspective.
+    /// Used for declaring the identity and lifetime under which static scores may be
+    /// reused. The default admits no static cache and no cross-root learned
+    /// score reuse; scratch allocation may still survive between searches.
+    /// Search samples the policy when it creates a context after `begin_search`.
+    /// The policy must stay fixed while that search is active.
+    fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
+        EvaluationCachePolicy::Disabled
+    }
+
+    /// Used for scoring a position from the side-to-move perspective.
+    ///
+    /// The unit is the evaluator's own: the search compares scores only with
+    /// other scores from the same evaluator and never converts them. The
+    /// result must lie strictly inside the static band the search clamps to,
+    /// far below the mate and tablebase bands.
     ///
     /// # Arguments
     ///
@@ -225,23 +308,16 @@ pub trait SearchEvaluator: Send {
     ///
     /// # Returns
     ///
-    /// Centipawn score from the side to move.
+    /// The static score from the side to move, in the evaluator's unit.
     fn evaluate(&mut self, position: &Position) -> i32;
 
     /// Used for scoring a position when the caller can tolerate an
     /// approximation outside `(alpha, beta)`.
     ///
-    /// The default is the exact evaluation, so an evaluator that has nothing
-    /// cheap to say early keeps working unchanged. An evaluator that overrides
-    /// this may return early once its cheap terms already place the score far
-    /// enough outside the window that the remaining terms could not bring it
-    /// back — `Classical` spends `34.6%` of an evaluation on attack-dependent
-    /// terms it need not compute at such a node.
-    ///
-    /// The returned score is **not** interchangeable with [`Self::evaluate`]:
-    /// it is exact only when it lands inside the window. A caller that caches
-    /// evaluations must therefore not store a value obtained here unless the
-    /// evaluator reports it was computed in full.
+    /// The default returns the exact evaluation, including for Classical.
+    /// A custom implementation may return an approximation outside the
+    /// window. Only exact values are safe to reuse across windows. The
+    /// search calls the exact methods directly.
     ///
     /// # Arguments
     ///
@@ -251,7 +327,7 @@ pub trait SearchEvaluator: Send {
     ///
     /// # Returns
     ///
-    /// The centipawn score and whether it is the exact evaluation.
+    /// The score in this evaluator's native unit and whether it is exact.
     fn evaluate_windowed(&mut self, position: &Position, _alpha: i32, _beta: i32) -> (i32, bool) {
         (self.evaluate(position), true)
     }
@@ -335,7 +411,7 @@ pub trait SearchEvaluator: Send {
     ///
     /// # Returns
     ///
-    /// Centipawn score from the side to move.
+    /// Static score from the side to move, in this evaluator's native unit.
     fn evaluate_at(&mut self, position: &Position, _ply: usize) -> i32 {
         self.evaluate(position)
     }
@@ -388,18 +464,12 @@ impl Evaluator for MaterialEvaluator {
         let mut black = 0_i32;
         for kind in PieceKind::ALL {
             let value = piece_value(kind);
-            let white_count = i32::try_from(
-                position
-                    .piece_bitboard(Piece::new(Color::White, kind))
-                    .count_ones(),
-            )
-            .expect("a bitboard population fits i32");
-            let black_count = i32::try_from(
-                position
-                    .piece_bitboard(Piece::new(Color::Black, kind))
-                    .count_ones(),
-            )
-            .expect("a bitboard population fits i32");
+            let white_count = i32::from(Square::count_in(
+                position.piece_bitboard(Piece::new(Color::White, kind)),
+            ));
+            let black_count = i32::from(Square::count_in(
+                position.piece_bitboard(Piece::new(Color::Black, kind)),
+            ));
             white += value * white_count;
             black += value * black_count;
         }
@@ -454,5 +524,55 @@ fn finite_clamp(value: f32, minimum: f32, maximum: f32, fallback: f32) -> f32 {
         value.clamp(minimum, maximum)
     } else {
         fallback
+    }
+}
+
+/// Unit tests for the shared evaluation contracts.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Used for verifying that [`MaterialEvaluator`] reports the material
+    /// balance from the side to move.
+    ///
+    /// The same pawn-up position scores +100 with White to move and -100
+    /// with Black to move.
+    #[test]
+    fn material_is_reported_from_side_to_move() {
+        let mut evaluator = MaterialEvaluator;
+        let white = Position::from_fen("4k3/8/8/8/8/8/4P3/4K3 w - - 0 1").unwrap();
+        let black = Position::from_fen("4k3/8/8/8/8/8/4P3/4K3 b - - 0 1").unwrap();
+        assert_eq!(evaluator.evaluate(&white), 100);
+        assert_eq!(evaluator.evaluate(&black), -100);
+    }
+
+    /// Used for verifying that [`PolicyValue::from_centipawns`] stays bounded
+    /// and finite for extreme inputs.
+    ///
+    /// The `i32` extremes must map inside `[-1, 1]` with a draw estimate in
+    /// `[0, 1]`.
+    #[test]
+    fn centipawn_conversion_is_bounded_and_finite() {
+        let winning = PolicyValue::from_centipawns(i32::MAX);
+        let losing = PolicyValue::from_centipawns(i32::MIN);
+        assert!(winning.value > 0.99 && winning.value <= 1.0);
+        assert!(losing.value < -0.99 && losing.value >= -1.0);
+        assert!((0.0..=1.0).contains(&winning.draw));
+    }
+
+    /// Used for verifying that evaluator lifecycle bounds reject both
+    /// impossible zero-capacity state and the overflow boundary.
+    #[test]
+    fn search_ply_bounds_are_fallibly_rejected() {
+        assert_eq!(
+            validate_search_plies(0),
+            Err(SearchStateError::ResourceExhausted)
+        );
+        assert_eq!(
+            validate_search_plies(usize::MAX),
+            Err(SearchStateError::ResourceExhausted)
+        );
+        assert_eq!(validate_search_plies(1), Ok(()));
     }
 }

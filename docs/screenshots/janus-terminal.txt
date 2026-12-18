@@ -1,0 +1,43 @@
+> uci
+id name Janus
+id author Lennart A. Conrad
+info string NNUE backend: scalar
+option name Search type combo default AlphaBeta var AlphaBeta var MCTS
+option name Eval type combo default Auto var Auto var Classical var CompactNNUE var UpstreamNNUE var SF19NNUE var SMALLNNUE var CNN var BT4
+option name Eval File type string default <empty>
+option name BT4 Backend type combo default Auto var Auto var CPU var Nvidia var AMD var Intel
+option name BT4 Device type spin default 0 min 0 max 15
+option name Threads type spin default 1 min 1 max 1024
+option name Hash type spin default 32 min 1 max 1048576
+option name Clear Hash type button
+option name Clock Moves To Go type spin default 30 min 1 max 200
+option name Falling Eval Percent type spin default 0 min 0 max 50
+option name Root Fail High Reduction type spin default 1 min 0 max 8
+option name MCTS Tree Nodes type spin default 1048576 min 1 max 1048576
+option name MultiPV type spin default 1 min 1 max 256
+option name UCI_Chess960 type check default false
+option name UCI_ShowWDL type check default true
+option name UCI_AnalyseMode type check default false
+option name UCI_EngineAbout type string default Janus, a UCI chess engine by Lennart A. Conrad: https://github.com/LenniAConrad/janus
+option name Ponder type check default false
+option name SyzygyPath type string default <empty>
+option name SyzygyProbeDepth type spin default 4 min 1 max 100
+option name SyzygyProbeLimit type spin default 7 min 0 max 7
+option name Syzygy50MoveRule type check default true
+option name Move Overhead type spin default 10 min 0 max 5000
+uciok
+> setoption name Threads value 1
+> setoption name Hash value 32
+> setoption name Eval value Classical
+> isready
+readyok
+> position startpos moves e2e4 e7e5
+> eval
+info string eval 12 raw 12 evaluator Classical
+> go depth 4
+info depth 1 seldepth 1 multipv 1 score cp 45 wdl 370 483 147 nodes 33 nps 6600 hashfull 0 tbhits 0 time 5 pv b1c3
+info depth 2 seldepth 3 multipv 1 score cp 15 wdl 281 514 205 nodes 129 nps 21500 hashfull 0 tbhits 0 time 6 pv b1c3 b8c6
+info depth 3 seldepth 5 multipv 1 score cp 7 wdl 259 516 225 nodes 287 nps 41000 hashfull 1 tbhits 0 time 7 pv b1c3 b8c6 g1f3
+info depth 4 seldepth 5 multipv 1 score cp 9 wdl 265 516 219 nodes 472 nps 59000 hashfull 1 tbhits 0 time 8 pv b1c3 b8c6 g1f3 g8f6
+bestmove b1c3 ponder b8c6
+> quit

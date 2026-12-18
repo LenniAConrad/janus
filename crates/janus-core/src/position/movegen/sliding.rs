@@ -1,19 +1,14 @@
 //! Deterministic magic-bitboard attacks translated from the frozen CRTK CPU core.
 //!
-//! The tables are built once from safe reference line arithmetic. Masked
-//! occupancies are multiplied by a deterministic per-square magic and shifted
-//! into a collision-free attack table. Initialization uses only standard-library
-//! storage and wrapping integer operations that match Java's two's-complement
-//! `long` arithmetic.
+//! The tables are built at compile time from safe reference line arithmetic.
+//! Masked occupancies are multiplied by a deterministic per-square magic and
+//! shifted into a collision-free attack table. Construction uses only
+//! fixed-size arrays and wrapping integer operations that match Java's
+//! two's-complement `long` arithmetic.
 
-use std::sync::OnceLock;
+use super::{ray_mask, BISHOP_DIRECTIONS, ROOK_DIRECTIONS};
+use crate::Square;
 
-/// Used for constructing bishop blocker masks from the four diagonal
-/// directions.
-const BISHOP_DIRECTIONS: [(i8, i8); 4] = [(1, 1), (1, -1), (-1, 1), (-1, -1)];
-/// Used for constructing rook blocker masks from the four orthogonal
-/// directions.
-const ROOK_DIRECTIONS: [(i8, i8); 4] = [(1, 0), (-1, 0), (0, 1), (0, -1)];
 /// Used for hashing bishop occupancies with the multipliers produced by the
 /// frozen CRTK deterministic search.
 ///
@@ -155,48 +150,155 @@ const ROOK_MAGICS: [u64; 64] = [
     0x0700_0080_4401_0022,
 ];
 
-/// Used for storing the lazily initialized attack tables shared by every
-/// position.
-static TABLES: OnceLock<SlidingTables> = OnceLock::new();
+/// Used for counting one slider family's attack slots over the whole board:
+/// `2^bits` for each square's relevant-blocker mask.
+///
+/// # Arguments
+///
+/// * `directions` - the family's four ray directions
+///
+/// # Returns
+///
+/// The family's share of [`ATTACK_SLOTS`].
+const fn family_slots(directions: &[(i8, i8)]) -> usize {
+    let mut slots = 0;
+    let mut square = 0_u8;
+    while square < 64 {
+        slots += 1_usize << relevant_blockers(square, directions).count_ones();
+        square += 1;
+    }
+    slots
+}
+
+/// Used for sizing the shared attack buffer: every bishop square's table,
+/// then every rook square's, back to back.
+const ATTACK_SLOTS: usize = family_slots(&BISHOP_DIRECTIONS) + family_slots(&ROOK_DIRECTIONS);
+
+/// Used for sizing the per-square slot-occupancy scratch: a rook in a corner
+/// has twelve relevant blockers, the most of any square in either family.
+const MAX_SQUARE_SLOTS: usize = 1 << 12;
+
+// Every table offset is stored as a `u32` in [`MagicEntry::offset`].
+const _: () = assert!(ATTACK_SLOTS <= u32::MAX as usize);
+
+/// Used for storing the attack tables shared by every position, built at
+/// compile time.
+///
+/// The tables have no runtime input, so evaluating [`SlidingTables::new`] in
+/// the compiler yields exactly the tables the former lazy initializer built,
+/// with the same collision check: an invalid frozen magic now fails the build
+/// rather than the first lookup. A lookup is a plain static read with no
+/// readiness check, and the callers carry no cold initializer call.
+// About 1.4 million subset steps run in the compiler. The loop bounds are
+// fixed by the frozen masks, so the evaluation always terminates.
+#[allow(long_running_const_eval)]
+static TABLES: SlidingTables = SlidingTables::new();
 
 /// Complete bishop and rook lookup tables.
 ///
 /// Both families index one contiguous attack buffer through a per-square
 /// offset, so a lookup costs a fixed-array read and a single indexed load
-/// instead of walking two separate heap allocations.
+/// instead of walking two separate allocations.
 struct SlidingTables {
     /// Used for looking up per-square bishop magic parameters.
     bishops: [MagicEntry; 64],
     /// Used for looking up per-square rook magic parameters.
     rooks: [MagicEntry; 64],
     /// Used for storing every square's attacks for both families back to back.
-    attacks: Box<[u64]>,
+    attacks: [u64; ATTACK_SLOTS],
 }
 
 impl SlidingTables {
     /// Used for building both slider families in the same deterministic
     /// order as CRTK.
     ///
+    /// For each square, every subset of the relevant-blocker mask is
+    /// enumerated with the Carry-Rippler walk
+    /// `subset = subset.wrapping_sub(mask) & mask`, its reference attacks are
+    /// computed, and each subset's hashed slot must agree with any earlier
+    /// occupant. Bishops fill the buffer first, square 0 to 63, then rooks.
+    ///
     /// # Returns
     ///
     /// Tables holding one collision-free [`MagicEntry`] per square for each
     /// family.
-    fn new() -> Self {
+    ///
+    /// # Panics
+    ///
+    /// Panics, at compile time, when a frozen multiplier maps two occupancies
+    /// with different reference attacks to the same slot, which would mean
+    /// the frozen CRTK magic is invalid.
+    // Invariant: offsets stay below `ATTACK_SLOTS`, asserted above to fit `u32`.
+    #[allow(clippy::cast_possible_truncation)]
+    // The only caller is the initializer of `TABLES`, so the compiler evaluates
+    // this body and the buffer never occupies a runtime stack.
+    #[allow(clippy::large_stack_arrays)]
+    const fn new() -> Self {
         let lines = LineMasks::new();
-        let mut attacks = Vec::new();
-        let bishops = build_magic_tables(
-            &BISHOP_DIRECTIONS,
-            &BISHOP_MAGICS,
-            true,
-            &lines,
-            &mut attacks,
-        );
-        let rooks = build_magic_tables(&ROOK_DIRECTIONS, &ROOK_MAGICS, false, &lines, &mut attacks);
-        Self {
-            bishops,
-            rooks,
-            attacks: attacks.into_boxed_slice(),
+        let mut tables = Self {
+            bishops: [MagicEntry::EMPTY; 64],
+            rooks: [MagicEntry::EMPTY; 64],
+            attacks: [0; ATTACK_SLOTS],
+        };
+        let mut offset = 0_usize;
+        let mut family = 0;
+        while family < 2 {
+            let bishop = family == 0;
+            let mut square = 0_u8;
+            while square < 64 {
+                let (mask, magic) = if bishop {
+                    (
+                        relevant_blockers(square, &BISHOP_DIRECTIONS),
+                        BISHOP_MAGICS[square as usize],
+                    )
+                } else {
+                    (
+                        relevant_blockers(square, &ROOK_DIRECTIONS),
+                        ROOK_MAGICS[square as usize],
+                    )
+                };
+                let bits = mask.count_ones();
+                let shift = 64 - bits;
+                let mut used = [false; MAX_SQUARE_SLOTS];
+                let mut subset = 0_u64;
+                loop {
+                    let reference = if bishop {
+                        bishop_reference(square, subset, &lines)
+                    } else {
+                        rook_reference(square, subset, &lines)
+                    };
+                    let slot = (subset.wrapping_mul(magic) >> shift) as usize;
+                    if used[slot] {
+                        assert!(
+                            tables.attacks[offset + slot] == reference,
+                            "frozen CRTK magic collision"
+                        );
+                    } else {
+                        used[slot] = true;
+                        tables.attacks[offset + slot] = reference;
+                    }
+                    subset = subset.wrapping_sub(mask) & mask;
+                    if subset == 0 {
+                        break;
+                    }
+                }
+                let entry = MagicEntry {
+                    mask,
+                    magic,
+                    shift,
+                    offset: offset as u32,
+                };
+                if bishop {
+                    tables.bishops[square as usize] = entry;
+                } else {
+                    tables.rooks[square as usize] = entry;
+                }
+                offset += 1 << bits;
+                square += 1;
+            }
+            family += 1;
         }
+        tables
     }
 
     /// Used for reading one family's attacks for a full-board occupancy.
@@ -234,30 +336,32 @@ impl LineMasks {
     /// Used for constructing every full line mask from explicit
     /// board-coordinate rays.
     ///
-    /// Each line combines the two opposing [`line_mask`] rays with the origin
+    /// Each line combines the two opposing [`ray_mask`] rays with the origin
     /// bit itself.
     ///
     /// # Returns
     ///
     /// Complete rank, file, diagonal, and anti-diagonal masks for all 64
     /// squares.
-    fn new() -> Self {
+    const fn new() -> Self {
         let mut lines = Self {
             ranks: [0; 64],
             files: [0; 64],
             diagonals: [0; 64],
             anti_diagonals: [0; 64],
         };
-        for square in 0_u8..64 {
+        let mut square = 0_u8;
+        while square < 64 {
             let origin = 1_u64 << square;
             lines.ranks[square as usize] =
-                line_mask(square, 1, 0) | line_mask(square, -1, 0) | origin;
+                ray_mask(square, 1, 0) | ray_mask(square, -1, 0) | origin;
             lines.files[square as usize] =
-                line_mask(square, 0, 1) | line_mask(square, 0, -1) | origin;
+                ray_mask(square, 0, 1) | ray_mask(square, 0, -1) | origin;
             lines.diagonals[square as usize] =
-                line_mask(square, 1, 1) | line_mask(square, -1, -1) | origin;
+                ray_mask(square, 1, 1) | ray_mask(square, -1, -1) | origin;
             lines.anti_diagonals[square as usize] =
-                line_mask(square, 1, -1) | line_mask(square, -1, 1) | origin;
+                ray_mask(square, 1, -1) | ray_mask(square, -1, 1) | origin;
+            square += 1;
         }
         lines
     }
@@ -278,6 +382,17 @@ struct MagicEntry {
     offset: u32,
 }
 
+impl MagicEntry {
+    /// Used for filling the entry arrays before construction writes every
+    /// square's real parameters.
+    const EMPTY: Self = Self {
+        mask: 0,
+        magic: 0,
+        shift: 0,
+        offset: 0,
+    };
+}
+
 /// Used for retrieving bishop attacks from `square`, including the first
 /// blocker on each ray.
 ///
@@ -291,8 +406,7 @@ struct MagicEntry {
 /// Bishop attack bitboard under the given occupancy.
 #[inline]
 pub fn bishop_attacks(square: u8, occupancy: u64) -> u64 {
-    let tables = TABLES.get_or_init(SlidingTables::new);
-    tables.lookup(&tables.bishops[square as usize], occupancy)
+    TABLES.lookup(&TABLES.bishops[square as usize], occupancy)
 }
 
 /// Used for retrieving rook attacks from `square`, including the first
@@ -308,117 +422,43 @@ pub fn bishop_attacks(square: u8, occupancy: u64) -> u64 {
 /// Rook attack bitboard under the given occupancy.
 #[inline]
 pub fn rook_attacks(square: u8, occupancy: u64) -> u64 {
-    let tables = TABLES.get_or_init(SlidingTables::new);
-    tables.lookup(&tables.rooks[square as usize], occupancy)
+    TABLES.lookup(&TABLES.rooks[square as usize], occupancy)
 }
 
-/// Used for building all magic tables for one slider family.
+/// Used for drawing a sparse deterministic candidate magic from three
+/// xorshift draws.
 ///
 /// # Arguments
 ///
-/// * `directions` - the family's four ray directions
-/// * `magics` - frozen per-square multipliers for the family
-/// * `bishop` - `true` to build with the bishop reference, `false` for rook
-/// * `lines` - full-board line masks feeding the reference attacks
-/// * `attacks` - shared buffer each square's table is appended to; every
-///   returned entry records its own offset into it
+/// * `state` - xorshift64 state advanced three times
 ///
 /// # Returns
 ///
-/// One [`MagicEntry`] per square in ascending square order.
-fn build_magic_tables(
-    directions: &[(i8, i8)],
-    magics: &[u64; 64],
-    bishop: bool,
-    lines: &LineMasks,
-    attacks: &mut Vec<u64>,
-) -> [MagicEntry; 64] {
-    core::array::from_fn(|square| {
-        let square = u8::try_from(square).expect("square index fits u8");
-        let mask = relevant_blockers(square, directions);
-        build_magic(
-            square,
-            mask,
-            magics[square as usize],
-            bishop,
-            lines,
-            attacks,
-        )
-    })
+/// AND of three consecutive [`next_random`] values, biasing toward sparse
+/// bit patterns.
+#[cfg(test)]
+fn sparse_random(state: &mut u64) -> u64 {
+    next_random(state) & next_random(state) & next_random(state)
 }
 
-/// Used for populating one collision-free attack table from its frozen CRTK
-/// multiplier.
-///
-/// Every subset of the relevant-blocker mask is enumerated with the
-/// Carry-Rippler style `subset = subset.wrapping_sub(mask) & mask` walk, its
-/// reference attacks are computed, and each subset's hashed slot must agree
-/// with any earlier occupant.
+/// Used for advancing the translated xorshift64 state with wrapping bit
+/// operations.
 ///
 /// # Arguments
 ///
-/// * `square` - origin square index in 0..64
-/// * `mask` - relevant-blocker mask for the square and family
-/// * `magic` - frozen multiplier hashed against masked occupancies
-/// * `bishop` - `true` for the bishop reference, `false` for the rook
-/// * `lines` - full-board line masks feeding the reference attacks
-/// * `buffer` - shared attack buffer this square's table is appended to
+/// * `state` - generator state updated in place
 ///
 /// # Returns
 ///
-/// Ready-to-query [`MagicEntry`] for the square.
-///
-/// # Panics
-///
-/// Panics when the frozen multiplier maps two occupancies with different
-/// reference attacks to the same slot, which would mean the frozen CRTK
-/// magic is invalid.
-fn build_magic(
-    square: u8,
-    mask: u64,
-    magic: u64,
-    bishop: bool,
-    lines: &LineMasks,
-    buffer: &mut Vec<u64>,
-) -> MagicEntry {
-    let bits = mask.count_ones();
-    let size = 1_usize << bits;
-    let mut occupancies = vec![0_u64; size];
-    let mut references = vec![0_u64; size];
-    let mut subset = 0_u64;
-    for index in 0..size {
-        occupancies[index] = subset;
-        references[index] = if bishop {
-            bishop_reference(square, subset, lines)
-        } else {
-            rook_reference(square, subset, lines)
-        };
-        subset = subset.wrapping_sub(mask) & mask;
-    }
-
-    let shift = 64 - bits;
-    let mut attacks = vec![0_u64; size];
-    let mut used = vec![false; size];
-    for index in 0..size {
-        let slot = (occupancies[index].wrapping_mul(magic) >> shift) as usize;
-        if used[slot] {
-            assert_eq!(
-                attacks[slot], references[index],
-                "frozen CRTK magic collision at square {square}"
-            );
-        } else {
-            used[slot] = true;
-            attacks[slot] = references[index];
-        }
-    }
-    let offset = u32::try_from(buffer.len()).expect("attack buffer stays within u32");
-    buffer.extend_from_slice(&attacks);
-    MagicEntry {
-        mask,
-        magic,
-        shift,
-        offset,
-    }
+/// The freshly advanced state value.
+#[cfg(test)]
+fn next_random(state: &mut u64) -> u64 {
+    let mut value = *state;
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    *state = value;
+    value
 }
 
 /// Used for computing reference bishop attacks through the square's two
@@ -433,7 +473,7 @@ fn build_magic(
 /// # Returns
 ///
 /// Union of [`line_attacks`] over the diagonal and anti-diagonal.
-fn bishop_reference(square: u8, occupancy: u64, lines: &LineMasks) -> u64 {
+const fn bishop_reference(square: u8, occupancy: u64, lines: &LineMasks) -> u64 {
     line_attacks(square, occupancy, lines.diagonals[square as usize])
         | line_attacks(square, occupancy, lines.anti_diagonals[square as usize])
 }
@@ -450,7 +490,7 @@ fn bishop_reference(square: u8, occupancy: u64, lines: &LineMasks) -> u64 {
 /// # Returns
 ///
 /// Union of [`line_attacks`] over the rank and file.
-fn rook_reference(square: u8, occupancy: u64, lines: &LineMasks) -> u64 {
+const fn rook_reference(square: u8, occupancy: u64, lines: &LineMasks) -> u64 {
     line_attacks(square, occupancy, lines.ranks[square as usize])
         | line_attacks(square, occupancy, lines.files[square as usize])
 }
@@ -469,41 +509,21 @@ fn rook_reference(square: u8, occupancy: u64, lines: &LineMasks) -> u64 {
 /// # Returns
 ///
 /// Bitboard of occupancy bits that can change the square's attack result.
-fn relevant_blockers(square: u8, directions: &[(i8, i8)]) -> u64 {
+const fn relevant_blockers(square: u8, directions: &[(i8, i8)]) -> u64 {
     let mut mask = 0_u64;
-    let origin_file = (square & 7) as i8;
-    let origin_row = (square >> 3) as i8;
-    for &(file_delta, row_delta) in directions {
-        let mut file = origin_file + file_delta;
-        let mut row = origin_row + row_delta;
-        while on_board(file, row) && on_board(file + file_delta, row + row_delta) {
-            mask |= 1_u64 << (row * 8 + file);
-            file += file_delta;
-            row += row_delta;
+    let mut next = 0;
+    while next < directions.len() {
+        let (file_delta, row_delta) = directions[next];
+        let mut current = square;
+        while let Some(target) = Square::offset_index(current, file_delta, row_delta) {
+            // The end of a ray is never a relevant blocker.
+            if Square::offset_index(target, file_delta, row_delta).is_none() {
+                break;
+            }
+            mask |= 1_u64 << target;
+            current = target;
         }
-    }
-    mask
-}
-
-/// Used for building a complete one-direction ray excluding the origin.
-///
-/// # Arguments
-///
-/// * `square` - origin square index in 0..64
-/// * `file_delta` - per-step file component of the direction
-/// * `row_delta` - per-step row component of the direction
-///
-/// # Returns
-///
-/// Bitboard of every square along the direction until the board edge.
-fn line_mask(square: u8, file_delta: i8, row_delta: i8) -> u64 {
-    let mut mask = 0_u64;
-    let mut file = (square & 7) as i8 + file_delta;
-    let mut row = (square >> 3) as i8 + row_delta;
-    while on_board(file, row) {
-        mask |= 1_u64 << (row * 8 + file);
-        file += file_delta;
-        row += row_delta;
+        next += 1;
     }
     mask
 }
@@ -525,7 +545,7 @@ fn line_mask(square: u8, file_delta: i8, row_delta: i8) -> u64 {
 /// # Returns
 ///
 /// Attack bitboard along the masked line under the given occupancy.
-fn line_attacks(square: u8, occupancy: u64, mask: u64) -> u64 {
+const fn line_attacks(square: u8, occupancy: u64, mask: u64) -> u64 {
     let bit = 1_u64 << square;
     let forward = (occupancy & mask).wrapping_sub(bit << 1);
     let reverse_bit = bit.reverse_bits();
@@ -534,17 +554,5 @@ fn line_attacks(square: u8, occupancy: u64, mask: u64) -> u64 {
     (forward ^ reverse.reverse_bits()) & mask
 }
 
-/// Used for testing whether signed top-origin board coordinates lie inside
-/// the board.
-///
-/// # Arguments
-///
-/// * `file` - signed file coordinate
-/// * `row` - signed top-origin row coordinate
-///
-/// # Returns
-///
-/// `true` when both coordinates lie in `0..8`.
-const fn on_board(file: i8, row: i8) -> bool {
-    file >= 0 && file < 8 && row >= 0 && row < 8
-}
+#[cfg(test)]
+mod tests;

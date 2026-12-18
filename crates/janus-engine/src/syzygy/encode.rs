@@ -7,6 +7,9 @@
 //! rank. This differs from `janus_core`'s `a8 = 0` layout; the probing layer
 //! converts between the two.
 
+// Index arithmetic over fixed 64-square tables never panics. Tests keep their unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 /// Position-encoding lookup tables shared by every probe.
 ///
 /// The tables mirror the mathematical definitions of the Syzygy index
@@ -17,26 +20,43 @@
 pub(crate) struct EncodeTables {
     /// Used for choosing `k` squares out of `n`: `binomial[k][n]` is `C(n, k)`
     /// for `k` in `0..6` following Pascal's rule.
-    pub binomial: [[u64; 64]; 6],
+    pub(crate) binomial: [[u64; 64]; 6],
     /// Used for ranking pawn squares `a2..h7`: higher values are nearer the
     /// board edge and lower ranks, selecting the leading pawn.
-    pub map_pawns: [u64; 64],
+    pub(crate) map_pawns: [u64; 64],
     /// Used for encoding a square strictly below the `a1-h8` diagonal to
     /// `0..28`.
-    pub map_b1h1h7: [u64; 64],
+    pub(crate) map_b1h1h7: [u64; 64],
     /// Used for encoding a square of the `a1-d1-d4` triangle to `0..10`, with
     /// the diagonal squares mapped last.
-    pub map_a1d1d4: [u64; 64],
+    pub(crate) map_a1d1d4: [u64; 64],
     /// Used for encoding the 462 legal, canonical two-king placements,
     /// indexed by the first king's [`Self::map_a1d1d4`] code and the second
     /// king's square.
-    pub map_kk: [[u64; 64]; 10],
+    pub(crate) map_kk: [[u64; 64]; 10],
     /// Used for indexing the leading-pawn configuration by pawn count `1..=5`
     /// and the leading pawn's square.
-    pub lead_pawn_idx: [[u64; 64]; 6],
+    pub(crate) lead_pawn_idx: [[u64; 64]; 6],
     /// Used for sizing the leading-pawn index space by pawn count `1..=5`
     /// and the leading pawn's file `a..=d`.
-    pub lead_pawns_size: [[u64; 4]; 6],
+    pub(crate) lead_pawns_size: [[u64; 4]; 6],
+}
+
+/// Used for reducing an index to a board square without a panicking
+/// conversion.
+///
+/// The mask keeps the value in `0..64`, so the `u8` conversion cannot fail;
+/// the zero fallback exists only to keep this function total.
+///
+/// # Arguments
+///
+/// * `value` - any index whose low six bits name a square
+///
+/// # Returns
+///
+/// `value & 63`.
+pub(crate) fn low_square_bits(value: usize) -> u8 {
+    u8::try_from(value & 63).unwrap_or(0)
 }
 
 /// Used for computing a square's offset from the `a1-h8` diagonal.
@@ -49,9 +69,8 @@ pub(crate) struct EncodeTables {
 ///
 /// `rank - file`; zero on the diagonal, negative below it.
 pub(crate) fn off_a1h8(square: usize) -> i32 {
-    let rank = i32::try_from(square / 8).expect("square rank fits i32");
-    let file = i32::try_from(square % 8).expect("square file fits i32");
-    rank - file
+    let square = low_square_bits(square);
+    i32::from(square >> 3) - i32::from(square & 7)
 }
 
 /// Used for mirroring a square across the vertical board axis.
@@ -103,19 +122,19 @@ pub(crate) fn edge_distance(file: usize) -> usize {
 ///
 /// Bitboard over Syzygy square indices holding every adjacent square.
 fn king_attacks(square: usize) -> u64 {
-    let rank = square / 8;
-    let file = square % 8;
+    let square = low_square_bits(square);
+    let rank = i32::from(square >> 3);
+    let file = i32::from(square & 7);
     let mut attacks = 0u64;
     for rank_delta in -1i32..=1 {
         for file_delta in -1i32..=1 {
             if rank_delta == 0 && file_delta == 0 {
                 continue;
             }
-            let to_rank = i32::try_from(rank).expect("rank fits i32") + rank_delta;
-            let to_file = i32::try_from(file).expect("file fits i32") + file_delta;
+            let to_rank = rank + rank_delta;
+            let to_file = file + file_delta;
             if (0..8).contains(&to_rank) && (0..8).contains(&to_file) {
-                let to = usize::try_from(to_rank * 8 + to_file).expect("square is non-negative");
-                attacks |= 1u64 << to;
+                attacks |= 1u64 << (to_rank * 8 + to_file);
             }
         }
     }
@@ -132,8 +151,7 @@ impl EncodeTables {
     /// # Returns
     ///
     /// Fully populated, immutable encoding tables.
-    #[allow(clippy::too_many_lines)]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let mut tables = Self {
             binomial: [[0; 64]; 6],
             map_pawns: [0; 64],
@@ -240,8 +258,8 @@ impl EncodeTables {
                         available = available.wrapping_sub(1);
                     }
                     tables.lead_pawn_idx[lead_count][square] = index;
-                    let rank_pawns = usize::try_from(tables.map_pawns[square])
-                        .expect("pawn map codes stay below 48");
+                    // Pawn map codes stay below 48, so the mask drops nothing.
+                    let rank_pawns = (tables.map_pawns[square] & 63) as usize;
                     index += tables.binomial[lead_count - 1][rank_pawns];
                 }
                 tables.lead_pawns_size[lead_count][file] = index;

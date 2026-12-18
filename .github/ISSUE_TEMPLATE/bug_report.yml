@@ -1,0 +1,54 @@
+name: Bug report
+description: Janus crashed, hung, played an illegal move, or behaved differently from its documentation.
+labels: [bug]
+body:
+  - type: textarea
+    id: version
+    attributes:
+      label: Version
+      description: The full output of `janus --version`. Releases before 2026-10 do not support it; give the `id name` line Janus prints in answer to `uci` instead.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: Operating system and CPU
+      description: For example "Windows 11, AMD Ryzen 7 5800X" or "Ubuntu 24.04, Intel Core i7-12700".
+    validations:
+      required: true
+  - type: input
+    id: archive
+    attributes:
+      label: Release archive or build
+      description: The archive you downloaded (for example `janus-2026-10-04-linux-x86_64-avx2.tar.gz`), or how you built Janus.
+    validations:
+      required: true
+  - type: input
+    id: gui
+    attributes:
+      label: GUI or match runner
+      description: For example Cute Chess 1.3.1, Arena 3.5, fastchess, or "terminal".
+  - type: textarea
+    id: options
+    attributes:
+      label: UCI options
+      description: Every option you changed from its default, such as `Hash`, `Threads`, `Eval`, `SyzygyPath`.
+      render: text
+  - type: input
+    id: network
+    attributes:
+      label: Network file
+      description: The `Eval File` you loaded and its SHA-256 digest (`sha256sum`, `shasum -a 256`, or `certutil -hashfile <file> SHA256`), or "none".
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: UCI log
+      description: The commands sent to Janus and its replies, ideally the shortest transcript that reproduces the problem. Most GUIs can write an engine log.
+      render: text

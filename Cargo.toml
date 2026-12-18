@@ -1,17 +1,25 @@
 [workspace]
 resolver = "2"
-members = [
-    "crates/janus-core",
-    "crates/janus-engine",
-    "crates/janus-uci",
-]
+members = ["crates/janus-*"]
+default-members = ["crates/janus-core", "crates/janus-engine", "crates/janus-uci", "crates/janus-simd"]
 
 [workspace.package]
-version = "2026.9.9"
+version = "2026.12.18"
 edition = "2021"
 rust-version = "1.75"
-authors = ["Lennart A. Conrad"]
+authors = ["LenniAConrad"]
 license = "GPL-3.0-only"
+repository = "https://github.com/LenniAConrad/janus"
+homepage = "https://github.com/LenniAConrad/janus"
+documentation = "https://github.com/LenniAConrad/janus#readme"
+readme = "README.md"
+keywords = ["chess", "chess-engine", "uci", "nnue"]
+categories = ["games", "command-line-utilities"]
+# Not published to crates.io: `janus` and `janus-core` are taken there (checked
+# 2026-10-04), the binary's name `janus` is also an Ubuntu package (JAN-PKG-06),
+# and releases ship as dated snapshots and archives. Lifting this is the
+# maintainer's decision.
+publish = false
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -19,9 +27,30 @@ unsafe_code = "forbid"
 [workspace.lints.clippy]
 all = "warn"
 pedantic = "warn"
+# Catch ownership mistakes that allocate a copy immediately discarded by its caller.
+redundant_clone = "warn"
 
 [profile.release]
 codegen-units = 1
+# Thin, not fat. Fat LTO measured **1.9 % faster** on the `upstream_nnue_bench`
+# example (0.9819 and 0.9805 over two eleven-pair alternating comparisons) and
+# **nothing on the shipped binary**: ABBA-interleaved `bench` runs, fifteen
+# blocks, put `janus` at **1.0025** fat over thin with 6 of 15 blocks faster.
+# The example and the binary are different link units, so a link-time result
+# from one is a screen for the other (`PERF-20260917-749`).
 lto = "thin"
 panic = "abort"
 strip = "symbols"
+
+# The shipped profile wraps on overflow and aborts on panic. This one keeps the
+# release optimisation level but turns arithmetic wrap, `debug_assert!` and
+# unwinding on, so a score, history or index computation that overflows fails a
+# test instead of silently wrapping. Used by `JANUS_CHECKED_TESTS=1
+# scripts/check.sh` and the long `scripts/uci_fuzz.py` runs; never shipped.
+[profile.release-checked]
+inherits = "release"
+overflow-checks = true
+debug-assertions = true
+panic = "unwind"
+lto = false
+strip = "none"

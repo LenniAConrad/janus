@@ -1,8 +1,8 @@
 //! Compact CRTK NNUE v1 loading and scalar inference.
 //!
 //! This module intentionally supports only the small, documented `NNUE` v1
-//! format.  Stockfish upstream NNUE, LC0 CNN, and BT4 files are detected and
-//! rejected explicitly until their independent parity gates are implemented.
+//! format. Recognized Stockfish upstream NNUE, LC0 CNN, and BT4 signatures
+//! receive explicit family errors here; their loaders live in separate modules.
 //!
 //! The little-endian container consists of the four-byte `NNUE` magic, signed
 //! 32-bit version/feature-count/hidden-width fields, an output scale, three
@@ -10,13 +10,14 @@
 //! weights, and the two concatenated perspective output rows — and one scalar
 //! output bias. Parsing requires finite floating-point values and exact EOF.
 //! Inference rebuilds one hidden accumulator per perspective and reports a
-//! side-to-move score.
+//! side-to-move score using ordered `f32` arithmetic. Finite parameters do not
+//! guarantee finite intermediate sums or scores. Integer evaluation follows
+//! Java's `Math.round(float)`: ties toward positive infinity, saturation at the
+//! signed-32 limits, and zero for NaN.
 
 use crate::evaluator::Evaluator;
+use crate::loader_error::{check_buffer_len, loader_error, read_model_file};
 use janus_core::{Color, PieceKind, Position, Square};
-use std::fmt;
-use std::fs::File;
-use std::io::{self, Read};
 use std::path::Path;
 
 /// Used for sizing the sparse HalfKP-style input layer of compact CRTK NNUE
@@ -63,89 +64,12 @@ pub enum NnueErrorKind {
     ResourceLimit,
 }
 
-/// Error returned by compact NNUE loading.
-///
-/// Pairs a stable [`NnueErrorKind`] category with a context-rich diagnostic
-/// message.
-#[derive(Debug)]
-pub struct NnueError {
-    /// Used for the stable category suitable for programmatic handling.
-    kind: NnueErrorKind,
-    /// Used for the context-rich diagnostic intended for users and logs.
-    message: String,
-}
-
-impl NnueError {
-    /// Used for creating a categorized loader error with owned diagnostic
-    /// text.
+loader_error! {
+    /// Error returned by compact NNUE loading.
     ///
-    /// # Arguments
-    ///
-    /// * `kind` - stable failure category
-    /// * `message` - human-readable diagnostic detail
-    ///
-    /// # Returns
-    ///
-    /// A loader error owning its diagnostic string.
-    fn new(kind: NnueErrorKind, message: impl Into<String>) -> Self {
-        Self {
-            kind,
-            message: message.into(),
-        }
-    }
-
-    /// Used for retrieving the stable error category.
-    ///
-    /// # Returns
-    ///
-    /// The [`NnueErrorKind`] classification of this failure.
-    #[must_use]
-    pub const fn kind(&self) -> NnueErrorKind {
-        self.kind
-    }
-
-    /// Used for retrieving the human-readable detail.
-    ///
-    /// # Returns
-    ///
-    /// The diagnostic message text.
-    #[must_use]
-    pub fn message(&self) -> &str {
-        &self.message
-    }
-}
-
-impl fmt::Display for NnueError {
-    /// Used for writing the loader diagnostic.
-    ///
-    /// # Arguments
-    ///
-    /// * `formatter` - destination formatter
-    ///
-    /// # Errors
-    ///
-    /// Propagates any failure reported by the underlying formatter.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl std::error::Error for NnueError {}
-
-impl From<io::Error> for NnueError {
-    /// Used for converting a raw I/O failure into the compact-loader error
-    /// vocabulary.
-    ///
-    /// # Arguments
-    ///
-    /// * `error` - underlying filesystem or stream failure
-    ///
-    /// # Returns
-    ///
-    /// An [`NnueErrorKind::Io`] error preserving the source diagnostic.
-    fn from(error: io::Error) -> Self {
-        Self::new(NnueErrorKind::Io, format!("NNUE I/O failed: {error}"))
-    }
+    /// Pairs a stable [`NnueErrorKind`] category with a context-rich diagnostic
+    /// message.
+    pub struct NnueError { kind: NnueErrorKind, io: "NNUE I/O failed" }
 }
 
 /// Shape metadata for a loaded compact model.
@@ -204,36 +128,7 @@ impl CompactNnue {
     /// model families, malformed fields, invalid tensor shapes, or trailing
     /// bytes.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, NnueError> {
-        let file = File::open(path.as_ref())?;
-        let declared = file.metadata()?.len();
-        if declared > MAX_MODEL_BYTES as u64 {
-            return Err(NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                format!("NNUE file is {declared} bytes; limit is {MAX_MODEL_BYTES}"),
-            ));
-        }
-
-        let capacity = usize::try_from(declared).map_err(|_| {
-            NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                "NNUE file length does not fit this platform",
-            )
-        })?;
-        let mut bytes = Vec::new();
-        bytes.try_reserve_exact(capacity).map_err(|_| {
-            NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                format!("could not reserve {capacity} bytes for NNUE file"),
-            )
-        })?;
-        file.take((MAX_MODEL_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        if bytes.len() > MAX_MODEL_BYTES {
-            return Err(NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                "NNUE file grew beyond the loader size limit while reading",
-            ));
-        }
+        let bytes = read_model_file(path.as_ref(), MAX_MODEL_BYTES, "NNUE")?;
         Self::from_bytes(&bytes)
     }
 
@@ -257,24 +152,13 @@ impl CompactNnue {
     /// malformed fields, invalid tensor shapes, non-finite values, or trailing
     /// bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, NnueError> {
-        if bytes.len() > MAX_MODEL_BYTES {
-            return Err(NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                format!(
-                    "NNUE buffer is {} bytes; limit is {MAX_MODEL_BYTES}",
-                    bytes.len()
-                ),
-            ));
-        }
+        check_buffer_len(bytes.len(), MAX_MODEL_BYTES, "NNUE")?;
         reject_unsupported_family(bytes)?;
 
         let mut reader = LeReader::new(bytes);
         let magic = reader.read_array::<4>("magic")?;
         if &magic != MAGIC {
-            return Err(NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                "invalid compact NNUE magic",
-            ));
+            return Err(NnueError::invalid_format("invalid compact NNUE magic"));
         }
         let version = reader.read_i32("version")?;
         if version != VERSION {
@@ -285,32 +169,24 @@ impl CompactNnue {
         }
         let feature_count = reader.read_i32("feature count")?;
         if feature_count != FEATURE_COUNT_I32 {
-            return Err(NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                format!("compact NNUE feature count is {feature_count}, expected {FEATURE_COUNT}"),
-            ));
+            return Err(NnueError::invalid_format(format!(
+                "compact NNUE feature count is {feature_count}, expected {FEATURE_COUNT}"
+            )));
         }
         let hidden_size = positive_usize(reader.read_i32("hidden size")?, "hidden size")?;
         if hidden_size > MAX_HIDDEN_SIZE {
-            return Err(NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                format!("compact NNUE hidden size is {hidden_size}, limit is {MAX_HIDDEN_SIZE}"),
-            ));
+            return Err(NnueError::resource_limit(format!(
+                "compact NNUE hidden size is {hidden_size}, limit is {MAX_HIDDEN_SIZE}"
+            )));
         }
         let output_scale = reader.read_f32("output scale")?;
         require_finite(output_scale, "output scale")?;
 
         let feature_weight_count = FEATURE_COUNT.checked_mul(hidden_size).ok_or_else(|| {
-            NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                "compact NNUE feature tensor length overflow",
-            )
+            NnueError::resource_limit("compact NNUE feature tensor length overflow")
         })?;
         let output_weight_count = hidden_size.checked_mul(2).ok_or_else(|| {
-            NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                "compact NNUE output tensor length overflow",
-            )
+            NnueError::resource_limit("compact NNUE output tensor length overflow")
         })?;
         let feature_bias = reader.read_f32_vector(hidden_size, "feature bias")?;
         let feature_weights = reader.read_f32_vector(feature_weight_count, "feature weights")?;
@@ -318,13 +194,10 @@ impl CompactNnue {
         let output_bias = reader.read_f32("output bias")?;
         require_finite(output_bias, "output bias")?;
         if !reader.is_at_end() {
-            return Err(NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                format!(
-                    "unexpected {} trailing bytes in compact NNUE",
-                    reader.remaining()
-                ),
-            ));
+            return Err(NnueError::invalid_format(format!(
+                "unexpected {} trailing bytes in compact NNUE",
+                reader.remaining()
+            )));
         }
 
         Ok(Self {
@@ -366,7 +239,9 @@ impl CompactNnue {
     ///
     /// # Returns
     ///
-    /// Side-to-move score in centipawns as an unrounded `f32`.
+    /// Side-to-move score in centipawns as an unrounded `f32`. IEEE-754
+    /// overflow and cancellation can produce infinity or NaN even with finite
+    /// model parameters; this path preserves the network's `f32` arithmetic.
     ///
     /// # Panics
     ///
@@ -391,20 +266,13 @@ impl CompactNnue {
         raw * self.output_scale
     }
 
-    /// Used for rebuilding one perspective accumulator from its bias and
-    /// active features.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position whose pieces provide the active features
-    /// * `perspective` - color whose king anchors the feature indices
-    ///
-    /// # Returns
-    ///
-    /// Hidden accumulator of `hidden_size` pre-activation values.
+    /// Used for rebuilding one perspective's hidden accumulator from its bias
+    /// and borrowed board features. Preserve square order because `f32`
+    /// addition depends on it; only the returned accumulator needs an
+    /// allocation.
     fn accumulate(&self, position: &Position, perspective: Color) -> Vec<f32> {
         let mut accumulator = self.feature_bias.clone();
-        for feature in active_features(position, perspective) {
+        for feature in iter_active_features(position, perspective) {
             let base = feature * self.hidden_size;
             let weights = &self.feature_weights[base..base + self.hidden_size];
             for (value, weight) in accumulator.iter_mut().zip(weights) {
@@ -425,13 +293,21 @@ impl Evaluator for CompactNnue {
     ///
     /// # Returns
     ///
-    /// Rounded side-to-move score in centipawns.
+    /// Side-to-move score rounded to the nearest integer, with ties toward
+    /// positive infinity. Out-of-range values saturate to `i32`; NaN yields zero.
     fn evaluate(&mut self, position: &Position) -> i32 {
         java_round(self.evaluate_centipawns(position))
     }
 }
 
 impl crate::evaluator::SearchEvaluator for CompactNnue {
+    /// Used for reporting that fixed weights and rebuilt board features
+    /// produce clock-free scores; no search-local state changes the value
+    /// for a position.
+    fn evaluation_cache_policy(&self) -> crate::evaluator::EvaluationCachePolicy {
+        crate::evaluator::EvaluationCachePolicy::PersistentPosition
+    }
+
     /// Used for delegating search evaluation to the [`Evaluator`]
     /// implementation.
     ///
@@ -447,20 +323,12 @@ impl crate::evaluator::SearchEvaluator for CompactNnue {
     }
 }
 
-/// Used for computing sparse compact `HalfKP` feature indices for one
-/// perspective.
+/// Used for collecting sparse compact `HalfKP` feature indices for one perspective.
 ///
 /// Non-king pieces are combined with the perspective's oriented king square:
 /// own pieces use planes `0..5` and opposing pieces use planes `5..10`.
-///
-/// # Arguments
-///
-/// * `position` - validated position to featurize
-/// * `perspective` - color whose king anchors the features
-///
-/// # Returns
-///
-/// Feature indices in `0..`[`FEATURE_COUNT`], one per non-king piece.
+/// Indices are in `0..`[`FEATURE_COUNT`], ordered by Janus squares (`a8`
+/// through `h1`). This is also the network's accumulation order.
 ///
 /// # Panics
 ///
@@ -468,25 +336,33 @@ impl crate::evaluator::SearchEvaluator for CompactNnue {
 /// kings exist. Public position constructors reject such states.
 #[must_use]
 pub fn active_features(position: &Position, perspective: Color) -> Vec<usize> {
-    let king = position
-        .king_square(perspective)
-        .expect("validated positions contain both kings");
-    let king_square = orient_square(model_square(king), perspective);
     let mut features = Vec::with_capacity(30);
-    for index in 0_u8..64 {
-        let square = Square::new(index).expect("loop index is a square");
-        let Some(piece) = position.piece_at(square) else {
-            continue;
-        };
+    features.extend(iter_active_features(position, perspective));
+    features
+}
+
+/// Used for visiting the core's occupied squares in ascending Janus order,
+/// yielding one feature per non-king piece without allocating a list. Skipping
+/// empty squares preserves both public feature order and ordered `f32`
+/// accumulation. Core position transitions keep occupancy and piece storage
+/// consistent; validated positions contain both kings, and the perspective's
+/// king is resolved eagerly.
+fn iter_active_features(
+    position: &Position,
+    perspective: Color,
+) -> impl Iterator<Item = usize> + '_ {
+    let king = position.king_square(perspective);
+    let king_square = orient_square(model_square(king), perspective);
+    Square::in_bitboard(position.occupancy()).filter_map(move |square| {
+        let piece = position.piece_at(square)?;
         if piece.kind == PieceKind::King {
-            continue;
+            return None;
         }
         let own = piece.color == perspective;
         let plane = piece.kind.index() + if own { 0 } else { 5 };
         let piece_square = orient_square(model_square(square), perspective);
-        features.push(encode_feature(king_square, plane, piece_square));
-    }
-    features
+        Some(encode_feature(king_square, plane, piece_square))
+    })
 }
 
 /// Used for encoding already-oriented compact feature components.
@@ -558,27 +434,15 @@ fn clipped_relu(value: f32) -> f32 {
     value.clamp(0.0, 1.0)
 }
 
-/// Used for reproducing Java `Math.round(float)`, including NaN and integer
-/// saturation.
-///
-/// NaN maps to zero; every other input is computed as `floor(value + 0.5)`
-/// clamped into the `i32` range.
-///
-/// # Arguments
-///
-/// * `value` - unrounded score
-///
-/// # Returns
-///
-/// The Java-compatible rounded integer.
-#[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+/// Used for rounding to the nearest integer with ties toward positive
+/// infinity, as Java's `Math.round(float)` does. Widen before adding one half
+/// so a rounded `f32` addition cannot cross the tie or change an
+/// already-integral input. Within the `i32` range, `f64` has enough precision
+/// for this addition; outside it, the saturating cast implements Java's
+/// limits and maps NaN to zero.
+#[allow(clippy::cast_possible_truncation)] // Saturation and NaN-to-zero are the required conversion.
 fn java_round(value: f32) -> i32 {
-    if value.is_nan() {
-        return 0;
-    }
-    (value + 0.5)
-        .floor()
-        .clamp(i32::MIN as f32, i32::MAX as f32) as i32
+    (f64::from(value) + 0.5).floor() as i32
 }
 
 /// Used for converting a serialized positive dimension into the platform
@@ -599,16 +463,12 @@ fn java_round(value: f32) -> i32 {
 /// negative, or when it does not fit the platform's `usize`.
 fn positive_usize(value: i32, label: &str) -> Result<usize, NnueError> {
     if value <= 0 {
-        return Err(NnueError::new(
-            NnueErrorKind::InvalidFormat,
-            format!("compact NNUE {label} must be positive, got {value}"),
-        ));
+        return Err(NnueError::invalid_format(format!(
+            "compact NNUE {label} must be positive, got {value}"
+        )));
     }
     usize::try_from(value).map_err(|_| {
-        NnueError::new(
-            NnueErrorKind::InvalidFormat,
-            format!("compact NNUE {label} does not fit this platform"),
-        )
+        NnueError::invalid_format(format!("compact NNUE {label} does not fit this platform"))
     })
 }
 
@@ -627,10 +487,9 @@ fn require_finite(value: f32, label: &str) -> Result<(), NnueError> {
     if value.is_finite() {
         Ok(())
     } else {
-        Err(NnueError::new(
-            NnueErrorKind::InvalidFormat,
-            format!("compact NNUE {label} is not finite"),
-        ))
+        Err(NnueError::invalid_format(format!(
+            "compact NNUE {label} is not finite"
+        )))
     }
 }
 
@@ -650,10 +509,10 @@ fn require_finite(value: f32, label: &str) -> Result<(), NnueError> {
 /// Returns an [`NnueErrorKind::UnsupportedFormat`] error naming the
 /// recognized foreign model family.
 fn reject_unsupported_family(bytes: &[u8]) -> Result<(), NnueError> {
-    let Some(prefix) = bytes.get(..4) else {
+    let [first, second, third, fourth, ..] = *bytes else {
         return Ok(());
     };
-    let prefix: [u8; 4] = prefix.try_into().expect("length checked");
+    let prefix = [first, second, third, fourth];
     let family = if u32::from_le_bytes(prefix) == STOCKFISH_VERSION {
         Some("Stockfish upstream NNUE")
     } else if &prefix == b"LC0J" {
@@ -716,19 +575,18 @@ impl<'a> LeReader<'a> {
     /// available.
     fn read_array<const SIZE: usize>(&mut self, label: &str) -> Result<[u8; SIZE], NnueError> {
         let end = self.offset.checked_add(SIZE).ok_or_else(|| {
-            NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                format!("compact NNUE offset overflow while reading {label}"),
-            )
+            NnueError::invalid_format(format!(
+                "compact NNUE offset overflow while reading {label}"
+            ))
         })?;
         let source = self.bytes.get(self.offset..end).ok_or_else(|| {
-            NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                format!("compact NNUE ended while reading {label}"),
-            )
+            NnueError::invalid_format(format!("compact NNUE ended while reading {label}"))
+        })?;
+        let array = <[u8; SIZE]>::try_from(source).map_err(|_| {
+            NnueError::invalid_format(format!("compact NNUE field {label} has the wrong width"))
         })?;
         self.offset = end;
-        Ok(source.try_into().expect("slice has requested fixed length"))
+        Ok(array)
     }
 
     /// Used for reading one little-endian signed 32-bit field.
@@ -768,61 +626,43 @@ impl<'a> LeReader<'a> {
         Ok(f32::from_le_bytes(self.read_array(label)?))
     }
 
-    /// Used for reading a length-prefixed finite `f32` tensor with an exact
-    /// expected size.
+    /// Used for decoding an owned finite tensor whose length prefix equals `expected`.
     ///
-    /// The serialized length prefix must equal `expected`, the remaining
-    /// buffer must cover the whole tensor, and every element must be finite.
-    ///
-    /// # Arguments
-    ///
-    /// * `expected` - exact number of elements the tensor must declare
-    /// * `label` - tensor name used in diagnostics
-    ///
-    /// # Returns
-    ///
-    /// The tensor as a vector of `expected` finite values.
+    /// Check the complete byte span before allocating; advance past each
+    /// decoded element before checking finiteness. Truncation or allocation
+    /// failure consumes only the length prefix, while a non-finite element
+    /// is consumed along with its finite predecessors. `label` names the
+    /// tensor in diagnostics.
     ///
     /// # Errors
     ///
-    /// Returns an [`NnueError`] when the declared length is negative or
-    /// differs from `expected`, the byte length overflows, the buffer is
-    /// truncated, the allocation fails, or an element is not finite.
+    /// Reject negative or mismatched lengths, byte-count overflow, truncation,
+    /// allocation failure and non-finite elements with an [`NnueError`].
     fn read_f32_vector(&mut self, expected: usize, label: &str) -> Result<Vec<f32>, NnueError> {
         let declared = self.read_i32(&format!("{label} length"))?;
         let declared_size = usize::try_from(declared).map_err(|_| {
-            NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                format!("compact NNUE {label} length is negative: {declared}"),
-            )
+            NnueError::invalid_format(format!(
+                "compact NNUE {label} length is negative: {declared}"
+            ))
         })?;
         if declared_size != expected {
-            return Err(NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                format!("compact NNUE {label} length is {declared}, expected {expected}"),
-            ));
+            return Err(NnueError::invalid_format(format!(
+                "compact NNUE {label} length is {declared}, expected {expected}"
+            )));
         }
         let byte_count = expected.checked_mul(4).ok_or_else(|| {
-            NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                format!("compact NNUE {label} byte length overflow"),
-            )
+            NnueError::resource_limit(format!("compact NNUE {label} byte length overflow"))
         })?;
-        if self.remaining() < byte_count {
-            return Err(NnueError::new(
-                NnueErrorKind::InvalidFormat,
-                format!("compact NNUE ended while reading {label}"),
-            ));
-        }
+        let tensor = self.bytes[self.offset..].get(..byte_count).ok_or_else(|| {
+            NnueError::invalid_format(format!("compact NNUE ended while reading {label}"))
+        })?;
         let mut values = Vec::new();
         values.try_reserve_exact(expected).map_err(|_| {
-            NnueError::new(
-                NnueErrorKind::ResourceLimit,
-                format!("could not allocate compact NNUE {label}"),
-            )
+            NnueError::resource_limit(format!("could not allocate compact NNUE {label}"))
         })?;
-        for _ in 0..expected {
-            let value = self.read_f32(label)?;
+        for bytes in tensor.chunks_exact(4) {
+            let value = f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            self.offset += 4;
             require_finite(value, label)?;
             values.push(value);
         }
@@ -847,3 +687,8 @@ impl<'a> LeReader<'a> {
         self.offset == self.bytes.len()
     }
 }
+
+// Test code asserts with unwrap and expect.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

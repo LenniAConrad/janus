@@ -1,0 +1,15 @@
+# Ruff, the Python linter CI runs over scripts/ (docs/BUILDING.md).
+#
+# The rule set is named rather than left to Ruff's default, which grows
+# between releases: syntax errors (E9), undefined names, unused imports and
+# variables and the rest of Pyflakes (F), and pycodestyle's import and
+# statement errors (E4, E7). Formatting and style are not linted.
+#
+# 3.10 is the oldest Python the scripts run on: they call zip(strict=True)
+# and evaluate `X | None` annotations at definition time. Five development
+# scripts, the public-tree exporter among them, read TOML with tomllib and
+# need 3.11; none of them ships.
+target-version = "py310"
+
+[lint]
+select = ["E4", "E7", "E9", "F"]

@@ -1,0 +1,17 @@
+cff-version: 1.2.0
+message: "If you use Janus in research, please cite it as below."
+title: "Janus: a deterministic UCI chess engine in Rust"
+type: software
+version: "2026-12-18"
+authors:
+  - family-names: Conrad
+    given-names: Lennart A.
+repository-code: "https://github.com/LenniAConrad/janus"
+url: "https://github.com/LenniAConrad/janus"
+license: GPL-3.0-only
+keywords:
+  - chess
+  - chess engine
+  - UCI
+  - NNUE
+  - Rust

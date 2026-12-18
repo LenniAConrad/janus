@@ -14,7 +14,7 @@
 //! serial; a later batching protocol must use a new protocol version.
 //!
 //! The helper is invoked without a shell as
-//! `janus-bt4-opencl --worker --protocol 1 --model PATH --vendor V --device N`.
+//! `janus-bt4-opencl --worker --protocol 2 --vendor V --device N`.
 //! Every frame begins with this 24-byte header:
 //!
 //! | Offset | Field |
@@ -26,6 +26,9 @@
 //! | `16..20` | payload byte length `u32` |
 //! | `20..24` | response status `u32`; requests use zero |
 //!
+//! Startup first streams the validated tensor upload, then sends the HELLO
+//! frame. The same startup deadline covers both phases.
+//!
 //! `HELLO` (opcode 1) has an empty request. Its success payload is six `u32`
 //! fields—vendor (`1=NVIDIA`, `2=AMD`, `3=Intel`), device index, input float
 //! count, policy float count, WDL float count, and device-name byte length—then
@@ -34,6 +37,12 @@
 //! `SHUTDOWN` is opcode 3. A nonzero response status carries a bounded UTF-8
 //! diagnostic instead of an operation-specific success payload.
 
+// Bytes from table files and the helper process are untrusted: parse errors
+// are `Err`, never a panic. Tests keep their unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+#[cfg(feature = "gpu")]
+use crate::loader_error::try_filled_vec;
 #[cfg(feature = "gpu")]
 use std::env;
 use std::fmt;
@@ -44,15 +53,16 @@ use std::mem::size_of;
 #[cfg(feature = "gpu")]
 use std::path::{Path, PathBuf};
 #[cfg(feature = "gpu")]
-use std::process::{Child, ChildStderr, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStderr, Command, Stdio};
+use std::str::FromStr;
 #[cfg(feature = "gpu")]
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender};
 #[cfg(feature = "gpu")]
 use std::sync::{Arc, Mutex};
 #[cfg(feature = "gpu")]
 use std::thread::{self, JoinHandle};
 #[cfg(feature = "gpu")]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Used for sizing the encoded BT4 input of one protocol prediction.
 ///
@@ -73,7 +83,7 @@ pub const WDL_FLOATS: usize = 3;
 const FRAME_MAGIC: [u8; 4] = *b"JGPU";
 /// Used for identifying the current incompatible protocol generation.
 #[cfg(feature = "gpu")]
-const PROTOCOL_VERSION: u16 = 1;
+const PROTOCOL_VERSION: u16 = 2;
 /// Used for sizing the fixed 24-byte frame header.
 #[cfg(feature = "gpu")]
 const FRAME_HEADER_BYTES: usize = 24;
@@ -99,9 +109,25 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(180);
 /// Used for bounding the response wait of one batch-size-one GPU prediction.
 ///
 /// A backend slower than five seconds per leaf is not viable for Janus search;
-/// bounding it here limits stop/clock overrun before the safe CPU retry.
+/// bounding it here also covers searches without an active clock.
 #[cfg(feature = "gpu")]
 const PREDICT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Upper bound on noticing a newly active clock or stop while IPC is blocked.
+#[cfg(feature = "gpu")]
+const CLOCK_POLL: Duration = Duration::from_millis(5);
+
+/// Grace given to a healthy helper after a protocol shutdown.
+#[cfg(feature = "gpu")]
+const SHUTDOWN_GRACE: Duration = Duration::from_millis(200);
+
+/// Brief wait for the independent stderr drain to finish after a failure.
+#[cfg(feature = "gpu")]
+const STDERR_GRACE: Duration = Duration::from_millis(25);
+
+/// Live budget for a search transaction. Zero also represents cancellation.
+#[cfg(feature = "gpu")]
+type SearchBudget<'a> = &'a dyn Fn() -> Option<Duration>;
 /// Used for identifying the empty startup handshake request (opcode 1).
 #[cfg(feature = "gpu")]
 const OPCODE_HELLO: u16 = 1;
@@ -139,6 +165,21 @@ pub enum Bt4Backend {
 }
 
 impl Bt4Backend {
+    /// Option spellings exposed to controllers in protocol order.
+    pub const OPTIONS: [Self; 5] = [Self::Auto, Self::Cpu, Self::Nvidia, Self::Amd, Self::Intel];
+
+    /// Canonical selection spelling for UCI and command-line arguments.
+    #[must_use]
+    pub const fn option_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Cpu => "CPU",
+            Self::Nvidia => "Nvidia",
+            Self::Amd => "AMD",
+            Self::Intel => "Intel",
+        }
+    }
+
     /// Used for retrieving the stable lower-case spelling passed to the
     /// native helper as its `--vendor` argument.
     ///
@@ -211,14 +252,48 @@ impl fmt::Display for Bt4Backend {
     ///
     /// Propagated formatter success or failure.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = match self {
-            Self::Auto => "Auto",
-            Self::Cpu => "CPU",
-            Self::Nvidia => "NVIDIA",
-            Self::Amd => "AMD",
-            Self::Intel => "Intel",
-        };
-        formatter.write_str(name)
+        formatter.write_str(if *self == Self::Nvidia {
+            "NVIDIA"
+        } else {
+            self.option_name()
+        })
+    }
+}
+
+/// A backend request outside the supported selection list.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ParseBt4BackendError;
+
+impl fmt::Display for ParseBt4BackendError {
+    /// List the accepted selections in protocol order.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("expected ")?;
+        for (index, backend) in Bt4Backend::OPTIONS.into_iter().enumerate() {
+            if index == Bt4Backend::OPTIONS.len() - 1 {
+                formatter.write_str(", or ")?;
+            } else if index != 0 {
+                formatter.write_str(", ")?;
+            }
+            formatter.write_str(backend.option_name())?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for ParseBt4BackendError {}
+
+impl FromStr for Bt4Backend {
+    /// An unrecognised request leaves selection to the caller.
+    type Err = ParseBt4BackendError;
+
+    /// Match the canonical backend options case-insensitively.
+    ///
+    /// Returns an error when the request names none of the supported options.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::OPTIONS
+            .into_iter()
+            .find(|backend| backend.option_name().eq_ignore_ascii_case(value))
+            .ok_or(ParseBt4BackendError)
     }
 }
 
@@ -296,7 +371,7 @@ impl Bt4BackendStatus {
     /// # Returns
     ///
     /// Status recording the original request now served by the CPU.
-    #[cfg(feature = "gpu")]
+    #[cfg(any(test, feature = "gpu"))]
     pub(crate) fn runtime_fallback(
         requested: Bt4Backend,
         device_index: usize,
@@ -346,13 +421,27 @@ impl Bt4BackendStatus {
     }
 }
 
+/// A live search clock can interrupt a healthy exchange. A helper watchdog
+/// or protocol failure requires retirement.
+#[cfg(feature = "gpu")]
+#[derive(Debug, PartialEq, Eq)]
+enum GpuErrorKind {
+    Failure,
+    Watchdog,
+    Interrupted,
+}
+
 /// Context-rich helper startup, protocol, or execution failure.
 ///
 /// The wrapped string carries one bounded human-readable diagnostic that
 /// callers surface directly or convert into the engine's public error family.
 #[cfg(feature = "gpu")]
 #[derive(Debug)]
-pub(crate) struct Bt4GpuError(String);
+pub(crate) struct Bt4GpuError {
+    /// Bounded explanation for callers.
+    message: String,
+    kind: GpuErrorKind,
+}
 
 #[cfg(feature = "gpu")]
 impl Bt4GpuError {
@@ -366,7 +455,30 @@ impl Bt4GpuError {
     ///
     /// Error wrapping the supplied message.
     fn new(message: impl Into<String>) -> Self {
-        Self(message.into())
+        Self {
+            message: message.into(),
+            kind: GpuErrorKind::Failure,
+        }
+    }
+
+    /// A timed-out or cancelled exchange must not be retried in the same search.
+    pub(crate) const fn timed_out(&self) -> bool {
+        matches!(
+            self.kind,
+            GpuErrorKind::Watchdog | GpuErrorKind::Interrupted
+        )
+    }
+
+    /// Only a search interruption permits reuse of the transport.
+    pub(crate) const fn interrupted(&self) -> bool {
+        matches!(self.kind, GpuErrorKind::Interrupted)
+    }
+
+    fn search_interrupted() -> Self {
+        Self {
+            message: "BT4 GPU helper prediction interrupted by the search clock or stop".into(),
+            kind: GpuErrorKind::Interrupted,
+        }
     }
 
     /// Used for adding an operation label to an I/O failure.
@@ -380,7 +492,7 @@ impl Bt4GpuError {
     ///
     /// Error naming the failed helper operation and its cause.
     fn io(operation: &str, error: &io::Error) -> Self {
-        Self(format!("BT4 GPU helper {operation} failed: {error}"))
+        Self::new(format!("BT4 GPU helper {operation} failed: {error}"))
     }
 }
 
@@ -396,17 +508,17 @@ impl fmt::Display for Bt4GpuError {
     ///
     /// Propagated formatter success or failure.
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 #[cfg(feature = "gpu")]
 impl std::error::Error for Bt4GpuError {}
 
-/// One decoded helper protocol frame.
+/// A request or a decoded response in the helper protocol.
 ///
-/// Frames are produced by [`read_frame`] only after the magic, protocol
-/// version, and payload length were validated.
+/// [`read_frame`] validates the magic, protocol version and payload length
+/// before returning a response.
 #[cfg(feature = "gpu")]
 #[derive(Debug)]
 struct Frame {
@@ -438,23 +550,45 @@ struct HelperStderr {
     truncated: bool,
 }
 
+/// Identity and original watchdog of an exchange whose reply is still owed.
+#[cfg(feature = "gpu")]
+#[derive(Clone, Copy)]
+struct PendingExchange {
+    request_id: u64,
+    opcode: u16,
+    started: Instant,
+    timeout: Duration,
+}
+
+#[cfg(feature = "gpu")]
+impl PendingExchange {
+    fn watchdog_expired(self) -> Bt4GpuError {
+        Bt4GpuError {
+            message: format!(
+                "BT4 GPU helper timed out after {} milliseconds",
+                self.timeout.as_millis()
+            ),
+            kind: GpuErrorKind::Watchdog,
+        }
+    }
+}
+
 /// Persistent single-model `OpenCL` worker connection.
 ///
 /// Exactly one request may be in flight. This matches mutable [`super::Bt4Network`]
-/// ownership and the current serial MCTS tree. Standard-output parsing happens on
-/// a dedicated safe Rust thread so inference has a bounded timeout even though
-/// standard-library pipe reads do not expose a platform-neutral timeout API.
+/// ownership and the current serial MCTS tree. A dedicated thread owns both
+/// protocol pipes, letting the caller enforce a deadline even when a pipe stalls.
 #[cfg(feature = "gpu")]
 pub(crate) struct Bt4GpuClient {
     /// Used for owning the native helper process and its `OpenCL` device
     /// context.
     child: Option<Child>,
-    /// Used for writing the binary request stream owned by the search thread.
-    input: ChildStdin,
-    /// Used for receiving frames decoded by the bounded output-reader thread.
-    responses: Receiver<Result<Frame, Bt4GpuError>>,
-    /// Used for joining the output-reader thread during teardown.
-    reader: Option<JoinHandle<()>>,
+    /// Single in-flight request queue for the thread that owns both protocol pipes.
+    requests: SyncSender<Frame>,
+    /// Replies returned after the complete write/read exchange.
+    responses: Receiver<(Instant, Result<Frame, Bt4GpuError>)>,
+    /// Retained across search interruption until this exact reply is consumed.
+    pending: Option<PendingExchange>,
     /// Used for sharing the bounded native standard-error bytes with the
     /// drain thread.
     stderr: Arc<Mutex<HelperStderr>>,
@@ -498,16 +632,16 @@ impl Bt4GpuClient {
     /// Used for starting the configured helper, completing its versioned
     /// handshake, and verifying its fixed BT4 tensor contract.
     ///
-    /// The helper path is resolved from `JANUS_BT4_OPENCL_HELPER` when set;
+    /// The absolute helper path comes from `JANUS_BT4_OPENCL_HELPER` when set;
     /// otherwise it must sit beside the Janus executable as `janus-bt4-opencl`
     /// (`janus-bt4-opencl.exe` on Windows). No shell or ambient `PATH` lookup
     /// is used.
     ///
     /// # Arguments
     ///
-    /// * `model_path` - BT4 model file passed to the helper for upload
     /// * `requested` - GPU backend policy; must not be [`Bt4Backend::Cpu`]
     /// * `device_index` - zero-based vendor-local device index
+    /// * `upload` - writes the validated tensors once before HELLO
     ///
     /// # Returns
     ///
@@ -518,9 +652,9 @@ impl Bt4GpuClient {
     /// Returns [`Bt4GpuError`] when CPU execution is requested, the helper
     /// cannot be resolved or started, or the handshake fails validation.
     pub(crate) fn connect(
-        model_path: &Path,
         requested: Bt4Backend,
         device_index: usize,
+        upload: impl FnOnce(&mut std::process::ChildStdin) -> io::Result<()> + Send + 'static,
     ) -> Result<Self, Bt4GpuError> {
         if requested == Bt4Backend::Cpu {
             return Err(Bt4GpuError::new(
@@ -528,7 +662,7 @@ impl Bt4GpuClient {
             ));
         }
         let helper_path = helper_path()?;
-        Self::connect_to(&helper_path, model_path, requested, device_index)
+        Self::connect_to(&helper_path, requested, device_index, upload)
     }
 
     /// Used for starting one explicitly located helper; split out for
@@ -538,14 +672,14 @@ impl Bt4GpuClient {
     /// # Arguments
     ///
     /// * `helper_path` - exact helper executable to spawn without a shell
-    /// * `model_path` - BT4 model file passed to the helper for upload
     /// * `requested` - GPU backend policy validated against the handshake
     /// * `device_index` - zero-based vendor-local device index
+    /// * `upload` - writes the validated tensors once before HELLO
     ///
     /// # Returns
     ///
-    /// Connected client with both reader threads running and the HELLO
-    /// handshake completed.
+    /// Connected client with an active protocol exchange thread and stderr
+    /// drain, after the HELLO handshake completes.
     ///
     /// # Errors
     ///
@@ -553,16 +687,13 @@ impl Bt4GpuClient {
     /// stream is unavailable, or the HELLO exchange fails validation.
     fn connect_to(
         helper_path: &Path,
-        model_path: &Path,
         requested: Bt4Backend,
         device_index: usize,
+        upload: impl FnOnce(&mut std::process::ChildStdin) -> io::Result<()> + Send + 'static,
     ) -> Result<Self, Bt4GpuError> {
         let mut child = Command::new(helper_path)
-            .arg("--worker")
-            .arg("--protocol")
+            .args(["--worker", "--protocol"])
             .arg(PROTOCOL_VERSION.to_string())
-            .arg("--model")
-            .arg(model_path)
             .arg("--vendor")
             .arg(requested.helper_name())
             .arg("--device")
@@ -595,31 +726,46 @@ impl Bt4GpuClient {
                 "BT4 OpenCL helper has no readable standard error",
             ));
         };
-        let (sender, responses) = mpsc::sync_channel(2);
-        let reader = match spawn_helper_thread("janus-bt4-gpu-output", move || {
+        let (requests, pending) = mpsc::sync_channel::<Frame>(1);
+        let (sender, responses) = mpsc::sync_channel(1);
+        if let Err(error) = spawn_helper_thread("janus-bt4-gpu-exchange", move || {
+            let mut input = input;
             let mut output = output;
-            loop {
-                match read_frame(&mut output) {
-                    Ok(frame) => {
-                        if sender.send(Ok(frame)).is_err() {
-                            return;
-                        }
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                        return;
-                    }
+            let mut upload = Some(upload);
+            while let Ok(request) = pending.recv() {
+                let uploaded = upload.take().map_or(Ok(()), |upload| upload(&mut input));
+                let result = uploaded
+                    .map_err(|error| Bt4GpuError::io("upload weights", &error))
+                    .and_then(|()| {
+                        write_frame(
+                            &mut input,
+                            request.opcode,
+                            request.request_id,
+                            STATUS_OK,
+                            &request.payload,
+                        )
+                    })
+                    .and_then(|()| {
+                        input
+                            .flush()
+                            .map_err(|error| Bt4GpuError::io("flush", &error))
+                    });
+                let result = result.and_then(|()| read_frame(&mut output));
+                if request.opcode == OPCODE_SHUTDOWN {
+                    // Keep stdout open until the helper can send its shutdown ack.
+                    return;
+                }
+                let failed = result.is_err();
+                if sender.send((Instant::now(), result)).is_err() || failed {
+                    return;
                 }
             }
         }) {
-            Ok(reader) => reader,
-            Err(error) => {
-                terminate_child_bounded(child);
-                return Err(Bt4GpuError::new(format!(
-                    "cannot start BT4 OpenCL response reader: {error}"
-                )));
-            }
-        };
+            terminate_child_bounded(child);
+            return Err(Bt4GpuError::new(format!(
+                "cannot start BT4 OpenCL protocol thread: {error}"
+            )));
+        }
         let stderr_bytes = Arc::new(Mutex::new(HelperStderr::default()));
         let stderr_target = Arc::clone(&stderr_bytes);
         let stderr_reader = match spawn_helper_thread("janus-bt4-gpu-stderr", move || {
@@ -628,9 +774,6 @@ impl Bt4GpuClient {
             Ok(stderr_reader) => stderr_reader,
             Err(error) => {
                 terminate_child_bounded(child);
-                if reader.is_finished() {
-                    let _ = reader.join();
-                }
                 return Err(Bt4GpuError::new(format!(
                     "cannot start BT4 OpenCL stderr reader: {error}"
                 )));
@@ -638,15 +781,15 @@ impl Bt4GpuClient {
         };
         let mut client = Self {
             child: Some(child),
-            input,
+            requests,
             responses,
-            reader: Some(reader),
+            pending: None,
             stderr: stderr_bytes,
             stderr_reader: Some(stderr_reader),
             next_request_id: 1,
             status: Bt4BackendStatus::cpu(device_index),
         };
-        let hello = client.transact(OPCODE_HELLO, &[], HELLO_TIMEOUT)?;
+        let hello = client.transact(OPCODE_HELLO, Vec::new(), HELLO_TIMEOUT, None)?;
         client.status = decode_hello(&hello.payload, requested)?;
         Ok(client)
     }
@@ -679,6 +822,20 @@ impl Bt4GpuClient {
         encoded: &[f32],
         policy: &mut [f32],
     ) -> Result<[f32; WDL_FLOATS], Bt4GpuError> {
+        self.predict_with_budget(encoded, policy, None)
+    }
+
+    /// Executes a prediction with the helper watchdog and, during search, the
+    /// current host clock. Timing covers both pipe transfers.
+    ///
+    /// Returns a transport, protocol, numeric, or timeout error and retires a
+    /// helper whose exchange failed.
+    pub(crate) fn predict_with_budget(
+        &mut self,
+        encoded: &[f32],
+        policy: &mut [f32],
+        budget: Option<SearchBudget<'_>>,
+    ) -> Result<[f32; WDL_FLOATS], Bt4GpuError> {
         if encoded.len() != INPUT_FLOATS {
             return Err(Bt4GpuError::new(format!(
                 "BT4 GPU input has {} floats; expected {INPUT_FLOATS}",
@@ -702,66 +859,109 @@ impl Bt4GpuClient {
         for value in encoded {
             payload.extend_from_slice(&value.to_bits().to_le_bytes());
         }
-        let response = self.transact(OPCODE_PREDICT, &payload, PREDICT_TIMEOUT)?;
-        decode_prediction(&response.payload, policy)
+        let response = self.transact(OPCODE_PREDICT, payload, PREDICT_TIMEOUT, budget)?;
+        decode_prediction(&response.payload, |index, logit| policy[index] = logit)
+            .map_err(|error| self.terminate_with_diagnostic(error, budget))
     }
 
-    /// Used for writing one request and waiting for its paired response
-    /// frame.
-    ///
-    /// # Arguments
-    ///
-    /// * `opcode` - request opcode without [`RESPONSE_BIT`]
-    /// * `payload` - already-bounded request payload bytes
-    /// * `timeout` - watchdog applied to the response wait
-    ///
-    /// # Returns
-    ///
-    /// Successful response frame whose identifier and opcode match the
-    /// request.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Bt4GpuError`] on write or flush failure, response timeout, a
-    /// closed response stream, a mismatched request identifier or opcode, or
-    /// a nonzero helper status; protocol violations also terminate the
-    /// helper.
+    /// Completes any interrupted prediction before issuing a new request.
+    /// No new frame can overtake the response owed to a previous search.
     fn transact(
         &mut self,
         opcode: u16,
-        payload: &[u8],
+        payload: Vec<u8>,
         timeout: Duration,
+        budget: Option<SearchBudget<'_>>,
     ) -> Result<Frame, Bt4GpuError> {
-        let request_id = self.next_request_id;
-        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
-        write_frame(&mut self.input, opcode, request_id, STATUS_OK, payload)?;
-        self.input
-            .flush()
-            .map_err(|error| Bt4GpuError::io("flush", &error))?;
-        let received = match self.responses.recv_timeout(timeout) {
-            Ok(Ok(received)) => received,
-            Ok(Err(error)) => return Err(self.terminate_with_diagnostic(error)),
-            Err(RecvTimeoutError::Timeout) => {
-                let error = Bt4GpuError::new(format!(
-                    "BT4 GPU helper timed out after {} milliseconds",
-                    timeout.as_millis()
-                ));
-                return Err(self.terminate_with_diagnostic(error));
+        let exchange = (|| {
+            if let Some(previous) = self.pending {
+                let stale = self.receive(previous, budget)?;
+                // Invalid output still disqualifies a helper, even when the
+                // search that requested it has ended.
+                decode_prediction(&stale.payload, |_, _| {})?;
+                self.pending = None;
             }
-            Err(RecvTimeoutError::Disconnected) => {
-                let error = Bt4GpuError::new("BT4 GPU helper closed its response stream");
-                return Err(self.terminate_with_diagnostic(error));
+            if budget.and_then(|live| live()) == Some(Duration::ZERO) {
+                return Err(Bt4GpuError::search_interrupted());
+            }
+            let request_id = self.next_request_id;
+            let pending = PendingExchange {
+                request_id,
+                opcode,
+                started: Instant::now(),
+                timeout,
+            };
+            self.requests
+                .try_send(Frame {
+                    opcode,
+                    request_id,
+                    status: STATUS_OK,
+                    payload,
+                })
+                .map_err(|_| {
+                    Bt4GpuError::new("BT4 GPU helper closed or blocked its request stream")
+                })?;
+            self.next_request_id = request_id.wrapping_add(1).max(1);
+            self.pending = Some(pending);
+            let received = self.receive(pending, budget)?;
+            self.pending = None;
+            Ok(received)
+        })();
+        exchange.map_err(|error| {
+            if error.interrupted() {
+                error
+            } else {
+                self.terminate_with_diagnostic(error, budget)
+            }
+        })
+    }
+
+    /// Waits on the original watchdog even across repeated stops. The pipe
+    /// thread timestamps completion so an on-time reply can be collected after
+    /// an arbitrarily long pause between searches.
+    fn receive(
+        &self,
+        pending: PendingExchange,
+        budget: Option<SearchBudget<'_>>,
+    ) -> Result<Frame, Bt4GpuError> {
+        let received = loop {
+            let watchdog = pending.timeout.saturating_sub(pending.started.elapsed());
+            let remaining = budget.and_then(|live| live());
+            if !watchdog.is_zero() && remaining == Some(Duration::ZERO) {
+                return Err(Bt4GpuError::search_interrupted());
+            }
+            let mut wait = remaining.map_or(watchdog, |left| watchdog.min(left));
+            if budget.is_some() {
+                wait = wait.min(CLOCK_POLL);
+            }
+            match self.responses.recv_timeout(wait) {
+                Ok((finished, result))
+                    if finished.duration_since(pending.started) <= pending.timeout =>
+                {
+                    break result?
+                }
+                Ok(_) => return Err(pending.watchdog_expired()),
+                Err(RecvTimeoutError::Timeout) if watchdog.is_zero() => {
+                    return Err(pending.watchdog_expired())
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err(Bt4GpuError::new(
+                        "BT4 GPU helper closed its response stream",
+                    ));
+                }
             }
         };
+        let PendingExchange {
+            request_id, opcode, ..
+        } = pending;
         if received.request_id != request_id {
-            self.terminate();
             return Err(Bt4GpuError::new(format!(
                 "BT4 GPU response id {} does not match request {request_id}",
                 received.request_id
             )));
         }
         if received.opcode != opcode | RESPONSE_BIT {
-            self.terminate();
             return Err(Bt4GpuError::new(format!(
                 "BT4 GPU response opcode {} does not match request {opcode}",
                 received.opcode
@@ -777,61 +977,46 @@ impl Bt4GpuClient {
         Ok(received)
     }
 
-    /// Used for killing and reaping a helper whose protocol can no longer be
-    /// trusted.
-    ///
-    /// After a short bounded wait, an unresponsive process is handed to a
-    /// detached reaper thread so UCI teardown stays bounded even when a
-    /// vendor driver blocks.
-    fn terminate(&mut self) {
-        let Some(child) = self.child.take() else {
-            return;
-        };
-        terminate_child_bounded(child);
+    /// Requests immediate kill and reaping without waiting on a driver's exit.
+    pub(crate) fn abort(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            if matches!(child.try_wait(), Ok(None)) {
+                reap_child_in_background(child);
+            }
+        }
     }
 
-    /// Used for terminating a failed helper and appending its bounded native
-    /// diagnostic.
-    ///
-    /// # Arguments
-    ///
-    /// * `error` - primary protocol or transport failure
-    ///
-    /// # Returns
-    ///
-    /// The original error, extended with retained helper standard-error text
-    /// when any is available.
-    fn terminate_with_diagnostic(&mut self, error: Bt4GpuError) -> Bt4GpuError {
-        self.terminate();
-        self.join_finished_readers();
+    /// Kills a failed child, arranges reaping, and collects its drained stderr
+    /// within the remaining budget. An expired move never waits for cleanup.
+    fn terminate_with_diagnostic(
+        &mut self,
+        mut error: Bt4GpuError,
+        budget: Option<SearchBudget<'_>>,
+    ) -> Bt4GpuError {
+        self.abort();
+        let started = Instant::now();
+        if let Some(reader) = self.stderr_reader.take() {
+            while !reader.is_finished() {
+                let remaining = STDERR_GRACE.saturating_sub(started.elapsed());
+                let wait = budget
+                    .and_then(|live| live())
+                    .map_or(remaining, |left| remaining.min(left));
+                if wait.is_zero() {
+                    break;
+                }
+                thread::sleep(wait.min(CLOCK_POLL));
+            }
+            if reader.is_finished() {
+                let _ = reader.join();
+            }
+        }
         let diagnostic = self.stderr_diagnostic();
-        if diagnostic.is_empty() {
-            error
-        } else {
-            Bt4GpuError::new(format!("{error}; helper stderr: {diagnostic}"))
+        if !diagnostic.is_empty() {
+            error.message.push_str("; helper stderr: ");
+            error.message.push_str(&diagnostic);
         }
-    }
-
-    /// Used for joining reader threads only after they finished, avoiding
-    /// descendant-pipe hangs.
-    ///
-    /// Threads still blocked on helper pipes are left running instead of
-    /// joined, keeping teardown bounded.
-    fn join_finished_readers(&mut self) {
-        if self.reader.as_ref().is_some_and(JoinHandle::is_finished) {
-            if let Some(reader) = self.reader.take() {
-                let _ = reader.join();
-            }
-        }
-        if self
-            .stderr_reader
-            .as_ref()
-            .is_some_and(JoinHandle::is_finished)
-        {
-            if let Some(reader) = self.stderr_reader.take() {
-                let _ = reader.join();
-            }
-        }
+        error
     }
 
     /// Used for building one control-character-safe copy of retained helper
@@ -868,14 +1053,21 @@ impl Bt4GpuClient {
 
 #[cfg(feature = "gpu")]
 impl Drop for Bt4GpuClient {
-    /// Used for sending a best-effort shutdown marker, then guaranteeing
-    /// process reaping.
+    /// Gives a healthy helper time to consume shutdown and release its context.
     fn drop(&mut self) {
-        let request_id = self.next_request_id;
-        let _ = write_frame(&mut self.input, OPCODE_SHUTDOWN, request_id, STATUS_OK, &[]);
-        let _ = self.input.flush();
-        self.terminate();
-        self.join_finished_readers();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let shutdown = Frame {
+            opcode: OPCODE_SHUTDOWN,
+            request_id: self.next_request_id,
+            status: STATUS_OK,
+            payload: Vec::new(),
+        };
+        if self.requests.try_send(shutdown).is_ok() && wait_child(&mut child, SHUTDOWN_GRACE) {
+            return;
+        }
+        terminate_child_bounded(child);
     }
 }
 
@@ -917,12 +1109,30 @@ where
 #[cfg(feature = "gpu")]
 fn terminate_child_bounded(mut child: Child) {
     let _ = child.kill();
-    for _ in 0..10 {
-        match child.try_wait() {
-            Ok(Some(_)) | Err(_) => return,
-            Ok(None) => thread::sleep(Duration::from_millis(10)),
-        }
+    if !wait_child(&mut child, Duration::from_millis(100)) {
+        reap_child_in_background(child);
     }
+}
+
+/// Polls for child exit within a bounded grace window.
+#[cfg(feature = "gpu")]
+fn wait_child(child: &mut Child, grace: Duration) -> bool {
+    let started = Instant::now();
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return true;
+        }
+        let wait = grace.saturating_sub(started.elapsed()).min(CLOCK_POLL);
+        if wait.is_zero() {
+            return false;
+        }
+        thread::sleep(wait);
+    }
+}
+
+/// Releases the calling thread while the operating system reaps a killed child.
+#[cfg(feature = "gpu")]
+fn reap_child_in_background(mut child: Child) {
     let _ = spawn_helper_thread("janus-bt4-gpu-reaper", move || {
         let _ = child.wait();
     });
@@ -958,7 +1168,7 @@ fn drain_stderr(mut input: ChildStderr, target: &Mutex<HelperStderr>) {
 /// Used for resolving the helper without invoking a shell or searching
 /// ambient `PATH`.
 ///
-/// `JANUS_BT4_OPENCL_HELPER` overrides resolution when set; otherwise the
+/// `JANUS_BT4_OPENCL_HELPER` supplies an absolute path when set; otherwise the
 /// helper must sit beside the Janus executable under its platform-specific
 /// name.
 ///
@@ -968,18 +1178,55 @@ fn drain_stderr(mut input: ChildStderr, target: &Mutex<HelperStderr>) {
 ///
 /// # Errors
 ///
-/// Returns [`Bt4GpuError`] when the override variable is set but empty or the
-/// Janus executable location cannot be determined.
+/// Returns [`Bt4GpuError`] when the override is empty or relative, or the Janus
+/// executable location cannot be determined.
 #[cfg(feature = "gpu")]
 fn helper_path() -> Result<PathBuf, Bt4GpuError> {
-    if let Some(value) = env::var_os("JANUS_BT4_OPENCL_HELPER") {
-        if value.is_empty() {
-            return Err(Bt4GpuError::new("JANUS_BT4_OPENCL_HELPER is set but empty"));
-        }
-        return Ok(PathBuf::from(value));
-    }
+    let override_path = env::var_os("JANUS_BT4_OPENCL_HELPER");
     let executable = env::current_exe()
         .map_err(|error| Bt4GpuError::new(format!("cannot resolve Janus executable: {error}")))?;
+    resolve_helper_path(&executable, override_path.as_deref().map(Path::new))
+}
+
+/// Used for selecting an absolute spawn path, independent of the working
+/// directory and ambient executable search path. Existence and executability
+/// are checked by process spawning rather than by a separate filesystem
+/// probe.
+///
+/// # Arguments
+///
+/// * `executable` - absolute Janus executable location supplied by the OS
+/// * `override_path` - optional exact absolute helper location from the environment
+///
+/// # Returns
+///
+/// The unchanged absolute override or the platform-specific sibling helper.
+///
+/// # Errors
+///
+/// Returns [`Bt4GpuError`] for an empty or relative override, or an executable
+/// location without an absolute parent directory.
+#[cfg(feature = "gpu")]
+fn resolve_helper_path(
+    executable: &Path,
+    override_path: Option<&Path>,
+) -> Result<PathBuf, Bt4GpuError> {
+    if let Some(path) = override_path {
+        if path.as_os_str().is_empty() {
+            return Err(Bt4GpuError::new("JANUS_BT4_OPENCL_HELPER is set but empty"));
+        }
+        if !path.is_absolute() {
+            return Err(Bt4GpuError::new(
+                "JANUS_BT4_OPENCL_HELPER must be an absolute path; relative paths and PATH lookup are not supported",
+            ));
+        }
+        return Ok(path.to_path_buf());
+    }
+    if !executable.is_absolute() {
+        return Err(Bt4GpuError::new(
+            "Janus executable location is not absolute",
+        ));
+    }
     let directory = executable.parent().ok_or_else(|| {
         Bt4GpuError::new("Janus executable has no parent directory for helper resolution")
     })?;
@@ -1066,31 +1313,20 @@ fn read_frame<R: Read>(input: &mut R) -> Result<Frame, Bt4GpuError> {
         )));
     }
     let opcode = u16::from_le_bytes([header[6], header[7]]);
-    let request_id = u64::from_le_bytes(
-        header[8..16]
-            .try_into()
-            .expect("fixed frame request id has eight bytes"),
-    );
-    let payload_len = u32::from_le_bytes(
-        header[16..20]
-            .try_into()
-            .expect("fixed frame payload length has four bytes"),
-    ) as usize;
-    let status = u32::from_le_bytes(
-        header[20..24]
-            .try_into()
-            .expect("fixed frame status has four bytes"),
-    );
+    let request_id = u64::from_le_bytes([
+        header[8], header[9], header[10], header[11], header[12], header[13], header[14],
+        header[15],
+    ]);
+    let payload_len = u32::from_le_bytes([header[16], header[17], header[18], header[19]]) as usize;
+    let status = u32::from_le_bytes([header[20], header[21], header[22], header[23]]);
     if payload_len > MAX_FRAME_PAYLOAD_BYTES {
         return Err(Bt4GpuError::new(format!(
             "BT4 GPU response payload has {payload_len} bytes; limit is {MAX_FRAME_PAYLOAD_BYTES}"
         )));
     }
-    let mut payload = Vec::new();
-    payload
-        .try_reserve_exact(payload_len)
-        .map_err(|_| Bt4GpuError::new("cannot allocate BT4 GPU response"))?;
-    payload.resize(payload_len, 0);
+    let mut payload = try_filled_vec(payload_len, 0, || {
+        Bt4GpuError::new("cannot allocate BT4 GPU response")
+    })?;
     input
         .read_exact(&mut payload)
         .map_err(|error| Bt4GpuError::io("read payload", &error))?;
@@ -1173,7 +1409,7 @@ fn decode_hello(payload: &[u8], requested: Bt4Backend) -> Result<Bt4BackendStatu
 /// # Arguments
 ///
 /// * `payload` - successful PREDICT response payload
-/// * `policy` - destination overwritten with [`POLICY_FLOATS`] logits
+/// * `accept_logit` - receives the index and value of each finite policy logit
 ///
 /// # Returns
 ///
@@ -1185,7 +1421,10 @@ fn decode_hello(payload: &[u8], requested: Bt4Backend) -> Result<Bt4BackendStatu
 /// Returns [`Bt4GpuError`] for a wrong payload size, non-finite outputs,
 /// out-of-range WDL probabilities, or a WDL sum outside the tolerance.
 #[cfg(feature = "gpu")]
-fn decode_prediction(payload: &[u8], policy: &mut [f32]) -> Result<[f32; WDL_FLOATS], Bt4GpuError> {
+fn decode_prediction(
+    payload: &[u8],
+    mut accept_logit: impl FnMut(usize, f32),
+) -> Result<[f32; WDL_FLOATS], Bt4GpuError> {
     let expected = (POLICY_FLOATS + WDL_FLOATS) * size_of::<f32>();
     if payload.len() != expected {
         return Err(Bt4GpuError::new(format!(
@@ -1193,18 +1432,13 @@ fn decode_prediction(payload: &[u8], policy: &mut [f32]) -> Result<[f32; WDL_FLO
             payload.len()
         )));
     }
-    for (index, output) in policy.iter_mut().enumerate() {
-        *output = read_f32(payload, index * size_of::<f32>())?;
+    for index in 0..POLICY_FLOATS {
+        accept_logit(index, read_finite_f32(payload, index * size_of::<f32>())?);
     }
     let mut wdl = [0.0_f32; WDL_FLOATS];
     let wdl_start = POLICY_FLOATS * size_of::<f32>();
     for (index, output) in wdl.iter_mut().enumerate() {
-        *output = read_f32(payload, wdl_start + index * size_of::<f32>())?;
-    }
-    if policy.iter().any(|value| !value.is_finite()) || wdl.iter().any(|value| !value.is_finite()) {
-        return Err(Bt4GpuError::new(
-            "BT4 GPU prediction contains a non-finite value",
-        ));
+        *output = read_finite_f32(payload, wdl_start + index * size_of::<f32>())?;
     }
     if wdl.iter().any(|value| !(0.0..=1.0).contains(value)) {
         return Err(Bt4GpuError::new(
@@ -1240,15 +1474,10 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, Bt4GpuError> {
     let value = bytes
         .get(offset..offset + size_of::<u32>())
         .ok_or_else(|| Bt4GpuError::new("BT4 GPU payload is truncated"))?;
-    Ok(u32::from_le_bytes(
-        value
-            .try_into()
-            .expect("bounded u32 payload slice has four bytes"),
-    ))
+    Ok(u32::from_le_bytes([value[0], value[1], value[2], value[3]]))
 }
 
-/// Used for reading one finite-or-nonfinite little-endian float for later
-/// validation.
+/// Reads one finite little-endian prediction value.
 ///
 /// # Arguments
 ///
@@ -1257,14 +1486,21 @@ fn read_u32(bytes: &[u8], offset: usize) -> Result<u32, Bt4GpuError> {
 ///
 /// # Returns
 ///
-/// Bit-exact decoded float; finiteness is checked by the caller.
+/// Bit-exact decoded float.
 ///
 /// # Errors
 ///
-/// Returns [`Bt4GpuError`] when the payload ends before the value.
+/// Returns [`Bt4GpuError`] for a truncated or non-finite value.
 #[cfg(feature = "gpu")]
-fn read_f32(bytes: &[u8], offset: usize) -> Result<f32, Bt4GpuError> {
-    Ok(f32::from_bits(read_u32(bytes, offset)?))
+fn read_finite_f32(bytes: &[u8], offset: usize) -> Result<f32, Bt4GpuError> {
+    let value = f32::from_bits(read_u32(bytes, offset)?);
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(Bt4GpuError::new(
+            "BT4 GPU prediction contains a non-finite value",
+        ))
+    }
 }
 
 /// Used for converting an error response payload to a bounded printable
@@ -1290,3 +1526,8 @@ fn decode_error(payload: &[u8]) -> String {
     }
     message
 }
+
+// Test code asserts with unwrap and expect.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+pub(crate) mod tests;

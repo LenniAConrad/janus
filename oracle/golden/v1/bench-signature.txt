@@ -1,0 +1,54 @@
+# The frozen `bench` fingerprints: what the search answers on a fixed corpus.
+#
+# One row per configuration: a key, a tab, and the exact `info string bench ...`
+# line that configuration must print. `scripts/check.sh` runs each row's
+# configuration on the release build and requires the line, exactly. The
+# fingerprint hashes each position index, best move, score and node count on
+# twelve positions with a 60,000-node budget each. Depth, PV and timing are
+# absent. Equal signatures are a finite regression check, not proof of an
+# identical search tree; bench_ab_compare.py also compares complete position
+# rows, and simd_search_parity.py compares search transcripts including PV.
+#
+# It is deliberately easy to break. A search change that the maintainer intends
+# fails this gate, and the fix is one line per affected row: run
+#
+#     printf 'bench\nquit\n' | target/release/janus \
+#         | sed -n 's/^info string bench \(signature .*\)$/\1/p'
+#
+# (for `upstream`, send the two `setoption` lines the gate sends first) and
+# paste the result here **in the same commit as the change**, so the diff
+# records that the search now answers differently and the review sees it. A
+# change nobody intended fails the same way, which is the point: this repository
+# is under a moratorium on unmeasured search changes (`TODO.md`), and before
+# this file nothing would have noticed one.
+#
+# Why these can be frozen: each position gets a fresh worker, so nothing carries
+# over; the budget is nodes rather than depth, so the count does not move with
+# speed; and both rows were measured identical on **all three backend tiers** —
+# scalar, avx2 and avx512-vnni, checked 2026-09-17 — which is what makes one
+# pinned value valid for those tested configurations. The separate
+# `simd_search_parity.py` check compares richer search lines on its own corpus.
+#
+# `classical` needs no model. `upstream` is `models/nn-fcf986aea78a.nnue`, and
+# the gate skips it when that file is absent; a *different* model there fails
+# this row rather than being measured as if it were the pinned one.
+#
+# **Both rows are at `Hash 32`**, which the gate sets explicitly rather than
+# inheriting. The fingerprint depends on the table size — `DIAG-20260917-733`
+# measured 1, 16, 32, 64 and 256 MiB and got five different signatures — so a
+# row is only meaningful against a stated hash, exactly as it is only meaningful
+# against a stated corpus and evaluator.
+#
+# `BENCH_CORPUS_VERSION` in `crates/janus-uci/src/bench.rs` guards the corpus and
+# the mixing rule; if it moves, every row must move with it.
+#
+# `depth` is the other number a build is known by. `janus bench` on the command
+# line also searches the corpus to `BENCH_DEPTH` (12) with `Classical` at the
+# default `Hash` of 32 MiB, and prints `info string bench depth ...`; its node
+# total is the `Nodes searched` line OpenBench reads to tell builds apart, so
+# unlike the fixed-node total it moves with any change to what the search
+# visits. It is frozen and updated the same way (run `target/release/janus
+# bench | sed -n 's/^info string bench \(depth .*\)$/\1/p'`).
+classical	signature fdf357d94724d3ec corpus 1 budget 60000 positions 12 nodes 600001 evaluator Classical
+upstream	signature 21887625ed7cf2f3 corpus 1 budget 60000 positions 12 nodes 600001 evaluator UpstreamNNUE
+depth	depth 12 corpus 1 positions 12 nodes 1062925 evaluator Classical

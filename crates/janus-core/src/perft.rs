@@ -1,5 +1,3 @@
-#![allow(clippy::module_name_repetitions)]
-
 //! Deterministic perft utilities for validating the legal move generator.
 //!
 //! Perft counts the legal leaves an exact number of plies below a root
@@ -8,7 +6,7 @@
 //! aggregation and never return partial counters.
 
 use crate::position::movegen::{self, MoveBuffer};
-use crate::{Move, Position};
+use crate::{Move, Position, Undo};
 use core::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -245,8 +243,8 @@ struct MovegenContext {
 }
 
 impl MovegenContext {
-    /// Used for allocating enough scratch for every requested ply and one
-    /// leaf probe.
+    /// Used for allocating one reusable legal buffer per enumerated ply. Depth-zero
+    /// leaves and leaf checkmate queries need no traversal scratch.
     ///
     /// # Arguments
     ///
@@ -254,17 +252,14 @@ impl MovegenContext {
     ///
     /// # Returns
     ///
-    /// Context owning `depth + 1` reusable legal move buffers.
+    /// Context owning `depth` reusable legal move buffers, empty at depth zero.
     ///
     /// # Panics
     ///
-    /// Panics if `depth` does not fit `usize` or the extra leaf-probe slot
-    /// overflows `usize`.
+    /// Panics if `depth` does not fit `usize`.
     fn new(depth: u32) -> Self {
-        let slots = usize::try_from(depth)
-            .expect("u32 perft depth fits usize")
-            .checked_add(1)
-            .expect("perft scratch depth overflow");
+        #[allow(clippy::expect_used)] // Invariant: U32 perft depth fits usize.
+        let slots = usize::try_from(depth).expect("u32 perft depth fits usize");
         Self {
             legal: vec![MoveBuffer::default(); slots],
         }
@@ -276,8 +271,6 @@ impl MovegenContext {
     ///
     /// * `position` - position whose legal moves are generated
     /// * `ply` - recursion level selecting the scratch buffer
-    /// * `tactical` - tactical-only filter flag forwarded to the legal
-    ///   generator; every perft call site passes `false`
     ///
     /// # Returns
     ///
@@ -287,8 +280,8 @@ impl MovegenContext {
     ///
     /// Panics if `ply` exceeds the scratch depth allocated by
     /// [`MovegenContext::new`].
-    fn generate(&mut self, position: &mut Position, ply: usize, tactical: bool) -> usize {
-        movegen::generate_legal_moves(position, &mut self.legal[ply], tactical);
+    fn generate(&mut self, position: &Position, ply: usize) -> usize {
+        movegen::generate_legal_moves(position, &mut self.legal[ply]);
         self.legal[ply].as_slice().len()
     }
 
@@ -357,8 +350,27 @@ impl MovegenContext {
 /// [`Position::make_move`] rejects, which indicates an internal core invariant
 /// violation. Callers requiring cancellation and checked overflow should use
 /// [`checked_perft`].
+///
+/// # Examples
+///
+/// ```
+/// use janus_core::{perft, Position};
+///
+/// let mut position = Position::start();
+/// assert_eq!(perft(&mut position, 3), 8_902);
+/// // The traversal restores the root it was given.
+/// assert_eq!(position, Position::start());
+/// ```
 pub fn perft(position: &mut Position, depth: u32) -> u64 {
-    node_perft_unchecked(position, depth, &mut MovegenContext::new(depth), 0)
+    #[allow(clippy::expect_used)] // Invariant: Unchecked mode never returns a traversal error.
+    walk(
+        position,
+        depth,
+        &mut Unchecked,
+        &mut MovegenContext::new(depth),
+        0,
+    )
+    .expect("unchecked perft cannot fail")
 }
 
 /// Used for returning root move counts in deterministic UCI-lexicographic
@@ -383,23 +395,10 @@ pub fn perft(position: &mut Position, depth: u32) -> u64 {
 /// violation. Callers requiring cancellation, a depth-zero total, and checked
 /// overflow should use [`checked_divide`].
 pub fn divide(position: &mut Position, depth: u32) -> Vec<(Move, u64)> {
-    if depth == 0 {
-        return Vec::new();
-    }
-    let mut context = MovegenContext::new(depth);
-    let move_count = context.generate(position, 0, false);
-    let mut result = Vec::new();
-    for index in 0..move_count {
-        let mv = context.move_at(0, index);
-        let undo = position
-            .make_move(mv)
-            .expect("legal generator emitted an applicable move");
-        let nodes = node_perft_unchecked(position, depth - 1, &mut context, 1);
-        position.unmake_move(mv, undo);
-        result.push((mv, nodes));
-    }
-    result.sort_by_key(|(mv, _)| mv.uci_order_key());
-    result
+    #[allow(clippy::expect_used)] // Invariant: Unchecked mode never returns a traversal error.
+    walk_divide(position, depth, &mut Unchecked, false)
+        .expect("unchecked divide cannot fail")
+        .0
 }
 
 /// Used for counting nodes with bounded cancellation and checked aggregation.
@@ -407,6 +406,7 @@ pub fn divide(position: &mut Position, depth: u32) -> Vec<(Move, u64)> {
 /// The supplied position is restored on success, cancellation, and overflow.
 /// This function does not enforce [`MAX_PERFT_DEPTH`]; command owners must
 /// validate their requested depth before starting work.
+/// An already-set stop token is rejected before allocating traversal scratch.
 ///
 /// # Arguments
 ///
@@ -431,7 +431,10 @@ pub fn checked_perft(
     depth: u32,
     stop: &AtomicBool,
 ) -> Result<u64, PerftError> {
-    node_perft(
+    if stop.load(Ordering::Relaxed) {
+        return Err(PerftError::Cancelled);
+    }
+    walk(
         position,
         depth,
         &mut PerftControl::new(stop),
@@ -468,34 +471,11 @@ pub fn checked_divide(
     depth: u32,
     stop: &AtomicBool,
 ) -> Result<PerftNodeResult, PerftError> {
-    let mut control = PerftControl::new(stop);
-    control.poll()?;
-    if depth == 0 {
-        return Ok(PerftNodeResult {
-            entries: Vec::new(),
-            total_nodes: 1,
-        });
-    }
-
-    let mut context = MovegenContext::new(depth);
-    let move_count = context.generate(position, 0, false);
-    let mut entries = Vec::new();
-    let mut total_nodes = 0_u64;
-    for index in 0..move_count {
-        let mv = context.move_at(0, index);
-        let undo = position
-            .make_move(mv)
-            .expect("legal generator emitted an applicable move");
-        let result = node_perft(position, depth - 1, &mut control, &mut context, 1);
-        position.unmake_move(mv, undo);
-        let nodes = result?;
-        total_nodes = checked_sum(total_nodes, nodes)?;
-        entries.push(PerftNodeEntry {
-            root_move: mv,
-            nodes,
-        });
-    }
-    entries.sort_by_key(|entry| entry.root_move.uci_order_key());
+    let (rows, total_nodes) = walk_divide(position, depth, &mut PerftControl::new(stop), true)?;
+    let entries = rows
+        .into_iter()
+        .map(|(root_move, nodes)| PerftNodeEntry { root_move, nodes })
+        .collect();
     Ok(PerftNodeResult {
         entries,
         total_nodes,
@@ -507,6 +487,7 @@ pub fn checked_divide(
 ///
 /// The supplied position is restored on success, cancellation, and overflow.
 /// Event fields classify only the final move into each counted leaf.
+/// An already-set stop token is rejected before allocating traversal scratch.
 ///
 /// # Arguments
 ///
@@ -531,10 +512,13 @@ pub fn detailed_perft(
     depth: u32,
     stop: &AtomicBool,
 ) -> Result<PerftStats, PerftError> {
-    detailed_perft_inner(
+    if stop.load(Ordering::Relaxed) {
+        return Err(PerftError::Cancelled);
+    }
+    walk(
         position,
         depth,
-        &mut PerftControl::new(stop),
+        &mut Detailed(PerftControl::new(stop)),
         &mut MovegenContext::new(depth),
         0,
     )
@@ -568,228 +552,239 @@ pub fn detailed_divide(
     depth: u32,
     stop: &AtomicBool,
 ) -> Result<PerftDivideResult, PerftError> {
-    let mut control = PerftControl::new(stop);
-    control.poll()?;
-    if depth == 0 {
-        return Ok(PerftDivideResult {
-            entries: Vec::new(),
-            total: PerftStats::depth_zero(),
-        });
-    }
-
-    let mut context = MovegenContext::new(depth);
-    let move_count = context.generate(position, 0, false);
-    let mut entries = Vec::new();
-    let mut total = PerftStats::default();
-    for index in 0..move_count {
-        let mv = context.move_at(0, index);
-        let undo = position
-            .make_move(mv)
-            .expect("legal generator emitted an applicable move");
-        let result = if depth == 1 {
-            Ok(detailed_leaf(position, mv, undo, &mut context, 1))
-        } else {
-            detailed_perft_inner(position, depth - 1, &mut control, &mut context, 1)
-        };
-        position.unmake_move(mv, undo);
-        let stats = result?;
-        total = total.checked_add(stats)?;
-        entries.push(PerftDivideEntry {
-            root_move: mv,
-            stats,
-        });
-    }
-    entries.sort_by_key(|entry| entry.root_move.uci_order_key());
+    let (rows, total) = walk_divide(
+        position,
+        depth,
+        &mut Detailed(PerftControl::new(stop)),
+        true,
+    )?;
+    let entries = rows
+        .into_iter()
+        .map(|(root_move, stats)| PerftDivideEntry { root_move, stats })
+        .collect();
     Ok(PerftDivideResult { entries, total })
 }
 
-/// Used for recursively counting nodes without cancellation or overflow
-/// checks.
+/// Traversal policies for counting nodes and, optionally, classifying leaves.
 ///
-/// Uses the shared per-ply scratch path and skips the final make/unmake
-/// pair by returning the bulk legal-move count directly at depth one,
-/// without materializing the common-case move list.
-///
-/// # Arguments
-///
-/// * `position` - current position; mutated and restored around each child
-/// * `depth` - remaining plies below the current node
-/// * `context` - per-ply legal move scratch shared by the traversal
-/// * `ply` - current recursion level selecting the scratch buffer
-///
-/// # Returns
-///
-/// Number of legal leaves `depth` plies below the current position.
-///
-/// # Panics
-///
-/// Panics only for an internal legal-move/make-move invariant violation.
-fn node_perft_unchecked(
-    position: &mut Position,
-    depth: u32,
-    context: &mut MovegenContext,
-    ply: usize,
-) -> u64 {
-    if depth == 0 {
-        return 1;
-    }
-    if depth == 1 {
-        return context.count_legal(position, ply) as u64;
-    }
-    let move_count = context.generate(position, ply, false);
+/// Static dispatch keeps the hot node-only path free of detailed statistics.
+/// Implementations provide the counter algebra and cancellation policy.
+trait CountMode {
+    /// Traversal result with an all-zero default for accumulating children.
+    type Count: Copy + Default;
 
-    let mut nodes = 0_u64;
-    for index in 0..move_count {
-        let mv = context.move_at(ply, index);
-        let undo = position
-            .make_move(mv)
-            .expect("legal generator emitted an applicable move");
-        nodes += node_perft_unchecked(position, depth - 1, context, ply + 1);
-        position.unmake_move(mv, undo);
+    /// Counts the current position at depth zero.
+    fn depth_zero() -> Self::Count;
+
+    /// Observes cancellation before visiting a recursive node or a divide root.
+    fn enter(&mut self) -> Result<(), PerftError> {
+        Ok(())
     }
-    nodes
+
+    /// Counts legal moves in bulk at depth one when leaf metadata is unnecessary.
+    fn bulk_leaf(
+        _context: &mut MovegenContext,
+        _position: &Position,
+        _ply: usize,
+    ) -> Result<Option<Self::Count>, PerftError> {
+        Ok(None)
+    }
+
+    /// Classifies a single applied leaf if the mode needs move metadata.
+    fn applied_leaf(_position: &Position, _mv: Move, _undo: Undo) -> Option<Self::Count> {
+        None
+    }
+
+    /// Adds child counters using the mode's overflow policy.
+    fn add(left: Self::Count, right: Self::Count) -> Result<Self::Count, PerftError>;
 }
 
-/// Used for recursively counting nodes while sharing one amortized stop
-/// observer.
-///
-/// Like [`node_perft_unchecked`], the final make/unmake pair is skipped by
-/// returning the bulk legal-move count at depth one.
-///
-/// # Arguments
-///
-/// * `position` - current position; mutated and restored around each child
-/// * `depth` - remaining plies below the current node
-/// * `control` - amortized cancellation observer shared by the traversal
-/// * `context` - per-ply legal move scratch shared by the traversal
-/// * `ply` - current recursion level selecting the scratch buffer
-///
-/// # Returns
-///
-/// Number of legal leaves `depth` plies below the current position.
-///
-/// # Errors
-///
-/// Returns [`PerftError::Cancelled`] after observing the stop token, or
-/// [`PerftError::CounterOverflow`] instead of wrapping the total.
-///
-/// # Panics
-///
-/// Panics only for an internal legal-move/make-move invariant violation.
-fn node_perft(
-    position: &mut Position,
-    depth: u32,
-    control: &mut PerftControl<'_>,
-    context: &mut MovegenContext,
-    ply: usize,
-) -> Result<u64, PerftError> {
-    control.poll()?;
-    if depth == 0 {
-        return Ok(1);
-    }
-    if depth == 1 {
-        let move_count = context.count_legal(position, ply);
-        return u64::try_from(move_count).map_err(|_| PerftError::CounterOverflow);
-    }
-    let move_count = context.generate(position, ply, false);
+/// Counts nodes without polling or explicit overflow checks.
+struct Unchecked;
 
-    let mut nodes = 0_u64;
-    for index in 0..move_count {
-        let mv = context.move_at(ply, index);
-        let undo = position
-            .make_move(mv)
-            .expect("legal generator emitted an applicable move");
-        let result = node_perft(position, depth - 1, control, context, ply + 1);
-        position.unmake_move(mv, undo);
-        nodes = checked_sum(nodes, result?)?;
+impl CountMode for Unchecked {
+    type Count = u64;
+
+    fn depth_zero() -> u64 {
+        1
     }
-    Ok(nodes)
+
+    fn bulk_leaf(
+        context: &mut MovegenContext,
+        position: &Position,
+        ply: usize,
+    ) -> Result<Option<u64>, PerftError> {
+        Ok(Some(context.count_legal(position, ply) as u64))
+    }
+
+    fn add(left: u64, right: u64) -> Result<u64, PerftError> {
+        Ok(left + right)
+    }
 }
 
-/// Used for recursively aggregating detailed counters while sharing one
-/// amortized stop observer.
-///
-/// At depth one every child is classified through [`detailed_leaf`] while
-/// the child position is still made.
-///
-/// # Arguments
-///
-/// * `position` - current position; mutated and restored around each child
-/// * `depth` - remaining plies below the current node
-/// * `control` - amortized cancellation observer shared by the traversal
-/// * `context` - per-ply legal move scratch shared by the traversal
-/// * `ply` - current recursion level selecting the scratch buffer
-///
-/// # Returns
-///
-/// Detailed counters aggregated over every leaf below the current position.
-///
-/// # Errors
-///
-/// Returns [`PerftError::Cancelled`] after observing the stop token, or
-/// [`PerftError::CounterOverflow`] instead of wrapping any counter.
-///
-/// # Panics
-///
-/// Panics only for an internal legal-move/make-move invariant violation.
-fn detailed_perft_inner(
-    position: &mut Position,
-    depth: u32,
-    control: &mut PerftControl<'_>,
-    context: &mut MovegenContext,
-    ply: usize,
-) -> Result<PerftStats, PerftError> {
-    control.poll()?;
-    if depth == 0 {
-        return Ok(PerftStats::depth_zero());
+impl CountMode for PerftControl<'_> {
+    type Count = u64;
+
+    fn depth_zero() -> u64 {
+        1
     }
 
-    let move_count = context.generate(position, ply, false);
-    let mut total = PerftStats::default();
+    fn enter(&mut self) -> Result<(), PerftError> {
+        self.poll()
+    }
+
+    fn bulk_leaf(
+        context: &mut MovegenContext,
+        position: &Position,
+        ply: usize,
+    ) -> Result<Option<u64>, PerftError> {
+        u64::try_from(context.count_legal(position, ply))
+            .map(Some)
+            .map_err(|_| PerftError::CounterOverflow)
+    }
+
+    fn add(left: u64, right: u64) -> Result<u64, PerftError> {
+        checked_sum(left, right)
+    }
+}
+
+/// Visits every final position to classify the move that entered it.
+struct Detailed<'a>(PerftControl<'a>);
+
+impl CountMode for Detailed<'_> {
+    type Count = PerftStats;
+
+    fn depth_zero() -> PerftStats {
+        PerftStats::depth_zero()
+    }
+
+    fn enter(&mut self) -> Result<(), PerftError> {
+        self.0.poll()
+    }
+
+    fn applied_leaf(position: &Position, mv: Move, undo: Undo) -> Option<PerftStats> {
+        Some(detailed_leaf(position, mv, undo))
+    }
+
+    fn add(left: PerftStats, right: PerftStats) -> Result<PerftStats, PerftError> {
+        left.checked_add(right)
+    }
+}
+
+/// Counts leaves below one node, reusing one legal-move buffer per ply.
+///
+/// Child visits restore the position before their counters or errors propagate.
+fn walk<M: CountMode>(
+    position: &mut Position,
+    depth: u32,
+    mode: &mut M,
+    context: &mut MovegenContext,
+    ply: usize,
+) -> Result<M::Count, PerftError> {
+    mode.enter()?;
+    if depth == 0 {
+        return Ok(M::depth_zero());
+    }
+    if depth == 1 {
+        if let Some(count) = M::bulk_leaf(context, position, ply)? {
+            return Ok(count);
+        }
+    }
+
+    let move_count = context.generate(position, ply);
+    let mut total = M::Count::default();
     for index in 0..move_count {
         let mv = context.move_at(ply, index);
-        let undo = position
-            .make_move(mv)
-            .expect("legal generator emitted an applicable move");
-        let result = if depth == 1 {
-            Ok(detailed_leaf(position, mv, undo, context, ply + 1))
-        } else {
-            detailed_perft_inner(position, depth - 1, control, context, ply + 1)
-        };
-        position.unmake_move(mv, undo);
-        total = total.checked_add(result?)?;
+        let child = walk_child(position, depth - 1, mode, context, ply + 1, mv)?;
+        total = M::add(total, child)?;
     }
     Ok(total)
+}
+
+/// Ordered root rows and a total when the caller requests aggregation.
+type DivideRows<C> = (Vec<(Move, C)>, C);
+
+/// Collects the root rows in UCI order, with an optional aggregate.
+///
+/// The unchecked divide's public contract returns only root rows. It does
+/// not introduce an additional overflow point by summing them.
+fn walk_divide<M: CountMode>(
+    position: &mut Position,
+    depth: u32,
+    mode: &mut M,
+    aggregate: bool,
+) -> Result<DivideRows<M::Count>, PerftError> {
+    mode.enter()?;
+    if depth == 0 {
+        return Ok((Vec::new(), M::depth_zero()));
+    }
+
+    let mut context = MovegenContext::new(depth);
+    let move_count = context.generate(position, 0);
+    let mut entries = Vec::with_capacity(move_count);
+    let mut total = M::Count::default();
+    for index in 0..move_count {
+        let mv = context.move_at(0, index);
+        let count = walk_child(position, depth - 1, mode, &mut context, 1, mv)?;
+        if aggregate {
+            total = M::add(total, count)?;
+        }
+        entries.push((mv, count));
+    }
+    entries.sort_by_key(|(mv, _)| mv.uci_order_key());
+    Ok((entries, total))
+}
+
+/// Applies one generated move and restores it even when recursion fails.
+///
+/// A detailed leaf consumes the undo metadata directly and does not enter a
+/// further recursion level, preserving the detailed polling cadence.
+#[inline]
+fn walk_child<M: CountMode>(
+    position: &mut Position,
+    depth: u32,
+    mode: &mut M,
+    context: &mut MovegenContext,
+    ply: usize,
+    mv: Move,
+) -> Result<M::Count, PerftError> {
+    #[allow(clippy::expect_used)] // Invariant: The legal generator emitted an applicable move.
+    let undo = position
+        .make_move(mv)
+        .expect("legal generator emitted an applicable move");
+    let count = if depth == 0 {
+        M::applied_leaf(position, mv, undo)
+    } else {
+        None
+    };
+    let result = match count {
+        Some(leaf) => Ok(leaf),
+        None => walk(position, depth, mode, context, ply),
+    };
+    position.unmake_move(mv, undo);
+    result
 }
 
 /// Used for classifying the move that entered one already-made leaf position.
 ///
 /// En-passant captures are recognized by a captured square differing from
-/// the move destination. Checkmate is detected by generating the leaf's
-/// legal replies into the supplied scratch ply while the side to move is in
-/// check.
+/// the move destination. A checked leaf is checkmate exactly when the shared
+/// [`Position::has_legal_move`] query finds no reply. Classification borrows
+/// the made position without changing it or using traversal scratch.
 ///
 /// # Arguments
 ///
 /// * `position` - leaf position after `mv` has been made
 /// * `mv` - move that entered the leaf
 /// * `undo` - undo record produced when `mv` was made
-/// * `context` - per-ply legal move scratch shared by the traversal
-/// * `scratch_ply` - scratch level used for the checkmate reply probe
 ///
 /// # Returns
 ///
 /// Single-node counters describing the entering move's events.
-fn detailed_leaf(
-    position: &mut Position,
-    mv: Move,
-    undo: crate::Undo,
-    context: &mut MovegenContext,
-    scratch_ply: usize,
-) -> PerftStats {
+fn detailed_leaf(position: &Position, mv: Move, undo: Undo) -> PerftStats {
     let captured = undo.captured();
     let checked = position.in_check(position.side_to_move());
-    let checkmated = checked && context.generate(position, scratch_ply, false) == 0;
+    let checkmated = checked && !position.has_legal_move();
     PerftStats {
         nodes: 1,
         captures: u64::from(captured.is_some()),
@@ -819,3 +814,6 @@ fn detailed_leaf(
 fn checked_sum(left: u64, right: u64) -> Result<u64, PerftError> {
     left.checked_add(right).ok_or(PerftError::CounterOverflow)
 }
+
+#[cfg(test)]
+mod tests;

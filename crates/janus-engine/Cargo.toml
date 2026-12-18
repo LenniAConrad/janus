@@ -5,24 +5,46 @@ edition.workspace = true
 rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
+publish.workspace = true
 description = "Dependency-free search and evaluation algorithms for the Janus chess engine"
 
 [dependencies]
 janus-core = { path = "../janus-core" }
+janus-simd = { path = "../janus-simd" }
 
 [features]
+# Build-only search instrumentation. Counts move-ordering, evaluation-cache,
+# move-generation, exchange, and correction-conditioned LMR events for bounded
+# diagnostics. Off in every shipped build, so released search pays nothing.
+search-stats = []
+# Offline classical tuning, neural training and feature extraction tools.
+research-tools = []
 
-default = ["gpu", "mcts"]
+default = ["mcts"]
+# Optional CRTK policy/value network readers and CPU inference.
+bt4 = []
+cnn = []
 # OpenCL helper-process client behind Bt4Network. Without it every backend
 # request resolves to the scalar CPU path (Auto records a fallback reason,
 # explicit GPU vendors error).
-gpu = []
+gpu = ["bt4"]
 # PUCT Monte Carlo tree search and its result types.
 mcts = []
 
-[lints.rust]
-unsafe_code = "deny"
+[[example]]
+name = "bt4_gpu_check"
+required-features = ["gpu"]
 
-[lints.clippy]
-all = "warn"
-pedantic = "warn"
+[lints]
+workspace = true
+
+# The benchmark can measure the CPU backend in a build without the GPU client.
+[[example]]
+name = "bt4_bench"
+required-features = ["bt4"]

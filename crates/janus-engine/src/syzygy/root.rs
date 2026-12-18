@@ -2,18 +2,22 @@
 //!
 //! When the root position is inside the available tables the engine should
 //! never leave the proven result: every root move is ranked by the
-//! distance-to-zeroing behind it (respecting the fifty-move counter), and
+//! distance-to-zeroing behind it (respecting the clock and repetition), and
 //! only the moves sharing the best rank are searched. When one or more DTZ
 //! files are missing the ranking falls back to pure WDL, which preserves
 //! the game-theoretic outcome but not the fastest conversion. When even a
 //! WDL probe fails the filter reports `None` and the search runs
 //! unchanged.
 
+// Parses untrusted input: failures are `Err`, never a panic. Tests keep their
+// unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use super::probe::{dtz_before_zeroing, Prober};
-use super::Wdl;
+use super::{is_checkmate, Wdl};
 use janus_core::{Move, Position};
 
-/// Rank magnitude of a proven win, mirroring the conventional ranking
+/// Used for the rank magnitude of a proven win, mirroring the conventional ranking
 /// scale so cursed and real results never interleave.
 const MAX_DTZ_RANK: i32 = 1 << 18;
 
@@ -39,11 +43,7 @@ impl Prober {
     /// them); if any DTZ probe fails the whole ranking falls back to WDL.
     /// Only the moves sharing the best rank are kept.
     ///
-    /// A known bound of this implementation: repetitions since the last
-    /// zeroing move are not consulted, so with a high halfmove clock the
-    /// ranking trusts the fifty-move arithmetic alone. This is safe with
-    /// `Syzygy50MoveRule` enabled because ranks already discount the
-    /// clock.
+    /// This entry point is for a standalone position without game history.
     ///
     /// # Arguments
     ///
@@ -56,18 +56,29 @@ impl Prober {
     /// is outside the tables or a fallback probe failed.
     #[must_use]
     pub fn filter_root_moves(&mut self, root: &Position, legal: &[Move]) -> Option<RootFilter> {
-        let piece_count = usize::try_from(root.occupancy().count_ones()).unwrap_or(usize::MAX);
-        if legal.is_empty()
-            || self.cardinality() == 0
-            || root.castling_rights().bits() != 0
-            || piece_count > self.cardinality()
-        {
+        self.filter_root_moves_with_history(root, legal, &[])
+    }
+
+    /// Ranks root moves against chronological repetition keys preceding `root`.
+    /// Threefold children rank as draws in either probing path. Once a position
+    /// has repeated in the reversible segment, DTZ breaks ties between safe wins.
+    pub(crate) fn filter_root_moves_with_history(
+        &mut self,
+        root: &Position,
+        legal: &[Move],
+        history: &[u64],
+    ) -> Option<RootFilter> {
+        if legal.is_empty() || !self.can_probe(root) {
             return None;
         }
 
-        let (ranks, dtz_available) = match self.rank_with_dtz(root, legal) {
+        let start = history
+            .len()
+            .saturating_sub(usize::from(root.halfmove_clock()));
+        let history = &history[start..];
+        let (ranks, dtz_available) = match self.rank_with_dtz(root, legal, history) {
             Some(ranks) => (ranks, true),
-            None => (self.rank_with_wdl(root, legal)?, false),
+            None => (self.rank_with_wdl(root, legal, history)?, false),
         };
 
         let best = ranks.iter().copied().max()?;
@@ -96,20 +107,29 @@ impl Prober {
     ///
     /// * `root` - root position
     /// * `legal` - legal root moves to rank
+    /// * `history` - reversible pre-root keys, oldest first
     ///
     /// # Returns
     ///
     /// One rank per move, or `None` when any probe failed.
-    fn rank_with_dtz(&mut self, root: &Position, legal: &[Move]) -> Option<Vec<i32>> {
+    pub(super) fn rank_with_dtz(
+        &mut self,
+        root: &Position,
+        legal: &[Move],
+        history: &[u64],
+    ) -> Option<Vec<i32>> {
         let cnt50 = i32::from(root.halfmove_clock());
+        // At higher clocks the distance already distinguishes positive ranks.
+        // This bounds the history scan to the active fifty-move window.
+        let repeated = cnt50 < 99 && has_repeated(history, root.key());
         let mut position = root.clone();
         let mut ranks = Vec::with_capacity(legal.len());
         for mv in legal {
             let undo = position.make_move(*mv).ok()?;
-            let dtz = self.move_dtz(&mut position);
+            let dtz = self.move_dtz(&mut position, history);
             position.unmake_move(*mv, undo);
             let dtz = dtz?;
-            ranks.push(rank_from_dtz(dtz, cnt50));
+            ranks.push(rank_from_dtz(dtz, cnt50, repeated));
         }
         Some(ranks)
     }
@@ -119,33 +139,27 @@ impl Prober {
     /// # Arguments
     ///
     /// * `position` - position after the root move; restored by the caller
+    /// * `history` - reversible pre-root keys, oldest first
     ///
     /// # Returns
     ///
     /// The signed DTZ, or `None` when a probe failed.
-    fn move_dtz(&mut self, position: &mut Position) -> Option<i32> {
+    fn move_dtz(&mut self, position: &mut Position, history: &[u64]) -> Option<i32> {
         let mut dtz = if position.halfmove_clock() == 0 {
             // The move zeroed the clock: its DTZ is decided by the verdict
             // it reached, one of -101/-1/0/1/101.
             let (wdl, _) = self.wdl_search(position, false).ok()?;
             dtz_before_zeroing(wdl.negate())
-        } else if let Some(outcome) = rule_boundary_outcome(position) {
+        } else if let Some(outcome) = rule_boundary_outcome(position, history) {
             dtz_before_zeroing(outcome.negate())
         } else {
             let below = self.dtz_search(position).ok()?;
             let dtz = -below;
-            // One ply passed since the root.
-            match dtz.cmp(&0) {
-                std::cmp::Ordering::Greater => dtz + 1,
-                std::cmp::Ordering::Less => dtz - 1,
-                std::cmp::Ordering::Equal => 0,
-            }
+            // One ply passed since the root: the distance grows away from zero.
+            dtz + dtz.signum()
         };
         // A checkmating move always ranks as distance one.
-        if dtz == 2
-            && position.in_check(position.side_to_move())
-            && position.legal_moves().is_empty()
-        {
+        if dtz == 2 && is_checkmate(position) {
             dtz = 1;
         }
         Some(dtz)
@@ -157,16 +171,22 @@ impl Prober {
     ///
     /// * `root` - root position
     /// * `legal` - legal root moves to rank
+    /// * `history` - reversible pre-root keys, oldest first
     ///
     /// # Returns
     ///
     /// One rank per move, or `None` when any probe failed.
-    pub(super) fn rank_with_wdl(&mut self, root: &Position, legal: &[Move]) -> Option<Vec<i32>> {
+    pub(super) fn rank_with_wdl(
+        &mut self,
+        root: &Position,
+        legal: &[Move],
+        history: &[u64],
+    ) -> Option<Vec<i32>> {
         let mut position = root.clone();
         let mut ranks = Vec::with_capacity(legal.len());
         for mv in legal {
             let undo = position.make_move(*mv).ok()?;
-            let wdl = if let Some(outcome) = rule_boundary_outcome(&position) {
+            let wdl = if let Some(outcome) = rule_boundary_outcome(&position, history) {
                 Some(outcome.negate())
             } else {
                 self.wdl_search(&mut position, false)
@@ -180,43 +200,52 @@ impl Prober {
     }
 }
 
-/// Used for testing whether a position is already drawn on the board.
-///
-/// Covers the fifty-move rule and insufficient material; repetition
-/// history is intentionally out of scope here (see
-/// [`Prober::filter_root_moves`]).
-///
-/// # Arguments
-///
-/// * `position` - position reached by a candidate root move
-///
-/// # Returns
-///
-/// `true` when the position is a rule draw regardless of the tables.
-fn drawn_on_the_board(position: &Position) -> bool {
-    position.halfmove_clock() >= 100 || position.is_insufficient_material()
+/// Detects any same-side recurrence within the current reversible segment.
+/// The caller supplies only pre-root keys, so the root key is visited last.
+fn has_repeated(history: &[u64], root_key: u64) -> bool {
+    history
+        .iter()
+        .copied()
+        .chain(std::iter::once(root_key))
+        .enumerate()
+        .any(|(index, key)| {
+            history[..index]
+                .iter()
+                .rev()
+                .skip(1)
+                .step_by(2)
+                .any(|&prev| prev == key)
+        })
 }
 
-/// Used for adjudicating a child caught by the rule-draw predicate without
-/// allowing that predicate to override checkmate.
-///
-/// The inexpensive clock/material test runs first, so ordinary root children
-/// do not generate legal moves here. At the boundary, a checked side with no
-/// legal reply has already lost; every other admitted position is drawn.
-///
-/// # Arguments
-///
-/// * `position` - position after one candidate root move
-///
-/// # Returns
-///
-/// The side-to-move outcome at a rule boundary, or `None` when table probing
-/// should decide the position.
-fn rule_boundary_outcome(position: &Position) -> Option<Wdl> {
-    if !drawn_on_the_board(position) {
+/// Detects a third occurrence among the played positions still eligible for repetition.
+/// The last pre-root key is two plies before the child. Zeroing moves have no history.
+fn is_threefold_child(position: &Position, history: &[u64]) -> bool {
+    let plies = usize::from(position.halfmove_clock());
+    if history.len() < 3 || plies < 4 {
+        return false;
+    }
+    let child_key = position.key();
+    history
+        .iter()
+        .rev()
+        .step_by(2)
+        .take(plies / 2)
+        .filter(|&&key| key == child_key)
+        .nth(1)
+        .is_some()
+}
+
+/// Adjudicates a child at the clock, material or threefold boundary while
+/// preserving checkmate precedence. Returns `None` when the tables must decide.
+fn rule_boundary_outcome(position: &Position, history: &[u64]) -> Option<Wdl> {
+    if position.halfmove_clock() < 100
+        && !position.is_insufficient_material()
+        && !is_threefold_child(position, history)
+    {
         return None;
     }
-    if position.in_check(position.side_to_move()) && position.legal_moves().is_empty() {
+    if is_checkmate(position) {
         Some(Wdl::Loss)
     } else {
         Some(Wdl::Draw)
@@ -233,15 +262,16 @@ fn rule_boundary_outcome(position: &Position) -> Option<Wdl> {
 ///
 /// * `dtz` - move's signed DTZ from the root
 /// * `cnt50` - root position's halfmove clock
+/// * `repeated` - whether a position has recurred since the last zeroing move
 ///
 /// # Returns
 ///
 /// The move's rank; higher is better.
-pub(crate) fn rank_from_dtz(dtz: i32, cnt50: i32) -> i32 {
+pub(crate) fn rank_from_dtz(dtz: i32, cnt50: i32, repeated: bool) -> i32 {
     match dtz.cmp(&0) {
         std::cmp::Ordering::Greater => {
             if dtz + cnt50 <= 99 {
-                MAX_DTZ_RANK
+                MAX_DTZ_RANK - if repeated { dtz } else { 0 }
             } else {
                 MAX_DTZ_RANK / 2 - (dtz + cnt50)
             }

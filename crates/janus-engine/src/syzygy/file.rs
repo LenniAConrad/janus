@@ -1,23 +1,45 @@
-//! Bounded positional access to tablebase bytes.
+//! Bounded positional reads and the shared pool of open table files.
 //!
-//! Every read names an absolute offset and an exact length, both validated
-//! against the recorded file length before any I/O happens, so a truncated
-//! or corrupt file surfaces as a [`SyzygyError`] instead of unbounded
-//! buffering or a panic. Small files, and every synthetic test table, are
-//! held fully in memory; larger files stay on disk behind a mutex-protected
-//! seek-and-read handle. No memory mapping and no `unsafe` code is used.
+//! A table keeps its captured length. Disk reads acquire a lease for a
+//! regular file, then read at an explicit offset without holding the pool
+//! lock. The pool reserves space before opening outside the lock and closes
+//! the least recently used idle file first when it is full.
+
+// Parses untrusted input: failures are `Err`, never a panic, and indexing and
+// slicing are checked. Tests keep their unwraps.
+#![cfg_attr(
+    not(test),
+    deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
+)]
 
 use super::SyzygyError;
+use std::collections::VecDeque;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read};
+#[cfg(not(any(unix, windows)))]
+use std::io::{Seek, SeekFrom};
 use std::path::Path;
-use std::sync::Mutex;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
-/// Files at most this large are buffered fully in memory at open time.
+/// Path and access failures require a new registry. Other filesystem errors
+/// may clear within the existing registry, including a changed file length.
+fn file_io_error(operation: impl std::fmt::Display, error: &io::Error) -> SyzygyError {
+    let message = format!("{operation}: {error}");
+    match error.kind() {
+        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput => {
+            SyzygyError::new(message)
+        }
+        _ => SyzygyError::retryable(message),
+    }
+}
+
+/// Used for buffering files at most this large fully in memory at open time.
 ///
 /// The three-to-five-men set contains many tiny tables; buffering them
 /// avoids both syscalls and block-cache traffic entirely.
-pub(crate) const FULL_BUFFER_LIMIT: u64 = 8 * 1024 * 1024;
+pub(crate) const FULL_BUFFER_LIMIT: u64 = 256 * 1024;
 
 /// Used for reading one metadata-classified small file with an exact cap.
 ///
@@ -59,7 +81,7 @@ pub(super) fn read_buffered_exact(
         .map_err(|_| SyzygyError::new("buffered table exceeds address space"))?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(capacity).map_err(|error| {
-        SyzygyError::new(format!(
+        SyzygyError::retryable(format!(
             "reserve buffered table {}: {error}",
             path.display()
         ))
@@ -67,11 +89,11 @@ pub(super) fn read_buffered_exact(
     reader
         .take(read_limit)
         .read_to_end(&mut bytes)
-        .map_err(|error| SyzygyError::new(format!("read {}: {error}", path.display())))?;
+        .map_err(|error| file_io_error(format_args!("read {}", path.display()), &error))?;
     let actual_len = u64::try_from(bytes.len())
         .map_err(|_| SyzygyError::new("buffered table length exceeds address space"))?;
     if actual_len != expected_len {
-        return Err(SyzygyError::new(format!(
+        return Err(SyzygyError::retryable(format!(
             "table {} changed length while opening: expected {expected_len} bytes, read {actual_len}",
             path.display()
         )));
@@ -100,7 +122,7 @@ pub(super) fn read_buffered_exact(
 pub(super) fn zeroed_read_buffer(length: usize) -> Result<Vec<u8>, SyzygyError> {
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(length).map_err(|error| {
-        SyzygyError::new(format!(
+        SyzygyError::retryable(format!(
             "reserve table read buffer of {length} bytes: {error}"
         ))
     })?;
@@ -108,19 +130,222 @@ pub(super) fn zeroed_read_buffer(length: usize) -> Result<Vec<u8>, SyzygyError> 
     Ok(bytes)
 }
 
+/// Maximum number of disk-backed handles, including active and reserved slots.
+pub(super) const FILE_POOL_LIMIT: usize = 16;
+
+#[cfg(any(unix, windows))]
+type ReadHandle = fs::File;
+#[cfg(not(any(unix, windows)))]
+type ReadHandle = Mutex<fs::File>;
+
+#[cfg(any(unix, windows))]
+fn handle_len(file: &ReadHandle) -> io::Result<u64> {
+    Ok(file.metadata()?.len())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn handle_len(file: &ReadHandle) -> io::Result<u64> {
+    Ok(file
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .metadata()?
+        .len())
+}
+
+/// Descriptor pool scoped to a single registry and keyed by physical file ID.
+#[derive(Default)]
+pub(super) struct HandlePool {
+    state: Mutex<PoolState>,
+    changed: Condvar,
+    #[cfg(test)]
+    open_attempts: AtomicUsize,
+}
+
+#[derive(Default)]
+struct PoolState {
+    // Most recently leased first. An Arc in this list with no other owners
+    // is eligible for replacement.
+    files: VecDeque<(u32, Arc<ReadHandle>)>,
+    // Each reservation owns one slot, including any handle it is retiring.
+    // A file ID appears at most once across the files and reservations.
+    opening: Vec<u32>,
+}
+
+impl HandlePool {
+    fn acquire(&self, id: u32, path: &Path, expected: Option<u64>) -> io::Result<FileLease<'_>> {
+        self.acquire_with(id, || {
+            let file = crate::regular_file::open_regular_file(path)?;
+            #[cfg(not(any(unix, windows)))]
+            let file = Mutex::new(file);
+            if let Some(length) = expected {
+                if handle_len(&file)? != length {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "table length changed",
+                    ));
+                }
+            }
+            Ok(file)
+        })
+    }
+
+    /// Acquires a cached handle or reserves room for the only opener for this
+    /// ID. The retiring descriptor closes before its replacement opens.
+    fn acquire_with(
+        &self,
+        id: u32,
+        open: impl FnOnce() -> io::Result<ReadHandle>,
+    ) -> io::Result<FileLease<'_>> {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let retired = loop {
+            if let Some(index) = state.files.iter().position(|(number, _)| *number == id) {
+                if let Some((_, file)) = state.files.remove(index) {
+                    let lease = FileLease {
+                        pool: self,
+                        file: Some(Arc::clone(&file)),
+                    };
+                    state.files.push_front((id, file));
+                    return Ok(lease);
+                }
+            }
+            if !state.opening.contains(&id) {
+                if state.files.len() + state.opening.len() < FILE_POOL_LIMIT {
+                    break None;
+                }
+                if let Some(idle) = state
+                    .files
+                    .iter()
+                    .rposition(|(_, file)| Arc::strong_count(file) == 1)
+                {
+                    break state.files.remove(idle);
+                }
+            }
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        };
+        state.opening.push(id);
+        drop(state);
+        drop(retired);
+
+        #[cfg(test)]
+        self.open_attempts.fetch_add(1, Ordering::Relaxed);
+        let opened = open();
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.opening.retain(|number| *number != id);
+        let lease = opened.map(|file| {
+            let file = Arc::new(file);
+            state.files.push_front((id, Arc::clone(&file)));
+            FileLease {
+                pool: self,
+                file: Some(file),
+            }
+        });
+        // A successful open unblocks the waiters for this ID. A failed
+        // open frees a slot for any ID. One arbitrary waiter may miss both.
+        self.changed.notify_all();
+        lease
+    }
+
+    /// Clear an idle handle after a failed initial load so a repaired path
+    /// can be reopened. The table's load mutex excludes other initial loads.
+    pub(super) fn forget(&self, id: u32) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let previous = state.files.len();
+        state
+            .files
+            .retain(|(number, file)| *number != id || Arc::strong_count(file) != 1);
+        if state.files.len() != previous {
+            self.changed.notify_all();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_count(&self) -> usize {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.files.len() + state.opening.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn open_attempts(&self) -> usize {
+        self.open_attempts.load(Ordering::Relaxed)
+    }
+}
+
+/// Releases the strong reference under the pool lock before waking readers.
+/// This prevents a waiter from missing the transition to an idle handle.
+struct FileLease<'a> {
+    pool: &'a HandlePool,
+    file: Option<Arc<ReadHandle>>,
+}
+
+impl FileLease<'_> {
+    fn file(&self) -> io::Result<&ReadHandle> {
+        self.file
+            .as_deref()
+            .ok_or_else(|| io::Error::other("released table file"))
+    }
+}
+
+impl Drop for FileLease<'_> {
+    fn drop(&mut self) {
+        let _guard = self
+            .pool
+            .state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let became_idle = self
+            .file
+            .as_ref()
+            .is_some_and(|file| Arc::strong_count(file) == 2);
+        self.file = None;
+        if became_idle {
+            self.pool.changed.notify_all();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_at(file: &ReadHandle, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buffer, offset)
+}
+
+#[cfg(windows)]
+fn read_at(file: &ReadHandle, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buffer, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn read_at(file: &ReadHandle, offset: u64, buffer: &mut [u8]) -> io::Result<usize> {
+    let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+    file.seek(SeekFrom::Start(offset))?;
+    file.read(buffer)
+}
+
+struct PositionalReader<'a> {
+    file: &'a ReadHandle,
+    offset: u64,
+}
+
+impl Read for PositionalReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let read = read_at(self.file, self.offset, buffer)?;
+        self.offset += read as u64;
+        Ok(read)
+    }
+}
+
 /// Backing storage of one opened table.
-///
-/// The memory variant serves fully buffered small files and synthetic
-/// in-memory test tables; the disk variant serves large files through
-/// bounded positional reads.
 enum Backing {
-    /// Used for fully buffered file content.
     Memory(Vec<u8>),
-    /// Used for on-demand reads from an open file handle.
-    ///
-    /// The mutex serializes the seek-then-read pair so concurrent workers
-    /// each observe their own consistent positional read.
-    Disk(Mutex<fs::File>),
+    Disk {
+        path: Arc<Path>,
+        id: u32,
+        pool: Arc<HandlePool>,
+    },
 }
 
 /// One opened tablebase file with strictly bounded positional reads.
@@ -136,37 +361,43 @@ pub(crate) struct BoundedFile {
 }
 
 impl BoundedFile {
-    /// Used for opening a table file from disk.
-    ///
-    /// Files no larger than [`FULL_BUFFER_LIMIT`] are read fully into
-    /// memory; larger files keep an open handle for positional reads.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - table file location
-    ///
-    /// # Returns
-    ///
-    /// The opened file wrapper.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SyzygyError`] when the file cannot be opened or read.
-    pub fn open(path: &Path) -> Result<Self, SyzygyError> {
-        let mut file = fs::File::open(path)
-            .map_err(|error| SyzygyError::new(format!("open {}: {error}", path.display())))?;
-        let len = file
-            .metadata()
-            .map_err(|error| SyzygyError::new(format!("stat {}: {error}", path.display())))?
-            .len();
-        if len <= FULL_BUFFER_LIMIT {
-            let bytes = read_buffered_exact(&mut file, len, path)?;
+    /// Opens an admitted regular file. Small files fit the configured
+    /// whole-file allowance; larger ones keep only their path and length.
+    pub(super) fn open(
+        path: &Arc<Path>,
+        id: u32,
+        pool: &Arc<HandlePool>,
+        buffer_limit: usize,
+    ) -> Result<Self, SyzygyError> {
+        let lease = pool
+            .acquire(id, path, None)
+            .map_err(|error| file_io_error("open", &error))?;
+        let file = lease
+            .file()
+            .map_err(|error| file_io_error("open", &error))?;
+        let len = handle_len(file).map_err(|error| file_io_error("stat", &error))?;
+        if len <= FULL_BUFFER_LIMIT.min(buffer_limit as u64) {
+            let bytes = read_buffered_exact(&mut PositionalReader { file, offset: 0 }, len, path)?;
+            drop(lease);
+            pool.forget(id);
             return Ok(Self::from_bytes(bytes));
         }
         Ok(Self {
-            backing: Backing::Disk(Mutex::new(file)),
+            backing: Backing::Disk {
+                path: Arc::clone(path),
+                id,
+                pool: Arc::clone(pool),
+            },
             len,
         })
+    }
+
+    /// Allocation charge of the whole-file buffer, if this table owns one.
+    pub(super) fn buffer_bytes(&self) -> usize {
+        match &self.backing {
+            Backing::Memory(bytes) => bytes.capacity(),
+            Backing::Disk { .. } => 0,
+        }
     }
 
     /// Used for wrapping fully in-memory table bytes.
@@ -181,7 +412,7 @@ impl BoundedFile {
     /// # Returns
     ///
     /// A memory-backed file wrapper.
-    pub fn from_bytes(bytes: Vec<u8>) -> Self {
+    pub(crate) fn from_bytes(bytes: Vec<u8>) -> Self {
         let len = bytes.len() as u64;
         Self {
             backing: Backing::Memory(bytes),
@@ -194,7 +425,7 @@ impl BoundedFile {
     /// # Returns
     ///
     /// Total byte length captured at open time.
-    pub fn byte_len(&self) -> u64 {
+    pub(crate) fn byte_len(&self) -> u64 {
         self.len
     }
 
@@ -210,21 +441,21 @@ impl BoundedFile {
     ///
     /// `Some` slice for a memory backing whose range is fully inside the
     /// file, `None` for a disk backing or an out-of-range request.
-    pub fn memory_slice(&self, offset: u64, length: usize) -> Option<&[u8]> {
+    pub(crate) fn memory_slice(&self, offset: u64, length: usize) -> Option<&[u8]> {
         match &self.backing {
             Backing::Memory(bytes) => {
                 let start = usize::try_from(offset).ok()?;
                 let end = start.checked_add(length)?;
                 bytes.get(start..end)
             }
-            Backing::Disk(_) => None,
+            Backing::Disk { .. } => None,
         }
     }
 
     /// Used for reading an exact byte range at an absolute offset.
     ///
     /// The range is validated against the recorded length before any I/O;
-    /// disk reads serialize a seek-then-read pair under the handle's mutex.
+    /// disk reads use the admitted handle at the requested offset.
     ///
     /// # Arguments
     ///
@@ -238,9 +469,17 @@ impl BoundedFile {
     /// # Errors
     ///
     /// Returns [`SyzygyError`] when the range extends past the end of the
-    /// file, when the handle mutex is poisoned, or on any I/O failure.
-    pub fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), SyzygyError> {
-        let length = buffer.len() as u64;
+    /// file or on any I/O failure.
+    pub(crate) fn read_exact_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), SyzygyError> {
+        self.check_range(offset, buffer.len())?;
+        self.read_validated_at(offset, buffer)
+    }
+
+    /// Rejects any span outside the length captured when the file opened.
+    /// Call before allocating an owned destination or touching the backing.
+    pub(super) fn check_range(&self, offset: u64, length: usize) -> Result<(), SyzygyError> {
+        let length = u64::try_from(length)
+            .map_err(|_| SyzygyError::new("table read length exceeds address space"))?;
         let end = offset
             .checked_add(length)
             .ok_or_else(|| SyzygyError::new("table read range overflows"))?;
@@ -250,22 +489,35 @@ impl BoundedFile {
                 self.len
             )));
         }
+        Ok(())
+    }
+
+    /// Fills a destination whose full range has passed `check_range`.
+    /// A disk backing can still fail if the file changes or I/O fails.
+    fn read_validated_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), SyzygyError> {
         match &self.backing {
             Backing::Memory(bytes) => {
                 let start = usize::try_from(offset)
                     .map_err(|_| SyzygyError::new("table offset exceeds address space"))?;
-                buffer.copy_from_slice(&bytes[start..start + buffer.len()]);
+                let source = start
+                    .checked_add(buffer.len())
+                    .and_then(|stop| bytes.get(start..stop))
+                    .ok_or_else(|| SyzygyError::new("table read exceeds the in-memory table"))?;
+                buffer.copy_from_slice(source);
                 Ok(())
             }
-            Backing::Disk(handle) => {
-                let mut file = handle
-                    .lock()
-                    .map_err(|_| SyzygyError::new("table file mutex poisoned"))?;
-                file.seek(SeekFrom::Start(offset))
-                    .map_err(|error| SyzygyError::new(format!("table seek: {error}")))?;
-                file.read_exact(buffer)
-                    .map_err(|error| SyzygyError::new(format!("table read: {error}")))?;
-                Ok(())
+            Backing::Disk { path, id, pool } => {
+                let lease = pool
+                    .acquire(*id, path, Some(self.len))
+                    .map_err(|error| file_io_error("reopen", &error))?;
+                PositionalReader {
+                    file: lease
+                        .file()
+                        .map_err(|error| file_io_error("table read", &error))?,
+                    offset,
+                }
+                .read_exact(buffer)
+                .map_err(|error| file_io_error("table read", &error))
             }
         }
     }
@@ -287,20 +539,108 @@ impl BoundedFile {
     /// [`Self::read_exact_at`]; the destination is only allocated after the
     /// range has been validated against the file length, and allocation
     /// refusal is returned as an error.
-    pub fn read_vec_at(&self, offset: u64, length: usize) -> Result<Vec<u8>, SyzygyError> {
-        let length_u64 = u64::try_from(length)
-            .map_err(|_| SyzygyError::new("table read length exceeds address space"))?;
-        let end = offset
-            .checked_add(length_u64)
-            .ok_or_else(|| SyzygyError::new("table read range overflows"))?;
-        if end > self.len {
-            return Err(SyzygyError::new(format!(
-                "table read of {length} bytes at offset {offset} exceeds file length {}",
-                self.len
-            )));
-        }
+    pub(crate) fn read_vec_at(&self, offset: u64, length: usize) -> Result<Vec<u8>, SyzygyError> {
+        self.check_range(offset, length)?;
         let mut bytes = zeroed_read_buffer(length)?;
-        self.read_exact_at(offset, &mut bytes)?;
+        self.read_validated_at(offset, &mut bytes)?;
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)] // Test assertions and setup.
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    #[test]
+    fn pending_open_allows_cached_reads_and_coalesces_same_id() {
+        let pool = HandlePool::default();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let leases: Vec<_> = (0_u32..)
+            .take(FILE_POOL_LIMIT - 1)
+            .map(|id| pool.acquire(id, &path, None).unwrap())
+            .collect();
+        let id = u32::MAX;
+        let timeout = Duration::from_secs(10);
+        std::thread::scope(|scope| {
+            let (started, reserved) = mpsc::channel();
+            let (proceed, unblock_open) = mpsc::channel();
+            let (release, unblock_drop) = mpsc::channel();
+            let pool = &pool;
+            let path = &path;
+            scope.spawn(move || {
+                let lease = pool
+                    .acquire_with(id, || {
+                        started.send(()).unwrap();
+                        unblock_open.recv().unwrap();
+                        let file = crate::regular_file::open_regular_file(path)?;
+                        #[cfg(not(any(unix, windows)))]
+                        let file = Mutex::new(file);
+                        Ok(file)
+                    })
+                    .unwrap();
+                unblock_drop.recv().unwrap();
+                drop(lease);
+            });
+            reserved.recv_timeout(timeout).unwrap();
+            let (cached, cached_read) = mpsc::channel();
+            scope.spawn(move || {
+                let lease = pool.acquire(0, path, None).unwrap();
+                cached.send(pool.open_count()).unwrap();
+                drop(lease);
+            });
+            let (same_id, same_id_read) = mpsc::channel();
+            scope.spawn(move || {
+                let lease = pool.acquire(id, path, None).unwrap();
+                same_id.send(()).unwrap();
+                drop(lease);
+            });
+            let count_during_open = cached_read.recv_timeout(timeout);
+            proceed.send(()).unwrap();
+            let read_after_open = same_id_read.recv_timeout(timeout);
+            release.send(()).unwrap();
+            assert_eq!(count_during_open.unwrap(), FILE_POOL_LIMIT);
+            read_after_open.unwrap();
+        });
+        assert_eq!(pool.open_attempts(), FILE_POOL_LIMIT);
+        drop(leases);
+    }
+
+    #[test]
+    fn failed_open_returns_its_reservation() {
+        let pool = HandlePool::default();
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+        let leases: Vec<_> = (0_u32..)
+            .take(FILE_POOL_LIMIT - 1)
+            .map(|id| pool.acquire(id, &path, None).unwrap())
+            .collect();
+        let id = u32::MAX;
+        let failed_open = pool.acquire_with(id, || Err(io::ErrorKind::Interrupted.into()));
+        assert!(matches!(failed_open, Err(error) if error.kind() == io::ErrorKind::Interrupted));
+        assert_eq!(pool.open_count(), FILE_POOL_LIMIT - 1);
+        let recovered = pool.acquire(id, &path, None).unwrap();
+        assert_eq!(pool.open_count(), FILE_POOL_LIMIT);
+        assert_eq!(pool.open_attempts(), FILE_POOL_LIMIT + 1);
+        drop((recovered, leases));
+    }
+
+    #[test]
+    fn filesystem_errors_distinguish_path_failures_from_retryable_errors() {
+        for kind in [
+            io::ErrorKind::NotFound,
+            io::ErrorKind::PermissionDenied,
+            io::ErrorKind::InvalidInput,
+        ] {
+            assert!(!file_io_error("open", &kind.into()).retryable);
+        }
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::InvalidData,
+            io::ErrorKind::UnexpectedEof,
+        ] {
+            assert!(file_io_error("read", &kind.into()).retryable);
+        }
     }
 }

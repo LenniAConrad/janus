@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Read the documentation
+    url: https://github.com/LenniAConrad/janus#readme
+    about: Download, GUI setup, UCI options and networks are covered in the README.

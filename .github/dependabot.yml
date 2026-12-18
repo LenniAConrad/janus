@@ -1,0 +1,10 @@
+# Janus has no Cargo dependencies, so only the pinned GitHub Actions are kept
+# current. Each update is a pull request that replaces a commit pin.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: monthly
+    commit-message:
+      prefix: ci

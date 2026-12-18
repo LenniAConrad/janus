@@ -1,5 +1,6 @@
 # Rust and native build output.
 /target/
+/janus
 *.a
 *.dll
 *.dylib
@@ -29,6 +30,10 @@ compile_commands.json
 *.safetensors
 *.weights
 
+# Python bytecode from running the release scripts.
+__pycache__/
+*.pyc
+
 # Generated results and local packaging output.
 /artifacts/
 /dist/
@@ -38,11 +43,7 @@ compile_commands.json
 *.profdata
 *.profraw
 
-# Editor, agent, and operating-system metadata.
-/.agents/
-/.claude/
-/.codex/
-/.fleet/
+# Editor and operating-system metadata.
 /.idea/
 /.vscode/
 *.iml

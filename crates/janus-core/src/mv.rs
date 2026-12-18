@@ -6,6 +6,9 @@
 //! The [`NO_MOVE`] sentinel covers boundaries that need a primitive
 //! "no move" value.
 
+// Decoding a packed square or move never panics. Tests keep their unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use crate::{CoreError, PieceKind, Square};
 use core::fmt;
 use core::str::FromStr;
@@ -55,31 +58,21 @@ impl Move {
         Self(from.index() as u16 | ((to.index() as u16) << 6) | ((promotion as u16) << 12))
     }
 
-    /// Used for retrieving the encoded source square.
+    /// Used for decoding the source square from bits `0..=5`.
     ///
-    /// The six masked low bits are always inside `0..64`, so the internal
-    /// unwrap cannot fail.
-    ///
-    /// # Returns
-    ///
-    /// Source square decoded from bits `0..=5`.
+    /// Masking to six bits always yields a valid square; decoding cannot fail.
     #[inline]
     pub fn from(self) -> Square {
-        // Six masked bits are always in range.
-        Square::new((self.0 & 0x3f) as u8).unwrap()
+        Square::from_low_bits(self.0)
     }
 
-    /// Used for retrieving the encoded destination square.
+    /// Used for decoding the destination square from bits `6..=11`.
     ///
-    /// The six masked bits are always inside `0..64`, so the internal unwrap
-    /// cannot fail.
-    ///
-    /// # Returns
-    ///
-    /// Destination square decoded from bits `6..=11`.
+    /// Masking excludes the promotion and reserved bits and always yields a
+    /// valid square; decoding cannot fail.
     #[inline]
     pub fn to(self) -> Square {
-        Square::new(((self.0 >> 6) & 0x3f) as u8).unwrap()
+        Square::from_low_bits(self.0 >> 6)
     }
 
     /// Used for retrieving the encoded promotion kind, if present.
@@ -217,5 +210,82 @@ impl FromStr for Move {
                 None
             };
         Ok(Self::new(from, to, promotion))
+    }
+}
+
+/// Unit tests for the compact move encoding and its UCI conversions.
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Used for verifying that UCI parsing and printing round-trip the
+    /// Java-compatible encoding.
+    ///
+    /// Checks a normal move's square indices against the `ChessRTK` layout
+    /// and a promotion move's decoded promotion kind.
+    #[test]
+    fn java_compatible_encoding_round_trips() {
+        let normal: Move = "e2e4".parse().unwrap();
+        assert_eq!(normal.to_string(), "e2e4");
+        assert_eq!(normal.from().index(), 52);
+        assert_eq!(normal.to().index(), 36);
+
+        let promotion: Move = "a7a8q".parse().unwrap();
+        assert_eq!(promotion.to_string(), "a7a8q");
+        assert_eq!(promotion.promotion(), Some(PieceKind::Queen));
+    }
+
+    /// Used for proving malformed multibyte input cannot make coordinate
+    /// slicing cross a UTF-8 character boundary.
+    #[test]
+    fn non_ascii_move_text_is_rejected_without_panicking() {
+        for text in ["aé4", "e2eé", "é24", "é2q"] {
+            assert!(text.len() == 4 || text.len() == 5);
+            let error = text.parse::<Move>().unwrap_err();
+            assert_eq!(error.to_string(), format!("invalid UCI move: {text}"));
+        }
+    }
+
+    /// Used for verifying that the square index layout matches the Java core,
+    /// with `a8` at index `0` and `h1` at index `63`.
+    #[test]
+    fn square_layout_matches_java() {
+        assert_eq!("a8".parse::<Square>().unwrap().index(), 0);
+        assert_eq!("h1".parse::<Square>().unwrap().index(), 63);
+    }
+
+    /// Used for verifying that [`Move::uci_order_key`] orders moves exactly
+    /// like their UCI text.
+    ///
+    /// Builds every from/to/promotion combination, sorts one copy by string
+    /// and one by numeric key, and asserts both orders are identical.
+    /// Cache each string key once to avoid repeated formatting allocations
+    /// during interpretation, while retaining all 20,480 combinations.
+    #[test]
+    fn numeric_uci_keys_match_text_order_exhaustively() {
+        let promotions = [
+            None,
+            Some(PieceKind::Knight),
+            Some(PieceKind::Bishop),
+            Some(PieceKind::Rook),
+            Some(PieceKind::Queen),
+        ];
+        let mut moves = Vec::with_capacity(64 * 64 * promotions.len());
+        for from in 0_u8..64 {
+            for to in 0_u8..64 {
+                for promotion in promotions {
+                    moves.push(Move::new(
+                        Square::new(from).unwrap(),
+                        Square::new(to).unwrap(),
+                        promotion,
+                    ));
+                }
+            }
+        }
+
+        let mut text_order = moves.clone();
+        text_order.sort_by_cached_key(ToString::to_string);
+        moves.sort_by_key(|mv| mv.uci_order_key());
+        assert_eq!(moves, text_order);
     }
 }

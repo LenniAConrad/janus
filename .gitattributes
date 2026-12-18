@@ -1,0 +1,8 @@
+# Line endings are LF everywhere. A Windows checkout with core.autocrlf would
+# otherwise turn the shell scripts and the perft and bench-signature fixtures
+# that tests compile in with include_str! into CRLF files that no longer parse.
+* text=auto eol=lf
+*.png binary
+*.nnue binary
+*.bin binary
+*.zip binary

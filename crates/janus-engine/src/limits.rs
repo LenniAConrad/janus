@@ -5,6 +5,10 @@
 //! with a UCI coordinator, and the `clock_*` helpers turn a remaining game
 //! clock into per-move soft and hard budgets.
 
+// Parses untrusted input: failures are `Err`, never a panic. Tests keep their
+// unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use crate::score::MAX_DEPTH;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
@@ -22,7 +26,21 @@ pub const CLOCK_MOVES_TO_GO: u32 = 30;
 ///
 /// The budget allocators avoid planning to spend the final 50 ms of the
 /// remaining clock whenever the clock is large enough to preserve them.
+/// Above 250 ms the [`CLOCK_SPEND_FIFTHS`] bound is the tighter of the two.
 pub const CLOCK_RESERVE_MILLIS: u64 = 50;
+
+/// Used for bounding any one move's budget to this many fifths of the
+/// remaining clock.
+///
+/// The reserve alone let `movestogo 1` plan the whole clock less 50 ms, so the
+/// last move before a repeating control (`40/4`) arrived with about 60 ms to
+/// spare after `Move Overhead`, and one scheduling stall lost the game
+/// (`JAN-TM-02`). Four fifths leaves a fifth of the clock. The bound binds only
+/// near a control (`movestogo` of three or less) or when the increment is
+/// about three quarters of the clock or more. With the default thirty-move
+/// horizon it never binds at 1+0.01 or 10+0.1, at any clock; at 60+0.6 it
+/// binds only below about 0.8 s.
+pub const CLOCK_SPEND_FIFTHS: u64 = 4;
 
 /// One-shot wall clock that can be activated after a search has started.
 ///
@@ -58,9 +76,13 @@ pub struct SearchClock {
 
 /// Used for distinguishing an absent soft target from a zero-duration target.
 ///
-/// [`SearchClock::activate`] rejects budgets that would collide with this
-/// sentinel value.
+/// [`SearchClock::activate`] saturates a soft target at [`MAX_SOFT_NANOS`],
+/// so a published target never collides with this sentinel value.
 const NO_SOFT_BUDGET: u64 = u64::MAX;
+
+/// Used for the largest soft target the clock publishes, one nanosecond
+/// below [`NO_SOFT_BUDGET`]; about 584 years, so no game reaches it.
+const MAX_SOFT_NANOS: u64 = NO_SOFT_BUDGET - 1;
 
 impl SearchClock {
     /// Used for creating an inactive one-shot clock.
@@ -85,10 +107,13 @@ impl SearchClock {
     /// Used for activating the clock with budgets measured from this call.
     ///
     /// Returns `true` only for the caller that performs the one permitted
-    /// activation. A soft budget greater than the hard budget is rejected, as
-    /// is a duration too large to represent without colliding with the absent
-    /// soft-budget sentinel. Publication is a two-step atomic handshake, so
-    /// readers never observe a partially written budget.
+    /// activation. A soft budget greater than the hard budget is rejected. A
+    /// budget beyond the clock's nanosecond range saturates, the hard one at
+    /// `u64::MAX` nanoseconds and the soft one just below the absent-target
+    /// sentinel, so a huge clock behaves like a very long one. Rejecting it
+    /// instead stopped a `go ponder wtime 100000000000000 movestogo 1` search
+    /// the moment `ponderhit` arrived. Publication is a two-step atomic
+    /// handshake, so readers never observe a partially written budget.
     ///
     /// # Arguments
     ///
@@ -99,15 +124,32 @@ impl SearchClock {
     ///
     /// `true` when this call performed the single permitted activation.
     pub fn activate(&self, soft: Option<Duration>, hard: Duration) -> bool {
+        self.activate_from(Instant::now(), soft, hard)
+    }
+
+    /// Used for activating the clock with budgets measured from `origin`, the
+    /// instant the event that activates it was read, so the time it waited to
+    /// be processed counts against the budgets (`JAN-REVIEW-TM03-PONDERHIT`).
+    ///
+    /// An `origin` before the clock was constructed counts from construction:
+    /// the clock cannot measure earlier. Otherwise this is [`Self::activate`].
+    ///
+    /// # Arguments
+    ///
+    /// * `origin` - instant the budgets are measured from
+    /// * `soft` - optional soft target measured from `origin`
+    /// * `hard` - hard deadline measured from `origin`
+    ///
+    /// # Returns
+    ///
+    /// `true` when this call performed the single permitted activation.
+    pub fn activate_from(&self, origin: Instant, soft: Option<Duration>, hard: Duration) -> bool {
         let hard_nanos = duration_nanos(hard);
         let soft_nanos = match soft {
-            Some(value) if value <= hard => duration_nanos(value),
+            Some(value) if value <= hard => duration_nanos(value).min(MAX_SOFT_NANOS),
             Some(_) => return false,
             None => NO_SOFT_BUDGET,
         };
-        if hard_nanos == NO_SOFT_BUDGET || soft_nanos == NO_SOFT_BUDGET && soft.is_some() {
-            return false;
-        }
         if self
             .state
             .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
@@ -115,8 +157,10 @@ impl SearchClock {
         {
             return false;
         }
-        self.activation_nanos
-            .store(duration_nanos(self.epoch.elapsed()), Ordering::Relaxed);
+        self.activation_nanos.store(
+            duration_nanos(origin.saturating_duration_since(self.epoch)),
+            Ordering::Relaxed,
+        );
         self.soft_nanos.store(soft_nanos, Ordering::Relaxed);
         self.hard_nanos.store(hard_nanos, Ordering::Relaxed);
         self.state.store(2, Ordering::Release);
@@ -133,18 +177,13 @@ impl SearchClock {
         self.state.load(Ordering::Acquire) == 2
     }
 
-    /// Used for measuring elapsed time since activation.
-    ///
-    /// # Returns
-    ///
-    /// Elapsed time since activation, or `None` while the clock is inactive.
-    fn elapsed(&self) -> Option<Duration> {
+    /// Reconstructs the published origin from its offset within this clock's epoch.
+    fn activated_at(&self) -> Option<Instant> {
         if !self.is_active() {
             return None;
         }
-        let activated = self.activation_nanos.load(Ordering::Relaxed);
-        let now = duration_nanos(self.epoch.elapsed());
-        Some(Duration::from_nanos(now.saturating_sub(activated)))
+        let offset = self.activation_nanos.load(Ordering::Relaxed);
+        Some(self.epoch + Duration::from_nanos(offset))
     }
 
     /// Used for reading the published soft budget together with the live
@@ -155,7 +194,7 @@ impl SearchClock {
     /// The soft budget paired with elapsed time since activation, or `None`
     /// when the clock is inactive or was activated without a soft target.
     pub(crate) fn soft_state(&self) -> Option<(Duration, Duration)> {
-        let elapsed = self.elapsed()?;
+        let elapsed = self.activated_at()?.elapsed();
         let soft = self.soft_nanos.load(Ordering::Relaxed);
         (soft != NO_SOFT_BUDGET).then(|| (Duration::from_nanos(soft), elapsed))
     }
@@ -169,6 +208,15 @@ impl SearchClock {
         self.hard_remaining() == Some(Duration::ZERO)
     }
 
+    /// Returns the published activation instant and hard budget, or `None`
+    /// while the clock is inactive. Both are fixed by the first activation.
+    #[must_use]
+    pub fn hard_budget(&self) -> Option<(Instant, Duration)> {
+        let origin = self.activated_at()?;
+        let hard = Duration::from_nanos(self.hard_nanos.load(Ordering::Relaxed));
+        Some((origin, hard))
+    }
+
     /// Used for measuring the remaining hard-deadline room.
     ///
     /// # Returns
@@ -176,9 +224,8 @@ impl SearchClock {
     /// Time left before the hard deadline, saturating at zero, or `None`
     /// while the clock is inactive.
     pub(crate) fn hard_remaining(&self) -> Option<Duration> {
-        let elapsed = self.elapsed()?;
-        let hard = Duration::from_nanos(self.hard_nanos.load(Ordering::Relaxed));
-        Some(hard.saturating_sub(elapsed))
+        let (origin, hard) = self.hard_budget()?;
+        Some(hard.saturating_sub(origin.elapsed()))
     }
 }
 
@@ -198,8 +245,9 @@ impl Default for SearchClock {
 /// Used for converting a duration into the atomic clock's bounded nanosecond
 /// domain.
 ///
-/// Durations beyond `u64::MAX` nanoseconds saturate to `u64::MAX`, which
-/// [`SearchClock::activate`] then rejects as unrepresentable.
+/// Durations beyond `u64::MAX` nanoseconds saturate to `u64::MAX`, about 584
+/// years, which [`SearchClock::activate`] publishes as a hard budget and
+/// lowers by one nanosecond for a soft one.
 ///
 /// # Arguments
 ///
@@ -242,14 +290,60 @@ pub struct SearchLimits {
     ///
     /// Shared with the UCI coordinator through an [`Arc`].
     live_clock: Option<Arc<SearchClock>>,
+    /// Used for measuring every time budget from the moment the request
+    /// arrived rather than from when the search began.
+    ///
+    /// `None` starts the clock when the search starts. The UCI shell sets the
+    /// instant its reader read the `go` line, so time spent queued behind the
+    /// previous search, spawning the job thread and admitting helpers counts
+    /// against the budget as it does on the caller's clock (`JAN-TM-03`).
+    pub origin: Option<Instant>,
+    /// Used for opting the main worker into periodic in-iteration progress
+    /// reports through the search observer.
+    ///
+    /// `None`, the default, reports nothing between completed iterations. With
+    /// `Some(interval)` the main worker delivers a progress [`SearchInfo`]
+    /// (one whose `current_move` is set) whenever at least `interval` has
+    /// passed since the search started or since the previous report of either
+    /// kind, so iterations that finish faster than the interval stay silent.
+    /// Reports are polled at the search's existing periodic node boundary, so
+    /// the effective period can exceed `interval` by up to one polling
+    /// interval of nodes. Helper searches never report, and enabling this
+    /// changes neither the searched tree, the node count nor the result
+    /// (`JAN-UCI-011`).
+    ///
+    /// [`SearchInfo`]: crate::SearchInfo
+    pub progress_interval: Option<Duration>,
+    /// Used for publishing a helper's visited nodes while it searches, so the
+    /// main worker's reports can count the whole pool rather than only itself.
+    ///
+    /// `None`, the default, publishes nothing. With a tally attached the search
+    /// adds one periodic stop-check interval of nodes to it each time its own
+    /// count reaches a multiple of that interval, so the tally never
+    /// exceeds the nodes the search has really visited and the exact count
+    /// still arrives in the search's result. Publishing reads no clock and
+    /// changes neither the searched tree, the node count nor the result
+    /// (`JAN-UCI-06`).
+    node_tally: Option<Arc<AtomicU64>>,
+    /// Used for ending the search once a completed iteration proves a mate
+    /// for the side to move in at most this many moves.
+    ///
+    /// `None`, the default, never ends a search on its score. The check runs
+    /// only after an iteration completes, on its best line, so it shortens
+    /// the search without changing what any iteration searches; ending this
+    /// way is a natural finish, not a cut, and leaves the result's `stopped`
+    /// clear. A mate against the side to move, or a longer one, never ends
+    /// it. See [`Self::with_mate_moves`].
+    mate_moves: Option<u8>,
 }
 
 impl PartialEq for SearchLimits {
-    /// Used for comparing fixed budgets and the identity of an optional live
-    /// clock.
+    /// Used for comparing fixed budgets, the origin, the progress interval and
+    /// the identities of an optional live clock and node tally.
     ///
     /// Limits carrying live clocks are equal only when both share the same
-    /// [`SearchClock`] allocation via [`Arc::ptr_eq`].
+    /// [`SearchClock`] allocation via [`Arc::ptr_eq`], and likewise for node
+    /// tallies.
     ///
     /// # Arguments
     ///
@@ -257,14 +351,22 @@ impl PartialEq for SearchLimits {
     ///
     /// # Returns
     ///
-    /// `true` when all fixed budgets match and any live clocks are the same
-    /// allocation.
+    /// `true` when all fixed budgets and origins match and any live clocks and
+    /// node tallies are the same allocations.
     fn eq(&self, other: &Self) -> bool {
         self.depth == other.depth
             && self.max_nodes == other.max_nodes
             && self.hard_time == other.hard_time
             && self.soft_time == other.soft_time
+            && self.origin == other.origin
+            && self.progress_interval == other.progress_interval
+            && self.mate_moves == other.mate_moves
             && match (&self.live_clock, &other.live_clock) {
+                (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+                (None, None) => true,
+                _ => false,
+            }
+            && match (&self.node_tally, &other.node_tally) {
                 (Some(left), Some(right)) => Arc::ptr_eq(left, right),
                 (None, None) => true,
                 _ => false,
@@ -295,7 +397,60 @@ impl SearchLimits {
             hard_time: None,
             soft_time: None,
             live_clock: None,
+            origin: None,
+            progress_interval: None,
+            node_tally: None,
+            mate_moves: None,
         }
+    }
+
+    /// Used for measuring the time budgets from an earlier instant than the
+    /// search's own start, such as when a `go` command was read.
+    ///
+    /// # Arguments
+    ///
+    /// * `origin` - instant the budgets run from
+    ///
+    /// # Returns
+    ///
+    /// The limits with [`Self::origin`] set.
+    #[must_use]
+    pub const fn with_origin(mut self, origin: Instant) -> Self {
+        self.origin = Some(origin);
+        self
+    }
+
+    /// Used for opting the main worker into periodic progress reports while a
+    /// long iteration is still running.
+    ///
+    /// Without this call no report is ever produced between completed
+    /// iterations. See [`Self::progress_interval`] for the rate rule; the
+    /// searched tree, node counts, best moves and scores are bit-identical
+    /// with and without it.
+    ///
+    /// # Arguments
+    ///
+    /// * `interval` - minimum time between reports; [`Duration::ZERO`] reports
+    ///   at every polling node and is meant for tests
+    ///
+    /// # Returns
+    ///
+    /// The limits with [`Self::progress_interval`] set.
+    #[must_use]
+    pub const fn with_progress_interval(mut self, interval: Duration) -> Self {
+        self.progress_interval = Some(interval);
+        self
+    }
+
+    /// Used for fixing the instant a search measures its budgets and its
+    /// reported time from.
+    ///
+    /// # Returns
+    ///
+    /// [`Self::origin`] when set, otherwise the current instant.
+    #[must_use]
+    pub fn started_at(&self) -> Instant {
+        self.origin.unwrap_or_else(Instant::now)
     }
 
     /// Used for adding a visited-node limit.
@@ -370,6 +525,78 @@ impl SearchLimits {
         self
     }
 
+    /// Used for letting a helper search publish its visited nodes to a tally
+    /// the main worker reads while both still run.
+    ///
+    /// The search adds one periodic stop-check interval of nodes to the tally
+    /// each time its own count reaches a multiple of that interval, so the
+    /// tally is only ever added to and never exceeds the nodes the search has
+    /// visited; its result still carries the exact count. The searched tree,
+    /// node count and result are unchanged.
+    ///
+    /// # Arguments
+    ///
+    /// * `tally` - shared counter, normally one per pool and search
+    ///
+    /// # Returns
+    ///
+    /// The limits with the node tally attached.
+    #[must_use]
+    pub fn with_node_tally(mut self, tally: Arc<AtomicU64>) -> Self {
+        self.node_tally = Some(tally);
+        self
+    }
+
+    /// Used for ending the search as soon as a completed iteration proves a
+    /// mate in at most `moves` moves for the side to move: UCI `go mate N`.
+    ///
+    /// Reductions and pruning can miss mates at their nominal depth.
+    /// Keep deepening until the target is proved or another limit ends the search.
+    ///
+    /// # Arguments
+    ///
+    /// * `moves` - longest mate, in moves, that ends the search; `0` is
+    ///   accepted and can never be satisfied
+    ///
+    /// # Returns
+    ///
+    /// The limits with the mate target set.
+    #[must_use]
+    pub const fn with_mate_moves(mut self, moves: u8) -> Self {
+        self.mate_moves = Some(moves);
+        self
+    }
+
+    /// Used for the mate target set by [`Self::with_mate_moves`].
+    ///
+    /// # Returns
+    ///
+    /// The longest mate, in moves, that ends the search, if one is set.
+    #[must_use]
+    pub const fn mate_moves(&self) -> Option<u8> {
+        self.mate_moves
+    }
+
+    /// Used for testing a completed iteration's best score against the mate
+    /// target.
+    ///
+    /// # Arguments
+    ///
+    /// * `score` - best root score of a completed iteration, in the root
+    ///   side's frame
+    ///
+    /// # Returns
+    ///
+    /// `true` when a target is set and `score` is a mate for the side to move
+    /// in at least one and at most the target's moves.
+    #[must_use]
+    pub fn mate_target_reached(&self, score: i32) -> bool {
+        match (self.mate_moves, crate::score::mate_moves(score)) {
+            (Some(target), Some(moves)) => moves >= 1 && moves <= i32::from(target),
+            _ => false,
+        }
+    }
+
     /// Used for checking whether all invariants required by the searcher
     /// hold.
     ///
@@ -391,20 +618,33 @@ impl SearchLimits {
         }
     }
 
+    /// Used for asking whether any hard deadline governs the search.
+    ///
+    /// Constant for one search: a live clock is attached before the search
+    /// starts, even when it is activated later.
+    ///
+    /// # Returns
+    ///
+    /// `true` when a fixed hard limit or a live clock is attached, so
+    /// [`Self::hard_expired`] can ever report `true`.
+    pub(crate) const fn has_hard_clock(&self) -> bool {
+        self.hard_time.is_some() || self.live_clock.is_some()
+    }
+
     /// Used for checking whether either the fixed or the activated hard
     /// deadline has elapsed.
     ///
     /// # Arguments
     ///
-    /// * `started` - instant at which the search began, anchoring the fixed
-    ///   deadline
+    /// * `elapsed` - time since the instant the fixed deadline runs from:
+    ///   [`Self::started_at`], the origin when one is set
     ///
     /// # Returns
     ///
-    /// `true` when the fixed hard limit has elapsed since `started` or an
-    /// attached live clock has expired.
-    pub(crate) fn hard_expired(&self, started: Instant) -> bool {
-        self.hard_time.is_some_and(|hard| started.elapsed() >= hard)
+    /// `true` when `elapsed` has reached the fixed hard limit or an attached
+    /// live clock has expired.
+    pub(crate) fn hard_expired(&self, elapsed: Duration) -> bool {
+        self.hard_time.is_some_and(|hard| elapsed >= hard)
             || self
                 .live_clock
                 .as_ref()
@@ -421,6 +661,21 @@ impl SearchLimits {
     /// was published.
     pub(crate) fn live_soft_state(&self) -> Option<(Duration, Duration)> {
         self.live_clock.as_ref()?.soft_state()
+    }
+
+    /// Used for adding a block of visited nodes to an attached node tally.
+    ///
+    /// Does nothing without a tally. The caller passes only nodes it has
+    /// already visited, which keeps the tally a lower bound of the search's
+    /// own count.
+    ///
+    /// # Arguments
+    ///
+    /// * `nodes` - newly visited nodes not yet published
+    pub(crate) fn publish_nodes(&self, nodes: u64) {
+        if let Some(tally) = &self.node_tally {
+            tally.fetch_add(nodes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -441,7 +696,9 @@ impl Default for SearchLimits {
 
 /// Used for computing the increment share spent by both clock allocators.
 ///
-/// Alternative configuration retained for controlled evaluation.
+/// The share is three quarters of the increment, computed as
+/// `increment * 3 / 4` in integer math with a saturating multiplication so
+/// hostile protocol values bound the result instead of overflowing.
 ///
 /// # Arguments
 ///
@@ -456,7 +713,12 @@ const fn increment_share_millis(increment_millis: u64) -> u64 {
 
 /// Used for computing the normal per-move target from a remaining game clock.
 ///
-/// Alternative configuration retained for controlled evaluation.
+/// The allocator spends one planning-horizon share plus three quarters of the
+/// increment (`inc * 3 / 4` in saturating integer math),
+/// never more than [`CLOCK_SPEND_FIFTHS`] fifths of the clock and retaining
+/// [`CLOCK_RESERVE_MILLIS`] whenever the clock permits. Zero
+/// `moves_to_go` means one move rather than division by zero. Arithmetic
+/// saturates for hostile protocol values.
 ///
 /// # Arguments
 ///
@@ -472,29 +734,45 @@ pub fn clock_budget_millis(remaining_millis: u64, increment_millis: u64, moves_t
     if remaining_millis == 0 {
         return 0;
     }
-    let divisor = u64::from(if moves_to_go == 0 { 1 } else { moves_to_go });
-    let budget = remaining_millis
+    let divisor = u64::from(moves_to_go.max(1));
+    remaining_millis
         .saturating_div(divisor)
         .saturating_add(increment_share_millis(increment_millis))
-        .max(1);
-    let reserve_adjusted = if remaining_millis > CLOCK_RESERVE_MILLIS {
-        remaining_millis - CLOCK_RESERVE_MILLIS
-    } else {
-        1
-    };
-    if budget < reserve_adjusted {
-        budget
-    } else {
-        reserve_adjusted
-    }
+        .max(1)
+        .min(spendable_millis(remaining_millis))
+}
+
+/// Used for bounding any per-move budget by the clock one move may spend.
+///
+/// That is the smaller of the clock less [`CLOCK_RESERVE_MILLIS`] and
+/// [`CLOCK_SPEND_FIFTHS`] fifths of the clock (rounded down, computed without
+/// overflow), so neither a final move before a control nor an increment
+/// larger than the clock plans to run the clock out.
+///
+/// # Arguments
+///
+/// * `remaining_millis` - remaining clock time in milliseconds
+///
+/// # Returns
+///
+/// The spendable share, or one millisecond when the clock is no larger than
+/// the reserve.
+fn spendable_millis(remaining_millis: u64) -> u64 {
+    let fifths =
+        remaining_millis / 5 * CLOCK_SPEND_FIFTHS + remaining_millis % 5 * CLOCK_SPEND_FIFTHS / 5;
+    remaining_millis
+        .saturating_sub(CLOCK_RESERVE_MILLIS)
+        .min(fifths)
+        .max(1)
 }
 
 /// Used for computing the hard deadline paired with [`clock_budget_millis`].
 ///
 /// The extension is at most four times the soft target, one quarter of the
-/// remaining clock plus three quarters of the increment, and the
-/// reserve-adjusted clock; the smallest of the three wins and never falls
-/// below the soft target.
+/// remaining clock plus three quarters of the increment, and the share one
+/// move may spend ([`CLOCK_SPEND_FIFTHS`] fifths of the clock, less
+/// [`CLOCK_RESERVE_MILLIS`] where that is smaller); the smallest of the three
+/// wins and never falls below the soft target, which obeys the same bound.
 ///
 /// # Arguments
 ///
@@ -519,15 +797,10 @@ pub fn clock_hard_budget_millis(
     let quarter_clock = (remaining_millis / 4)
         .saturating_add(increment_share_millis(increment_millis))
         .max(1);
-    let reserve_adjusted = if remaining_millis > CLOCK_RESERVE_MILLIS {
-        remaining_millis - CLOCK_RESERVE_MILLIS
-    } else {
-        1
-    };
     let extension = soft
         .saturating_mul(4)
         .min(quarter_clock)
-        .min(reserve_adjusted);
+        .min(spendable_millis(remaining_millis));
     soft.max(extension)
 }
 
@@ -555,3 +828,8 @@ pub fn clock_budgets(
     let hard = clock_hard_budget_millis(remaining_millis, increment_millis, moves_to_go);
     (Duration::from_millis(soft), Duration::from_millis(hard))
 }
+
+/// Unit tests for the search limits and clock allocation.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests;

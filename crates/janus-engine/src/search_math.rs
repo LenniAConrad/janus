@@ -4,45 +4,8 @@
 //! changes directly testable and keeps their boundary behavior explicit. All
 //! formulas clamp or saturate hostile inputs instead of overflowing.
 
-/// Used for expressing one ply of late-move reduction in fixed-point units.
-///
-/// Alternative configuration retained for controlled evaluation.
-pub const LMR_UNIT: i32 = 1_024;
-
-/// Used for computing the base log-log late-move reduction in fixed-point
-/// units.
-///
-/// This is the same `0.75 + ln(depth) * ln(move_number) / 2.25` curve as
-/// [`lmr_reduction`] evaluated on the finer grid: the value is scaled by
-/// [`LMR_UNIT`] before rounding, so the base itself keeps its fractional part
-/// instead of being quantized to a whole ply before any context term is
-/// applied. Inputs above 63 are clamped, the result is never negative, and it
-/// is capped at `depth - 1` plies exactly as the whole-ply curve is.
-///
-/// # Arguments
-///
-/// * `depth` - remaining search depth in plies
-/// * `move_number` - index of the move in the ordered move list
-///
-/// # Returns
-///
-/// Reduction in `1/1024`-ply units, at most `(depth - 1) * LMR_UNIT`.
-#[must_use]
-pub fn lmr_reduction_units(depth: u8, move_number: u16) -> i32 {
-    if depth == 0 || move_number == 0 {
-        return 0;
-    }
-    let depth = depth.min(63);
-    let move_number = move_number.min(63);
-    let scaled =
-        (0.75 + f64::from(depth).ln() * f64::from(move_number).ln() / 2.25) * f64::from(LMR_UNIT);
-    // The clamped inputs keep the rounded product inside a few thousand units.
-    #[allow(clippy::cast_possible_truncation)]
-    let units = scaled.round() as i32;
-    units
-        .max(0)
-        .min(i32::from(depth.saturating_sub(1)) * LMR_UNIT)
-}
+// Production code in this file has no panicking unwrap or expect; tests keep theirs.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 /// Used for computing the base log-log late-move reduction in plies.
 ///
@@ -61,21 +24,118 @@ pub fn lmr_reduction_units(depth: u8, move_number: u16) -> i32 {
 /// Reduction in plies, at most `depth - 1`.
 #[must_use]
 pub fn lmr_reduction(depth: u8, move_number: u16) -> u8 {
-    if depth == 0 || move_number == 0 {
-        return 0;
+    LMR_TABLE[usize::from(depth.min(63))][usize::from(move_number.min(63))]
+}
+
+/// Rounded and capped log-log reductions, one row per clamped depth.
+/// Decimal digits keep each 64-cell row readable. The formula test checks
+/// every cell and the FNV test also pins the zero and clamped inputs.
+const LMR_TABLE: [[u8; 64]; 64] = decode_lmr_table([
+    *b"0000000000000000000000000000000000000000000000000000000000000000",
+    *b"0000000000000000000000000000000000000000000000000000000000000000",
+    *b"0111111111111111111111111111111111111111111111111111111111111111",
+    *b"0111122222222222222222222222222222222222222222222222222222222222",
+    *b"0111222222222222223333333333333333333333333333333333333333333333",
+    *b"0112222222223333333333333333333333333333333333344444444444444444",
+    *b"0112222222333333333333333333333344444444444444444444444444444444",
+    *b"0112222233333333333333333444444444444444444444444444444444444444",
+    *b"0112222333333333333344444444444444444444444444444444444444555555",
+    *b"0112222333333333344444444444444444444444444444455555555555555555",
+    *b"0112223333333334444444444444444444444444555555555555555555555555",
+    *b"0112223333333344444444444444444444555555555555555555555555555555",
+    *b"0122233333333444444444444444445555555555555555555555555555555555",
+    *b"0122233333334444444444444445555555555555555555555555555555555555",
+    *b"0122233333344444444444444555555555555555555555555555555555666666",
+    *b"0122233333444444444444455555555555555555555555555555666666666666",
+    *b"0122233333444444444445555555555555555555555555556666666666666666",
+    *b"0122233334444444444455555555555555555555555566666666666666666666",
+    *b"0122333334444444444555555555555555555555566666666666666666666666",
+    *b"0122333334444444445555555555555555555566666666666666666666666666",
+    *b"0122333344444444455555555555555555556666666666666666666666666666",
+    *b"0122333344444444555555555555555555666666666666666666666666666666",
+    *b"0122333344444444555555555555555566666666666666666666666666666666",
+    *b"0122333344444445555555555555555666666666666666666666666666666677",
+    *b"0122333344444445555555555555566666666666666666666666666666677777",
+    *b"0122333444444455555555555555666666666666666666666666666677777777",
+    *b"0122333444444455555555555556666666666666666666666666667777777777",
+    *b"0122333444444555555555555566666666666666666666666667777777777777",
+    *b"0122333444444555555555555666666666666666666666666777777777777777",
+    *b"0122333444444555555555556666666666666666666666677777777777777777",
+    *b"0122333444445555555555556666666666666666666667777777777777777777",
+    *b"0122333444445555555555566666666666666666666677777777777777777777",
+    *b"0122334444445555555555666666666666666666667777777777777777777777",
+    *b"0122334444445555555555666666666666666666677777777777777777777777",
+    *b"0122334444455555555556666666666666666666777777777777777777777777",
+    *b"0122334444455555555556666666666666666667777777777777777777777777",
+    *b"0122334444455555555566666666666666666777777777777777777777777777",
+    *b"0123334444455555555566666666666666667777777777777777777777777777",
+    *b"0123334444455555555666666666666666667777777777777777777777777777",
+    *b"0123334444455555555666666666666666677777777777777777777777777777",
+    *b"0123334444555555555666666666666666777777777777777777777777777788",
+    *b"0123334444555555556666666666666667777777777777777777777777778888",
+    *b"0123334444555555556666666666666677777777777777777777777777788888",
+    *b"0123334444555555556666666666666677777777777777777777777778888888",
+    *b"0123334444555555566666666666666777777777777777777777777788888888",
+    *b"0123334444555555566666666666667777777777777777777777777888888888",
+    *b"0123334444555555566666666666667777777777777777777777788888888888",
+    *b"0123344445555555566666666666677777777777777777777777888888888888",
+    *b"0123344445555555666666666666677777777777777777777778888888888888",
+    *b"0123344445555555666666666666777777777777777777777788888888888888",
+    *b"0123344445555555666666666666777777777777777777777888888888888888",
+    *b"0123344445555555666666666667777777777777777777778888888888888888",
+    *b"0123344445555556666666666667777777777777777777788888888888888888",
+    *b"0123344445555556666666666667777777777777777777888888888888888888",
+    *b"0123344445555556666666666677777777777777777777888888888888888888",
+    *b"0123344445555556666666666677777777777777777778888888888888888888",
+    *b"0123344445555556666666666777777777777777777788888888888888888888",
+    *b"0123344445555556666666666777777777777777777888888888888888888888",
+    *b"0123344455555566666666666777777777777777777888888888888888888888",
+    *b"0123344455555566666666667777777777777777778888888888888888888888",
+    *b"0123344455555566666666667777777777777777788888888888888888888888",
+    *b"0123344455555566666666667777777777777777788888888888888888888888",
+    *b"0123344455555566666666677777777777777777888888888888888888888888",
+    *b"0123344455555566666666677777777777777777888888888888888888888888",
+]);
+
+/// Decodes the checked-in digits at compile time.
+const fn decode_lmr_table(mut table: [[u8; 64]; 64]) -> [[u8; 64]; 64] {
+    let mut depth = 0;
+    while depth < 64 {
+        let mut move_number = 0;
+        while move_number < 64 {
+            table[depth][move_number] -= b'0';
+            move_number += 1;
+        }
+        depth += 1;
     }
-    let depth = depth.min(63);
-    let move_number = move_number.min(63);
-    let reduction = (0.75 + f64::from(depth).ln() * f64::from(move_number).ln() / 2.25).round();
-    // The clamped inputs make the rounded result finite and bounded by eight.
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let reduction = reduction as u8;
-    reduction.min(depth.saturating_sub(1))
+    table
+}
+
+/// Used for the log-log late-move reduction term before it is rounded.
+///
+/// The test compares the checked-in cells with this formula and checks the
+/// distance to each rounding boundary so the result is independent of the
+/// platform's math library.
+///
+/// # Arguments
+///
+/// * `depth` - remaining search depth in plies, already clamped to `1..=63`
+/// * `move_number` - index of the move, already clamped to `1..=63`
+///
+/// # Returns
+///
+/// `0.75 + ln(depth) * ln(move_number) / 2.25`.
+#[cfg(test)]
+fn lmr_unrounded(depth: u8, move_number: u16) -> f64 {
+    0.75 + f64::from(depth).ln() * f64::from(move_number).ln() / 2.25
 }
 
 /// Used for computing the released null-move reduction in plies.
 ///
-/// Alternative configuration retained for controlled evaluation.
+/// The base of three plies grows by one for every four plies of depth and
+/// receives up to three extra plies when `static_eval` exceeds `beta` by large
+/// margins, at a rate of one ply per 200 centipawns. Negative margins
+/// contribute nothing, and the additions saturate.
 ///
 /// # Arguments
 ///
@@ -88,62 +148,20 @@ pub fn lmr_reduction(depth: u8, move_number: u16) -> u8 {
 /// Null-move depth reduction in plies.
 #[must_use]
 pub fn null_move_reduction(depth: u8, static_eval: i32, beta: i32) -> u8 {
-    null_move_reduction_tuned(
-        depth,
-        static_eval,
-        beta,
-        RELEASED_NULL_MOVE_BASE,
-        RELEASED_NULL_MOVE_DEPTH_DIVISOR,
-    )
+    let margin_reduction = static_eval.saturating_sub(beta) / 200;
+    let margin_reduction = u8::try_from(margin_reduction.clamp(0, 3)).unwrap_or(0);
+    RELEASED_NULL_MOVE_BASE
+        .saturating_add(depth / RELEASED_NULL_MOVE_DEPTH_DIVISOR)
+        .saturating_add(margin_reduction)
 }
 
 /// Used for the released null-move reduction's constant base in plies.
-///
-/// Alternative configuration retained for controlled evaluation.
-pub const RELEASED_NULL_MOVE_BASE: u8 = 3;
+pub(crate) const RELEASED_NULL_MOVE_BASE: u8 = 3;
 /// Used for the released null-move reduction's depth divisor.
 ///
-/// Alternative configuration retained for controlled evaluation.
-pub const RELEASED_NULL_MOVE_DEPTH_DIVISOR: u8 = 4;
-
-/// Used for computing the null-move reduction under tunable growth.
-///
-/// The reduction is `base + depth / divisor`, plus up to three further plies
-/// when `static_eval` exceeds `beta` by large margins, at a rate of one ply
-/// per 200 centipawns. Negative margins contribute nothing, and every addition
-/// saturates.
-///
-/// Alternative configuration retained for controlled evaluation.
-///
-/// # Arguments
-///
-/// * `depth` - remaining search depth in plies
-/// * `static_eval` - static evaluation of the node in centipawns
-/// * `beta` - current beta bound in centipawns
-/// * `base` - constant reduction in plies before the depth term
-/// * `divisor` - plies of depth worth one further ply of reduction
-///
-/// # Returns
-///
-/// Null-move depth reduction in plies.
-#[must_use]
-pub fn null_move_reduction_tuned(
-    depth: u8,
-    static_eval: i32,
-    beta: i32,
-    base: u8,
-    divisor: u8,
-) -> u8 {
-    let margin_reduction = static_eval.saturating_sub(beta) / 200;
-    let margin_reduction = u8::try_from(margin_reduction.clamp(0, 3)).unwrap_or(0);
-    let divisor = if divisor == 0 {
-        RELEASED_NULL_MOVE_DEPTH_DIVISOR
-    } else {
-        divisor
-    };
-    base.saturating_add(depth / divisor)
-        .saturating_add(margin_reduction)
-}
+/// The reduction grows by one ply for every this-many plies of remaining
+/// depth.
+pub(crate) const RELEASED_NULL_MOVE_DEPTH_DIVISOR: u8 = 4;
 
 /// Used for returning the searched-quiet count after which late-move pruning
 /// may begin.
@@ -160,42 +178,8 @@ pub fn null_move_reduction_tuned(
 /// Number of searched quiet moves after which pruning may begin.
 #[must_use]
 pub fn late_move_prune_threshold(depth: u8) -> u16 {
-    late_move_prune_threshold_scaled(depth, 100)
-}
-
-/// Used for returning the searched-quiet count after which late-move pruning
-/// may begin, under a tunable scale.
-///
-/// The released threshold is `3 + depth^2` at `percent = 100`. That quadratic
-/// grows fast enough to make the mechanism's *depth cap* inert: at depth six a
-/// node must already have searched 39 quiet moves before pruning may begin,
-/// and at depth ten it must have searched 103, while a typical position offers
-/// about 35 legal moves in total. Late-move pruning therefore cannot fire
-/// above roughly depth five whatever the cap permits, which is why raising the
-/// cap alone reproduces the release exactly.
-///
-/// Stockfish 11's equivalent is `(5 + depth^2) * (1 + improving) / 2`, roughly
-/// half this at a non-improving node, so the scale is the knob that actually
-/// binds.
-///
-/// # Arguments
-///
-/// * `depth` - remaining search depth in plies
-/// * `percent` - scale applied to the released threshold, `100` for release
-///
-/// # Returns
-///
-/// Number of searched quiet moves after which pruning may begin, at least one
-/// so the first quiet move is never pruned.
-#[must_use]
-pub fn late_move_prune_threshold_scaled(depth: u8, percent: i32) -> u16 {
-    let released = 3 + u32::from(depth) * u32::from(depth);
-    let percent = percent.clamp(1, 1000);
-    // The released threshold is bounded by `3 + 63^2` and the scale by 1000,
-    // so the product stays far inside `u32`.
-    #[allow(clippy::cast_sign_loss)]
-    let scaled = released * (percent as u32) / 100;
-    u16::try_from(scaled.max(1)).unwrap_or(u16::MAX)
+    let depth = u16::from(depth);
+    3 + depth * depth
 }
 
 /// Used for scaling a soft clock budget according to root best-move stability.
@@ -233,7 +217,7 @@ pub const fn stability_budget_millis(soft_millis: u64, stable_iterations: u8) ->
 ///
 /// Beyond this the position is lost or won outright and more thinking does not
 /// help, so the extension saturates rather than growing without bound.
-pub const FALLING_EVAL_CAP_CENTIPAWNS: i32 = 200;
+pub(crate) const FALLING_EVAL_CAP_CENTIPAWNS: i32 = 200;
 
 /// Used for lengthening the soft budget when the score is falling.
 ///
@@ -260,9 +244,15 @@ pub const FALLING_EVAL_CAP_CENTIPAWNS: i32 = 200;
 ///
 /// The lengthened budget in milliseconds, unchanged when `percent` is zero or
 /// the score did not fall.
+///
 /// Not `const`: the widening conversions it needs are not const-callable on the
-/// pinned 1.75 toolchain, and the function is only ever called at run time.
-pub fn falling_eval_budget_millis(soft_millis: u64, dropped_centipawns: i32, percent: i32) -> u64 {
+/// minimum supported Rust 1.75, and the function is only ever called at run
+/// time.
+pub(crate) fn falling_eval_budget_millis(
+    soft_millis: u64,
+    dropped_centipawns: i32,
+    percent: i32,
+) -> u64 {
     if percent <= 0 || dropped_centipawns <= 0 {
         return soft_millis;
     }
@@ -279,4 +269,103 @@ pub fn falling_eval_budget_millis(soft_millis: u64, dropped_centipawns: i32, per
         u64::from(capped.unsigned_abs()).saturating_mul(u64::from(percent.unsigned_abs())),
     );
     soft_millis.saturating_mul(scale).saturating_div(1000)
+}
+
+/// Unit tests for the deterministic search formulas.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    /// Used for verifying that [`lmr_reduction`] reproduces known cells of
+    /// the log-log reduction table.
+    ///
+    /// Covers the no-reduction floor at depth one, mid-table values, and the
+    /// clamped maximum for inputs at or beyond 63.
+    #[test]
+    fn lmr_matches_known_formula_cells() {
+        assert_eq!(lmr_reduction(1, 1), 0);
+        assert_eq!(lmr_reduction(3, 3), 1);
+        assert_eq!(lmr_reduction(8, 8), 3);
+        assert_eq!(lmr_reduction(16, 16), 4);
+        assert_eq!(lmr_reduction(64, u16::MAX), 8);
+    }
+
+    /// Used for pinning the whole late-move reduction table so every platform
+    /// and math library must reproduce it exactly.
+    ///
+    /// Hashes `lmr_reduction(depth, move)` for depths and move numbers
+    /// `0..=64` (the clamp edge included) with FNV-1a; a different `f64::ln`
+    /// that rounds one cell differently changes the hash and the classical
+    /// bench signature with it.
+    #[test]
+    fn lmr_table_hash_is_pinned() {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for depth in 0..=64_u8 {
+            for move_number in 0..=64_u16 {
+                hash ^= u64::from(lmr_reduction(depth, move_number));
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        assert_eq!(hash, 0x872a_8417_6163_0e5d);
+    }
+
+    /// Used for verifying that no late-move reduction cell sits near a rounding
+    /// boundary.
+    ///
+    /// Every unrounded value for depths and move numbers `1..=63` must be at
+    /// least `1e-6` from a half-integer, orders of magnitude beyond the error
+    /// of any conforming `ln`, so the rounded table cannot depend on the
+    /// platform's math library.
+    #[test]
+    fn lmr_cells_are_far_from_rounding_boundaries() {
+        for depth in 1..=63_u8 {
+            for move_number in 1..=63_u16 {
+                let value = lmr_unrounded(depth, move_number);
+                // The formula yields finite values in 0..=8.
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let expected = (value.round() as u8).min(depth - 1);
+                assert_eq!(lmr_reduction(depth, move_number), expected);
+                let distance = (value - value.floor() - 0.5).abs();
+                assert!(
+                    distance > 1e-6,
+                    "lmr({depth}, {move_number}) = {value} is within {distance} of a rounding boundary"
+                );
+            }
+        }
+    }
+
+    /// Used for verifying that [`null_move_reduction`] scales with both depth
+    /// and the eval-versus-beta margin.
+    ///
+    /// A large positive margin adds the capped three extra plies while a
+    /// negative margin adds none.
+    #[test]
+    fn null_move_reduction_is_depth_and_margin_scaled() {
+        assert_eq!(null_move_reduction(3, 0, 0), 3);
+        assert_eq!(null_move_reduction(12, 0, 0), 6);
+        assert_eq!(null_move_reduction(12, 1_000, 0), 9);
+        assert_eq!(null_move_reduction(12, -1_000, 0), 6);
+    }
+
+    /// Used for verifying the scaling tiers of [`stability_budget_millis`].
+    ///
+    /// Checks the 170%, 100%, 75%, and 55% factors against a 1,000 ms target.
+    #[test]
+    fn stability_factors_match_the_search_contract() {
+        assert_eq!(stability_budget_millis(1_000, 0), 1_700);
+        assert_eq!(stability_budget_millis(1_000, 1), 1_000);
+        assert_eq!(stability_budget_millis(1_000, 2), 750);
+        assert_eq!(stability_budget_millis(1_000, 4), 550);
+    }
+
+    /// Used for verifying that [`late_move_prune_threshold`] follows the
+    /// quadratic `3 + depth^2` contract.
+    ///
+    /// Checks depths one and five against their expected thresholds.
+    #[test]
+    fn late_move_threshold_is_quadratic() {
+        assert_eq!(late_move_prune_threshold(1), 4);
+        assert_eq!(late_move_prune_threshold(5), 28);
+    }
 }

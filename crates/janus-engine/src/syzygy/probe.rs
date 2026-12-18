@@ -1,7 +1,7 @@
 //! WDL and DTZ probing of a position against the loaded tables.
 //!
 //! The probing entry point is the per-worker [`Prober`]: it owns the
-//! worker's deterministic block cache and shares the immutable
+//! worker's probe statistics and shares the
 //! [`Tablebases`] registry. Probing follows the standard Syzygy contract:
 //! because generators store "don't care" values for positions with a
 //! winning capture, [`Prober::probe_wdl`] resolves captures (and, for DTZ
@@ -11,12 +11,14 @@
 //! move only; [`Prober::probe_dtz`] recovers the other side through a
 //! bounded one-ply search.
 
-use super::cache::{BlockCache, BlockKey, DEFAULT_CACHE_BYTES};
-use super::encode::{edge_distance, flip_file, flip_rank, off_a1h8};
-use super::material::{position_material_key, TableEntry, Tablebases};
+// Table probing must not panic: failures are `Err`. Tests keep their unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+use super::encode::{edge_distance, flip_file, flip_rank, low_square_bits, off_a1h8};
+use super::material::{position_material_key, Storage, TableEntry, Tablebases};
 use super::pairs::{FLAG_LOSS_PLIES, FLAG_MAPPED, FLAG_STM, FLAG_WIDE, FLAG_WIN_PLIES};
 use super::table::{LoadedTable, TableKind};
-use super::{SyzygyConfig, SyzygyError, Wdl, TB_PIECES};
+use super::{is_checkmate, SyzygyConfig, SyzygyError, Wdl, TB_PIECES};
 use janus_core::{Color, Piece, PieceKind, Position, Square};
 use std::sync::Arc;
 
@@ -62,23 +64,6 @@ pub(crate) fn dtz_before_zeroing(wdl: Wdl) -> i32 {
     }
 }
 
-/// Used for taking the sign of a distance value.
-///
-/// # Arguments
-///
-/// * `value` - signed distance
-///
-/// # Returns
-///
-/// `-1`, `0`, or `1`.
-pub(crate) fn sign(value: i32) -> i32 {
-    match value.cmp(&0) {
-        std::cmp::Ordering::Greater => 1,
-        std::cmp::Ordering::Equal => 0,
-        std::cmp::Ordering::Less => -1,
-    }
-}
-
 /// Used for converting a `janus_core` square index to the Syzygy layout.
 ///
 /// `janus_core` counts squares from `a8`; the tablebase encoding counts
@@ -106,7 +91,8 @@ pub(crate) fn syzygy_square(janus_index: u8) -> u8 {
 /// Piece type in bits `0..3` (pawn `1` through king `6`) and color in bit
 /// `3` (set for black).
 pub(crate) fn tb_piece(piece: Piece) -> u8 {
-    let kind = u8::try_from(piece.kind.index() + 1).expect("kind index below seven");
+    // The kind index is below six, so `index + 1` fits the three type bits.
+    let kind = low_square_bits(piece.kind.index()) + 1;
     match piece.color {
         Color::White => kind,
         Color::Black => kind | 8,
@@ -115,15 +101,11 @@ pub(crate) fn tb_piece(piece: Piece) -> u8 {
 
 /// Per-worker tablebase prober.
 ///
-/// Owns this worker's block cache and probe statistics while sharing the
-/// immutable registry, so identical probe sequences behave identically on
-/// every worker. The gating fields mirror the UCI options after clamping
+/// Owns this worker's probe statistics and shares the registry and cache. The gating fields mirror the UCI options after clamping
 /// against the registry's actual cardinality.
 pub struct Prober {
     /// Used for sharing the immutable registry and encode tables.
     shared: Arc<Tablebases>,
-    /// Used for caching compressed blocks deterministically per worker.
-    cache: BlockCache,
     /// Used for counting successful table accesses for `info ... tbhits`.
     hits: u64,
     /// Used for gating probes by piece count; zero disables probing.
@@ -139,8 +121,8 @@ impl Prober {
     /// configuration.
     ///
     /// A probe limit above the registry's largest available table clamps to
-    /// that size and drops the depth gate to zero, mirroring the standard
-    /// UCI semantics of `SyzygyProbeLimit`/`SyzygyProbeDepth`.
+    /// that size; the configured probe depth is kept as given, so
+    /// `SyzygyProbeDepth` stays effective with a set smaller than seven men.
     ///
     /// # Arguments
     ///
@@ -148,25 +130,19 @@ impl Prober {
     ///
     /// # Returns
     ///
-    /// A prober with an empty cache and zeroed statistics.
+    /// A prober with zeroed statistics.
     #[must_use]
     pub fn new(config: &SyzygyConfig) -> Self {
         let max_cardinality = config.tables.max_cardinality();
         let mut cardinality = usize::from(config.probe_limit);
         let probe_depth = i32::from(config.probe_depth);
-        // Clamping the requested piece limit to what the installed set actually
-        // provides is correct. Zeroing the configured probe depth alongside it
-        // was not: `SyzygyProbeLimit` defaults to seven, so any set smaller
-        // than seven men made the clamp fire and silently discarded the
-        // operator's `SyzygyProbeDepth`. With the common 3-4-5 set the option
-        // was inert, and PERF-219 measured identical tbhits (48,285) at probe
-        // depths 1, 8, and 20 because of it.
+        // Clamp only the piece limit to available tables. Keep the configured
+        // probe depth even when the installed set is smaller.
         if cardinality > max_cardinality {
             cardinality = max_cardinality;
         }
         Self {
             shared: Arc::clone(&config.tables),
-            cache: BlockCache::new(DEFAULT_CACHE_BYTES),
             hits: 0,
             cardinality,
             probe_depth,
@@ -184,9 +160,19 @@ impl Prober {
         self.hits
     }
 
+    /// Advances the table-load retry generation shared by all search workers.
+    pub(crate) fn begin_search_generation(&self) {
+        self.shared.begin_search();
+    }
+
     /// Used for zeroing the hit counter at the start of a search.
     pub fn reset_hits(&mut self) {
         self.hits = 0;
+    }
+
+    /// Credits root probes already performed by this worker before dispatch.
+    pub(crate) fn record_root_hits(&mut self, hits: u64) {
+        self.hits += hits;
     }
 
     /// Used for reading the effective probe cardinality.
@@ -219,13 +205,19 @@ impl Prober {
         self.rule50
     }
 
+    /// Returns whether the tables cover this piece count and castling state.
+    pub(crate) fn can_probe(&self, position: &Position) -> bool {
+        self.cardinality() != 0
+            && usize::try_from(position.occupancy().count_ones()).unwrap_or(usize::MAX)
+                <= self.cardinality()
+            && position.castling_rights().bits() == 0
+    }
+
     /// Used for probing the WDL verdict of a position.
     ///
-    /// The position must have no castling rights; the halfmove clock is
-    /// irrelevant to WDL. Captures and en-passant possibilities are
-    /// resolved with a bounded recursive search so generator "don't care"
-    /// values can never leak out. The position is restored before
-    /// returning.
+    /// The halfmove clock is irrelevant to WDL. A bounded search resolves
+    /// captures and en passant before trusting a table value. The probe
+    /// restores the position before returning.
     ///
     /// # Arguments
     ///
@@ -233,9 +225,13 @@ impl Prober {
     ///
     /// # Returns
     ///
-    /// The verdict for the side to move, or `None` when a required table
-    /// is missing or unreadable.
+    /// The verdict for the side to move. Returns `None` if castling rights
+    /// remain, the piece count exceeds the probe limit, or a required
+    /// table is missing or unreadable.
     pub fn probe_wdl(&mut self, position: &mut Position) -> Option<Wdl> {
+        if !self.can_probe(position) {
+            return None;
+        }
         self.wdl_search(position, false).ok().map(|(wdl, _)| wdl)
     }
 
@@ -252,9 +248,13 @@ impl Prober {
     ///
     /// # Returns
     ///
-    /// The signed distance, or `None` when a required WDL or DTZ table is
-    /// missing or unreadable.
+    /// The signed distance. Returns `None` if castling rights remain, the
+    /// piece count exceeds the probe limit, or a required WDL or DTZ
+    /// table is missing or unreadable.
     pub fn probe_dtz(&mut self, position: &mut Position) -> Option<i32> {
+        if !self.can_probe(position) {
+            return None;
+        }
         self.dtz_search(position).ok()
     }
 
@@ -355,7 +355,7 @@ impl Prober {
         match self.probe_dtz_table(position, wdl)? {
             DtzOutcome::Value(dtz) => {
                 let cursed = i32::from(matches!(wdl, Wdl::BlessedLoss | Wdl::CursedWin));
-                Ok((dtz + 100 * cursed) * sign(wdl.value()))
+                Ok((dtz + 100 * cursed) * wdl.value().signum())
             }
             DtzOutcome::ChangeStm => self.dtz_change_stm(position, wdl),
         }
@@ -397,18 +397,16 @@ impl Prober {
             } else {
                 self.dtz_search(position).map(|dtz| -dtz)
             };
-            let mates = child.as_ref().is_ok_and(|dtz| *dtz == 1)
-                && position.in_check(position.side_to_move())
-                && position.legal_moves().is_empty();
+            let mates = child.as_ref().is_ok_and(|dtz| *dtz == 1) && is_checkmate(position);
             position.unmake_move(mv, undo);
             let mut dtz = child?;
             if mates {
                 min_dtz = 1;
             }
             if !zeroing {
-                dtz += sign(dtz);
+                dtz += dtz.signum();
             }
-            if dtz < min_dtz && sign(dtz) == sign(wdl.value()) {
+            if dtz < min_dtz && dtz.signum() == wdl.value().signum() {
                 min_dtz = dtz;
             }
         }
@@ -435,20 +433,27 @@ impl Prober {
         if position.occupancy().count_ones() == 2 {
             return Ok(Wdl::Draw); // Bare kings.
         }
-        let shared = Arc::clone(&self.shared);
+        let shared = &self.shared;
         let key = position_material_key(position);
         let entry = shared
             .entry_for(key)
             .ok_or_else(|| SyzygyError::new("no WDL table for this material"))?;
-        let loaded = entry
-            .wdl_table(&shared.encode)
-            .ok_or_else(|| SyzygyError::new("WDL table failed to load"))?
-            .clone();
-        let (data_index, idx) = encode_position(position, entry, &loaded, &shared)?
-            .ok_or_else(|| SyzygyError::new("WDL tables store both sides"))?;
-        let raw = self.decompress(&loaded, entry.index * 2, data_index, idx)?;
-        let wdl = Wdl::from_value(i32::from(raw) - 2)
-            .ok_or_else(|| SyzygyError::new("WDL value out of range"))?;
+        let loaded = entry.wdl_table(shared)?;
+        // Record failures while the physical file is known. Recursive and
+        // root callers may turn the error into a fallback or no information.
+        let wdl = encode_position(position, key, entry, &loaded, shared)
+            .and_then(|encoded| {
+                let (data_index, idx) =
+                    encoded.ok_or_else(|| SyzygyError::new("WDL tables store both sides"))?;
+                let raw =
+                    Self::decompress(&shared.storage, &loaded, entry.index * 2, data_index, idx)?;
+                Wdl::from_value(i32::from(raw) - 2)
+                    .ok_or_else(|| SyzygyError::new("WDL value out of range"))
+            })
+            .map_err(|error| {
+                entry.record_probe_error(TableKind::Wdl, &error);
+                error
+            })?;
         self.hits += 1;
         Ok(wdl)
     }
@@ -474,22 +479,34 @@ impl Prober {
         position: &Position,
         wdl: Wdl,
     ) -> Result<DtzOutcome, SyzygyError> {
-        let shared = Arc::clone(&self.shared);
+        let shared = &self.shared;
         let key = position_material_key(position);
         let entry = shared
             .entry_for(key)
             .ok_or_else(|| SyzygyError::new("no DTZ table for this material"))?;
-        let loaded = entry
-            .dtz_table(&shared.encode)
-            .ok_or_else(|| SyzygyError::new("DTZ table missing or failed to load"))?
-            .clone();
-        let Some((data_index, idx)) = encode_position(position, entry, &loaded, &shared)? else {
-            return Ok(DtzOutcome::ChangeStm);
-        };
-        let raw = self.decompress(&loaded, entry.index * 2 + 1, data_index, idx)?;
-        let value = map_dtz_value(&loaded, data_index, wdl, raw)?;
-        self.hits += 1;
-        Ok(DtzOutcome::Value(value))
+        let loaded = entry.dtz_table(shared)?;
+        let outcome = encode_position(position, key, entry, &loaded, shared)
+            .and_then(|encoded| {
+                let Some((data_index, idx)) = encoded else {
+                    return Ok(DtzOutcome::ChangeStm);
+                };
+                let raw = Self::decompress(
+                    &shared.storage,
+                    &loaded,
+                    entry.index * 2 + 1,
+                    data_index,
+                    idx,
+                )?;
+                map_dtz_value(&loaded, data_index, wdl, raw).map(DtzOutcome::Value)
+            })
+            .map_err(|error| {
+                entry.record_probe_error(TableKind::Dtz, &error);
+                error
+            })?;
+        if matches!(outcome, DtzOutcome::Value(_)) {
+            self.hits += 1;
+        }
+        Ok(outcome)
     }
 
     /// Used for decoding one value from a stream, via the block cache for
@@ -497,6 +514,7 @@ impl Prober {
     ///
     /// # Arguments
     ///
+    /// * `storage` - shared disk range cache
     /// * `loaded` - parsed table owning the stream
     /// * `file_id` - registry-assigned cache identity of the physical file
     /// * `data_index` - index of the stream inside `loaded.pairs`
@@ -510,7 +528,7 @@ impl Prober {
     ///
     /// Returns [`SyzygyError`] on any read or decode failure.
     fn decompress(
-        &mut self,
+        storage: &Storage,
         loaded: &LoadedTable,
         file_id: u32,
         data_index: usize,
@@ -520,7 +538,9 @@ impl Prober {
         if data.is_single_value() {
             return Ok(u16::from(data.min_sym_len));
         }
-        let (block, offset) = data.locate(idx)?;
+        let (block, offset) = data.locate(idx, |start, dest| {
+            storage.read_index(&loaded.file, file_id, start, dest)
+        })?;
         let start = data
             .data_offset
             .checked_add(u64::from(block).saturating_mul(data.block_size as u64))
@@ -528,14 +548,8 @@ impl Prober {
         if let Some(slice) = loaded.file.memory_slice(start, data.block_size) {
             return data.decode(slice, offset);
         }
-        let key = BlockKey {
-            file: file_id,
-            block,
-        };
-        let bytes = self
-            .cache
-            .get_or_load(key, || loaded.file.read_vec_at(start, data.block_size))?;
-        data.decode(bytes, offset)
+        let bytes = storage.range(&loaded.file, file_id, start, data.block_size)?;
+        data.decode(&bytes, offset)
     }
 }
 
@@ -577,6 +591,32 @@ fn map_dtz_value(
             Wdl::BlessedLoss => 3,
         };
         let base = usize::from(data.map_idx[sequence]);
+        // Each map begins with its retained element count. Checking only the
+        // combined byte vector would let a malformed index consume the next
+        // outcome's count or values as this outcome's distance.
+        let count_index = base
+            .checked_sub(1)
+            .ok_or_else(|| SyzygyError::new("DTZ map has no count prefix"))?;
+        let count = if flags & FLAG_WIDE != 0 {
+            let bytes = loaded
+                .map
+                .get(count_index * 2..base * 2)
+                .ok_or_else(|| SyzygyError::new("wide DTZ map count out of range"))?;
+            u16::from_le_bytes(
+                <[u8; 2]>::try_from(bytes)
+                    .map_err(|_| SyzygyError::new("wide DTZ map count is not two bytes"))?,
+            )
+        } else {
+            u16::from(
+                *loaded
+                    .map
+                    .get(count_index)
+                    .ok_or_else(|| SyzygyError::new("DTZ map count out of range"))?,
+            )
+        };
+        if raw >= count {
+            return Err(SyzygyError::new("DTZ value exceeds its outcome map length"));
+        }
         let element = base
             .checked_add(
                 usize::try_from(value).map_err(|_| SyzygyError::new("negative raw DTZ value"))?,
@@ -587,7 +627,10 @@ fn map_dtz_value(
                 .map
                 .get(element * 2..element * 2 + 2)
                 .ok_or_else(|| SyzygyError::new("wide DTZ map lookup out of range"))?;
-            value = i32::from(u16::from_le_bytes(bytes.try_into().expect("two map bytes")));
+            value = i32::from(u16::from_le_bytes(
+                <[u8; 2]>::try_from(bytes)
+                    .map_err(|_| SyzygyError::new("wide DTZ map entry is not two bytes"))?,
+            ));
         } else {
             value = i32::from(
                 *loaded
@@ -620,6 +663,7 @@ fn map_dtz_value(
 /// # Arguments
 ///
 /// * `position` - position to encode
+/// * `material_key` - already computed key for this position
 /// * `entry` - registry entry covering the material
 /// * `loaded` - parsed table supplying piece sequences and multipliers
 /// * `shared` - registry owning the encode tables
@@ -633,9 +677,12 @@ fn map_dtz_value(
 ///
 /// Returns [`SyzygyError`] when the position is inconsistent with the
 /// table's piece sequence.
+// One linear encoder: the color flip, lead-pawn and piece steps share the squares,
+// pieces and size buffers, so splitting it would thread them through helpers.
 #[allow(clippy::too_many_lines)]
 fn encode_position(
     position: &Position,
+    material_key: u64,
     entry: &TableEntry,
     loaded: &LoadedTable,
     shared: &Tablebases,
@@ -644,11 +691,10 @@ fn encode_position(
     let meta = entry.meta;
     let piece_count = usize::from(meta.piece_count);
 
-    // Symmetric tables store white to move only; a stronger black side
-    // means the position's colors are swapped relative to the file.
-    let symmetric_black = meta.symmetric && position.side_to_move() == Color::Black;
-    let black_stronger = position_material_key(position) != entry.key;
-    let flip = symmetric_black || black_stronger;
+    // Symmetric tables use the side to move as white. For asymmetric
+    // material, orient the board to this physical file's piece list.
+    let flip = material_key != loaded.material_key
+        || (meta.symmetric && position.side_to_move() == Color::Black);
     let color_mask = if flip { 8u8 } else { 0 };
     let square_mask = if flip { 0x38u8 } else { 0 };
     let stm = usize::from(flip) ^ usize::from(position.side_to_move() == Color::Black);
@@ -672,7 +718,8 @@ fn encode_position(
         lead_pawns_bb = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
         let mut bits = lead_pawns_bb;
         while bits != 0 {
-            let janus_index = u8::try_from(bits.trailing_zeros()).expect("bit index below 64");
+            // A nonzero `u64` has a trailing-zero count below 64.
+            let janus_index = (bits.trailing_zeros() & 63) as u8;
             bits &= bits - 1;
             squares[size] = syzygy_square(janus_index) ^ square_mask;
             size += 1;
@@ -707,9 +754,11 @@ fn encode_position(
     // Collect the remaining pieces with their table encodings.
     let mut bits = position.occupancy() ^ lead_pawns_bb;
     while bits != 0 {
-        let janus_index = u8::try_from(bits.trailing_zeros()).expect("bit index below 64");
+        // A nonzero `u64` has a trailing-zero count below 64.
+        let janus_index = (bits.trailing_zeros() & 63) as u8;
         bits &= bits - 1;
-        let square = Square::new(janus_index).expect("bit index is a square");
+        let square = Square::new(janus_index)
+            .ok_or_else(|| SyzygyError::new("occupancy bit outside the board"))?;
         let piece = position
             .piece_at(square)
             .ok_or_else(|| SyzygyError::new("occupancy bit without a piece"))?;
@@ -724,7 +773,7 @@ fn encode_position(
         return Err(SyzygyError::new("position has fewer men than the table"));
     }
 
-    let data_index = pairs_index(loaded, stm, tb_file);
+    let data_index = loaded.pairs_index(stm, tb_file);
     let data = &loaded.pairs[data_index];
 
     // Bring the non-pawn pieces into the table's storage sequence.
@@ -741,7 +790,8 @@ fn encode_position(
     // Normalize the leading square into the left half of the board.
     if usize::from(squares[0]) % 8 > 3 {
         for square in squares.iter_mut().take(size) {
-            *square = u8::try_from(flip_file(usize::from(*square))).expect("square in range");
+            // Mirroring keeps a square inside `0..64`.
+            *square = low_square_bits(flip_file(usize::from(*square)));
         }
     }
 
@@ -751,8 +801,8 @@ fn encode_position(
         // Remaining lead pawns encode in ascending pawn-map order.
         squares[1..lead_pawns_cnt].sort_by_key(|square| encode.map_pawns[usize::from(*square)]);
         for (i, square) in squares.iter().enumerate().take(lead_pawns_cnt).skip(1) {
-            let pawn_rank = usize::try_from(encode.map_pawns[usize::from(*square)])
-                .expect("pawn map codes stay below 48");
+            // Pawn map codes stay below 48, so the mask drops nothing.
+            let pawn_rank = (encode.map_pawns[usize::from(*square)] & 63) as usize;
             idx += encode.binomial[i][pawn_rank];
         }
     } else {
@@ -760,7 +810,8 @@ fn encode_position(
         // the leading group onto or below the long diagonal.
         if usize::from(squares[0]) / 8 > 3 {
             for square in squares.iter_mut().take(size) {
-                *square = u8::try_from(flip_rank(usize::from(*square))).expect("square in range");
+                // Mirroring keeps a square inside `0..64`.
+                *square = low_square_bits(flip_rank(usize::from(*square)));
             }
         }
         for i in 0..usize::from(data.group_len[0]) {
@@ -770,8 +821,8 @@ fn encode_position(
             if off_a1h8(usize::from(squares[i])) > 0 {
                 for square in squares.iter_mut().take(size).skip(i) {
                     let value = usize::from(*square);
-                    *square =
-                        u8::try_from(((value >> 3) | (value << 3)) & 63).expect("square in range");
+                    // The mask keeps the transposed square inside `0..64`.
+                    *square = low_square_bits((value >> 3) | (value << 3));
                 }
             }
             break;
@@ -804,8 +855,8 @@ fn encode_position(
                     + (third / 8 - adjust2)
             };
         } else {
-            let triangle = usize::try_from(encode.map_a1d1d4[usize::from(squares[0])])
-                .expect("triangle codes stay below ten");
+            // Triangle codes stay below ten, so the mask drops nothing.
+            let triangle = (encode.map_a1d1d4[usize::from(squares[0])] & 15) as usize;
             idx = encode.map_kk[triangle][usize::from(squares[1])];
         }
     }
@@ -848,20 +899,4 @@ fn encode_position(
     }
 
     Ok(Some((data_index, idx)))
-}
-
-/// Used for computing a stream's index inside a table's `pairs` vector.
-///
-/// # Arguments
-///
-/// * `loaded` - parsed table
-/// * `stm` - side to move in the table's frame
-/// * `tb_file` - leading-pawn file (ignored for pawnless tables)
-///
-/// # Returns
-///
-/// Index usable with `loaded.pairs`.
-fn pairs_index(loaded: &LoadedTable, stm: usize, tb_file: usize) -> usize {
-    let file_index = if loaded.files == 4 { tb_file } else { 0 };
-    file_index * loaded.sides + (stm % loaded.sides)
 }

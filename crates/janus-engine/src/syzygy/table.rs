@@ -5,33 +5,40 @@
 //! [`PairsData`] record. This module walks the header exactly once per
 //! table, validating every offset against the file length before reading
 //! and every structural size against fixed bounds, and leaves behind owned
-//! vectors (sparse index, block lengths, Huffman shape, pairing tree, DTZ
-//! value map) plus the absolute offset of each stream's data blocks. The
-//! compressed blocks themselves are not read here.
+//! decoding vectors and validated offsets for the sparse index, block lengths
+//! and compressed data. Those regions are read only when probing.
+
+// Bytes from table files and the helper process are untrusted: parse errors
+// are `Err`, never a panic. Tests keep their unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use super::encode::EncodeTables;
 use super::file::BoundedFile;
-use super::pairs::{build_base64, build_symlen, LrEntry, PairsData, FLAG_MAPPED, FLAG_WIDE};
+use super::material::{side_lists_key, table_pieces_key};
+use super::pairs::{
+    build_base64, build_symlen, IndexRegion, LrEntry, PairsData, FLAG_MAPPED, FLAG_WIDE,
+};
 use super::{SyzygyError, TB_PIECES};
 use janus_core::PieceKind;
+use std::borrow::Cow;
 
-/// Magic prefix of every WDL (`.rtbw`) file.
-const WDL_MAGIC: [u8; 4] = [0x71, 0xE8, 0x23, 0x5D];
-/// Magic prefix of every DTZ (`.rtbz`) file.
-const DTZ_MAGIC: [u8; 4] = [0xD7, 0x66, 0x0C, 0xA5];
-/// Layout bit: the file stores both sides to move.
+/// Used for the magic prefix of every WDL (`.rtbw`) file.
+pub(crate) const WDL_MAGIC: [u8; 4] = [0x71, 0xE8, 0x23, 0x5D];
+/// Used for the magic prefix of every DTZ (`.rtbz`) file.
+pub(crate) const DTZ_MAGIC: [u8; 4] = [0xD7, 0x66, 0x0C, 0xA5];
+/// Used for the layout bit marking that the file stores both sides to move.
 const LAYOUT_SPLIT: u8 = 1;
-/// Layout bit: the material configuration contains pawns.
+/// Used for the layout bit marking that the material configuration contains pawns.
 const LAYOUT_HAS_PAWNS: u8 = 2;
-/// Largest accepted block-size exponent; reference generators use at most
+/// Used for the largest accepted block-size exponent; reference generators use at most
 /// 1024-byte blocks, so this bound only rejects corrupt headers.
 const MAX_BLOCK_SIZE_LOG: u8 = 20;
-/// Largest accepted span exponent, bounding the sparse-index stride.
+/// Used for the largest accepted span exponent, bounding the sparse-index stride.
 const MAX_SPAN_LOG: u8 = 40;
-/// Largest accepted Huffman code length in bits; the 32-bit refill decoder
+/// Used for the largest accepted Huffman code length in bits; the 32-bit refill decoder
 /// requires this bound.
 const MAX_SYM_LEN: u8 = 32;
-/// Largest accepted symbol count; symbols are 12-bit values.
+/// Used for the largest accepted symbol count; symbols are 12-bit values.
 const MAX_SYMBOLS: usize = 1 << 12;
 
 /// Table family selecting the magic prefix and per-side layout.
@@ -47,25 +54,31 @@ pub(crate) enum TableKind {
 /// lists at registration time and consumed by header parsing and probing.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct TableMeta {
+    /// Material keys with the first-named side as white, then as black.
+    pub(super) material_keys: [u64; 2],
     /// Used for counting all men including both kings.
-    pub piece_count: u8,
+    pub(crate) piece_count: u8,
     /// Used for recording whether either side has pawns.
-    pub has_pawns: bool,
+    pub(crate) has_pawns: bool,
     /// Used for recording whether any non-king piece class has exactly one
     /// piece.
-    pub has_unique_pieces: bool,
+    pub(crate) has_unique_pieces: bool,
     /// Used for counting pawns: leading color first, other color second.
-    pub pawn_count: [u8; 2],
+    pub(crate) pawn_count: [u8; 2],
     /// Used for recording whether both sides hold identical material.
-    pub symmetric: bool,
+    pub(crate) symmetric: bool,
 }
 
 impl TableMeta {
     /// Used for deriving the shape facts of a configuration.
     ///
-    /// The first list plays the table's "white"; the leading pawn color is
-    /// the side with fewer pawns, preferring the first side on ties, which
+    /// The first list plays the table's "white". The leading pawn color is
+    /// the only side with pawns, or the side with fewer pawns when both have
+    /// them; ties prefer the first side, including the pawnless case. This
     /// matches how generators choose the better-compressing orientation.
+    /// Registration supplies at most five non-king pieces in total. Each
+    /// list is counted once without allocation; piece order does not affect
+    /// uniqueness, pawn orientation, or material symmetry.
     ///
     /// # Arguments
     ///
@@ -75,44 +88,31 @@ impl TableMeta {
     /// # Returns
     ///
     /// The derived shape facts.
-    pub fn from_sides(first: &[PieceKind], second: &[PieceKind]) -> Self {
-        let count_of = |side: &[PieceKind], kind: PieceKind| {
-            u8::try_from(side.iter().filter(|k| **k == kind).count())
-                .expect("side holds at most five pieces")
-        };
-        let mut has_unique_pieces = false;
-        for side in [first, second] {
-            for kind in [
-                PieceKind::Pawn,
-                PieceKind::Knight,
-                PieceKind::Bishop,
-                PieceKind::Rook,
-                PieceKind::Queen,
-            ] {
-                if count_of(side, kind) == 1 {
-                    has_unique_pieces = true;
-                }
+    pub(crate) fn from_sides(first: &[PieceKind], second: &[PieceKind]) -> Self {
+        let counts = [first, second].map(|side| {
+            let mut counts = [0_usize; PieceKind::ALL.len()];
+            for kind in side {
+                counts[kind.index()] += 1;
             }
-        }
-        let first_pawns = count_of(first, PieceKind::Pawn);
-        let second_pawns = count_of(second, PieceKind::Pawn);
+            counts
+        });
+        let first_pawns = u8::try_from(counts[0][PieceKind::Pawn.index()]).unwrap_or(u8::MAX);
+        let second_pawns = u8::try_from(counts[1][PieceKind::Pawn.index()]).unwrap_or(u8::MAX);
         let first_leads = second_pawns == 0 || (first_pawns > 0 && second_pawns >= first_pawns);
         let pawn_count = if first_leads {
             [first_pawns, second_pawns]
         } else {
             [second_pawns, first_pawns]
         };
-        let mut first_sorted: Vec<PieceKind> = first.to_vec();
-        let mut second_sorted: Vec<PieceKind> = second.to_vec();
-        first_sorted.sort_by_key(|kind| kind.index());
-        second_sorted.sort_by_key(|kind| kind.index());
         Self {
-            piece_count: u8::try_from(first.len() + second.len() + 2)
-                .expect("configurations hold at most seven men"),
+            material_keys: [side_lists_key(first, second), side_lists_key(second, first)],
+            piece_count: u8::try_from(first.len() + second.len() + 2).unwrap_or(u8::MAX),
             has_pawns: first_pawns + second_pawns > 0,
-            has_unique_pieces,
+            has_unique_pieces: counts
+                .iter()
+                .any(|side| side[..PieceKind::King.index()].contains(&1)),
             pawn_count,
-            symmetric: first_sorted == second_sorted,
+            symmetric: counts[0] == counts[1],
         }
     }
 }
@@ -124,21 +124,38 @@ impl TableMeta {
 /// map. Shared read-only between workers behind an `Arc`.
 pub(crate) struct LoadedTable {
     /// Used for reading compressed blocks later.
-    pub file: BoundedFile,
+    pub(crate) file: BoundedFile,
     /// Used for recording whether this is a WDL or DTZ table.
-    pub kind: TableKind,
+    pub(crate) kind: TableKind,
+    /// Material key in the physical file's color orientation.
+    pub(super) material_key: u64,
     /// Used for counting stored sides (two only for asymmetric WDL).
-    pub sides: usize,
+    pub(crate) sides: usize,
     /// Used for counting pawn-file sub-tables (four with pawns, else one).
-    pub files: usize,
+    pub(crate) files: usize,
     /// Used for storing one stream description per (file, side), indexed
     /// `file * sides + side`.
-    pub pairs: Vec<PairsData>,
+    pub(crate) pairs: Vec<PairsData>,
     /// Used for storing the raw DTZ value-map region; empty for WDL.
-    pub map: Vec<u8>,
+    pub(crate) map: Vec<u8>,
 }
 
 impl LoadedTable {
+    /// Allocation charge for the parsed header and any whole-file buffer.
+    pub(super) fn cache_bytes(&self) -> usize {
+        let mut bytes = std::mem::size_of::<Self>()
+            + self.file.buffer_bytes()
+            + self.map.capacity()
+            + self.pairs.capacity() * std::mem::size_of::<PairsData>();
+        for pairs in &self.pairs {
+            bytes += pairs.base64.capacity() * std::mem::size_of::<u64>()
+                + pairs.lowest_sym.capacity() * std::mem::size_of::<u16>()
+                + pairs.symlen.capacity()
+                + pairs.btree.capacity() * std::mem::size_of::<LrEntry>();
+        }
+        bytes
+    }
+
     /// Used for selecting the stream covering a side to move and pawn file.
     ///
     /// # Arguments
@@ -149,9 +166,15 @@ impl LoadedTable {
     /// # Returns
     ///
     /// The matching stream description.
-    pub fn pairs_for(&self, stm: usize, file: usize) -> &PairsData {
+    pub(crate) fn pairs_for(&self, stm: usize, file: usize) -> &PairsData {
+        &self.pairs[self.pairs_index(stm, file)]
+    }
+
+    /// Maps the table-relative side and leading-pawn file to its stream
+    /// index. Pawnless and single-side layouts reuse their sole slot.
+    pub(super) fn pairs_index(&self, stm: usize, file: usize) -> usize {
         let file_index = if self.files == 4 { file } else { 0 };
-        &self.pairs[file_index * self.sides + (stm % self.sides)]
+        file_index * self.sides + (stm % self.sides)
     }
 }
 
@@ -163,56 +186,49 @@ struct Reader<'a> {
     pos: u64,
 }
 
-impl Reader<'_> {
-    /// Used for reading one byte and advancing.
-    ///
-    /// # Returns
-    ///
-    /// The byte at the cursor.
+impl<'a> Reader<'a> {
+    /// Used for reading a fixed-width stack buffer and advancing only after success.
+    /// The file validates the entire range before reading; an invalid range
+    /// or I/O failure leaves the cursor unchanged.
     ///
     /// # Errors
     ///
-    /// Returns [`SyzygyError`] when the cursor is at or past end of file.
+    /// Returns [`SyzygyError`] when fewer than `N` bytes remain or I/O fails.
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], SyzygyError> {
+        let mut bytes = [0; N];
+        self.file.read_exact_at(self.pos, &mut bytes)?;
+        self.pos += N as u64;
+        Ok(bytes)
+    }
+
+    /// Used for reading one byte under [`Self::array`]'s cursor and error contract.
     fn u8(&mut self) -> Result<u8, SyzygyError> {
-        let mut byte = [0u8; 1];
-        self.file.read_exact_at(self.pos, &mut byte)?;
-        self.pos += 1;
-        Ok(byte[0])
+        Ok(self.array::<1>()?[0])
     }
 
-    /// Used for reading one little-endian 16-bit word and advancing.
-    ///
-    /// # Returns
-    ///
-    /// The decoded word.
+    /// Used for reading one little-endian word under [`Self::array`]'s cursor contract.
     ///
     /// # Errors
     ///
-    /// Returns [`SyzygyError`] when fewer than two bytes remain.
+    /// Returns [`SyzygyError`] when fewer than two bytes remain or I/O fails.
     fn u16_le(&mut self) -> Result<u16, SyzygyError> {
-        let mut bytes = [0u8; 2];
-        self.file.read_exact_at(self.pos, &mut bytes)?;
-        self.pos += 2;
-        Ok(u16::from_le_bytes(bytes))
+        Ok(u16::from_le_bytes(self.array()?))
     }
 
-    /// Used for reading one little-endian 32-bit word and advancing.
-    ///
-    /// # Returns
-    ///
-    /// The decoded word.
+    /// Used for reading one little-endian word under [`Self::array`]'s cursor contract.
     ///
     /// # Errors
     ///
-    /// Returns [`SyzygyError`] when fewer than four bytes remain.
+    /// Returns [`SyzygyError`] when fewer than four bytes remain or I/O fails.
     fn u32_le(&mut self) -> Result<u32, SyzygyError> {
-        let mut bytes = [0u8; 4];
-        self.file.read_exact_at(self.pos, &mut bytes)?;
-        self.pos += 4;
-        Ok(u32::from_le_bytes(bytes))
+        Ok(u32::from_le_bytes(self.array()?))
     }
 
-    /// Used for reading an owned byte run and advancing.
+    /// Used for reading a checked byte run and advancing only after a successful read.
+    ///
+    /// Buffered tables lend their immutable bytes directly to the decoder;
+    /// disk tables retain the bounded, fallibly allocated positional read.
+    /// The borrow is tied to the file, so further cursor reads remain possible.
     ///
     /// # Arguments
     ///
@@ -220,15 +236,33 @@ impl Reader<'_> {
     ///
     /// # Returns
     ///
-    /// The owned bytes.
+    /// Borrowed buffered bytes or owned disk bytes, exactly `length` long.
     ///
     /// # Errors
     ///
-    /// Returns [`SyzygyError`] when the run extends past end of file.
-    fn bytes(&mut self, length: usize) -> Result<Vec<u8>, SyzygyError> {
-        let bytes = self.file.read_vec_at(self.pos, length)?;
+    /// Returns [`SyzygyError`] for an invalid range, allocation refusal or I/O
+    /// failure, with the cursor unchanged.
+    fn bytes(&mut self, length: usize) -> Result<Cow<'a, [u8]>, SyzygyError> {
+        let bytes = match self.file.memory_slice(self.pos, length) {
+            Some(bytes) => Cow::Borrowed(bytes),
+            None => Cow::Owned(self.file.read_vec_at(self.pos, length)?),
+        };
         self.pos += length as u64;
         Ok(bytes)
+    }
+
+    /// Records a validated index span and advances without allocating or reading it.
+    fn index_region<const WIDTH: usize>(
+        &mut self,
+        count: usize,
+    ) -> Result<IndexRegion, SyzygyError> {
+        let start = self.pos;
+        let bytes = count
+            .checked_mul(WIDTH)
+            .ok_or_else(|| SyzygyError::new("table index region overflows"))?;
+        self.file.check_range(start, bytes)?;
+        self.pos += bytes as u64;
+        Ok(IndexRegion { start, count })
     }
 
     /// Used for skipping to the next even file offset.
@@ -243,13 +277,59 @@ impl Reader<'_> {
     }
 }
 
+/// The stream grid a table's header describes, fixed by the table family and
+/// the registered material before a byte of the header is read.
+#[derive(Clone, Copy)]
+struct Shape {
+    /// Used for counting pawn-file sub-tables: four with pawns, else one.
+    files: usize,
+    /// Used for counting stored sides per pawn file: two only for an
+    /// asymmetric WDL table.
+    sides: usize,
+    /// Used for recording whether both colours hold pawns, which adds a
+    /// second order byte to every pawn file's block.
+    pawns_on_both: bool,
+    /// Used for counting the men one stream's piece sequence names.
+    piece_count: usize,
+}
+
+impl Shape {
+    /// Used for deriving the grid of a table family over a material shape.
+    ///
+    /// # Arguments
+    ///
+    /// * `kind` - table family
+    /// * `meta` - registration-time shape facts
+    ///
+    /// # Returns
+    ///
+    /// The stream grid.
+    fn of(kind: TableKind, meta: TableMeta) -> Self {
+        Self {
+            files: if meta.has_pawns { 4 } else { 1 },
+            sides: if kind == TableKind::Wdl && !meta.symmetric {
+                2
+            } else {
+                1
+            },
+            pawns_on_both: meta.has_pawns && meta.pawn_count[1] > 0,
+            piece_count: usize::from(meta.piece_count),
+        }
+    }
+}
+
 /// Used for parsing one complete table header into owned metadata.
+///
+/// The regions are read in file order through one cursor: magic and layout,
+/// the per-file piece blocks, every stream's compression header, the DTZ value
+/// map, then the sparse indices, block lengths and data-block placement of all
+/// streams, each as its own pass over the streams in (file, side) order.
 ///
 /// # Arguments
 ///
 /// * `file` - opened table file
 /// * `kind` - expected table family (checked against the magic)
-/// * `meta` - registration-time shape facts (checked against the layout)
+/// * `meta` - registered material (checked against the layout and piece lists)
 /// * `encode` - shared encoding tables for group-size computation
 ///
 /// # Returns
@@ -259,9 +339,8 @@ impl Reader<'_> {
 /// # Errors
 ///
 /// Returns [`SyzygyError`] on a wrong magic, a layout contradicting the
-/// registered material, any offset leaving the file, or any structural
-/// size outside its documented bound.
-#[allow(clippy::too_many_lines)]
+/// registered material, inconsistent piece lists, any offset leaving the
+/// file, or any structural size outside its documented bound.
 pub(crate) fn load_table(
     file: BoundedFile,
     kind: TableKind,
@@ -275,9 +354,65 @@ pub(crate) fn load_table(
         file: &file,
         pos: 0,
     };
-    let mut magic = [0u8; 4];
-    reader.file.read_exact_at(0, &mut magic)?;
-    reader.pos = 4;
+    check_magic_and_layout(&mut reader, kind, meta)?;
+
+    let shape = Shape::of(kind, meta);
+    let mut pairs: Vec<PairsData> = (0..shape.files * shape.sides)
+        .map(|_| PairsData::default())
+        .collect();
+    let material_key = read_piece_blocks(&mut reader, meta, encode, shape, &mut pairs)?;
+    // `counts[i]` records how many sparse and block-length entries stream `i`
+    // owns in the shared regions below.
+    let counts = pairs
+        .iter_mut()
+        .map(|data| read_sizes(&mut reader, data))
+        .collect::<Result<Vec<_>, _>>()?;
+    let map = if kind == TableKind::Dtz {
+        read_dtz_map(&mut reader, shape, &mut pairs)?
+    } else {
+        Vec::new()
+    };
+    for (data, &(count, _)) in pairs.iter_mut().zip(&counts) {
+        data.sparse_index = reader.index_region::<6>(count)?;
+    }
+    for (data, &(_, count)) in pairs.iter_mut().zip(&counts) {
+        data.block_length = reader.index_region::<2>(count)?;
+    }
+    place_data_blocks(&mut reader, &mut pairs)?;
+    if reader.pos > file.byte_len() {
+        return Err(SyzygyError::new("table data region exceeds file length"));
+    }
+
+    Ok(LoadedTable {
+        file,
+        kind,
+        material_key,
+        sides: shape.sides,
+        files: shape.files,
+        pairs,
+        map,
+    })
+}
+
+/// Used for checking the four magic bytes and the layout byte against the
+/// expected family and the registered material.
+///
+/// # Arguments
+///
+/// * `reader` - cursor at the start of the file; left after the layout byte
+/// * `kind` - expected table family
+/// * `meta` - registration-time shape facts
+///
+/// # Errors
+///
+/// Returns [`SyzygyError`] on a wrong magic or a layout contradicting the
+/// registered material.
+fn check_magic_and_layout(
+    reader: &mut Reader<'_>,
+    kind: TableKind,
+    meta: TableMeta,
+) -> Result<(), SyzygyError> {
+    let magic = reader.array()?;
     let expected = match kind {
         TableKind::Wdl => WDL_MAGIC,
         TableKind::Dtz => DTZ_MAGIC,
@@ -293,162 +428,183 @@ pub(crate) fn load_table(
     if (layout & LAYOUT_SPLIT != 0) == meta.symmetric {
         return Err(SyzygyError::new("table split layout contradicts material"));
     }
+    // A zero high nibble leaves the count unspecified.
+    let piece_count = layout >> 4;
+    if piece_count != 0 && piece_count != meta.piece_count {
+        return Err(SyzygyError::new("table piece count contradicts material"));
+    }
+    Ok(())
+}
 
-    let sides = if kind == TableKind::Wdl && !meta.symmetric {
-        2
-    } else {
-        1
-    };
-    let files = if meta.has_pawns { 4 } else { 1 };
-    let pawns_on_both = meta.has_pawns && meta.pawn_count[1] > 0;
-    let piece_count = usize::from(meta.piece_count);
-
-    let mut pairs: Vec<PairsData> = (0..files * sides).map(|_| PairsData::empty()).collect();
-
-    // Piece sequences and group orders, one block per pawn file.
-    for file_index in 0..files {
+/// Used for reading the piece sequences and group orders, one block per pawn
+/// file, and filling each stream's pieces and groups.
+///
+/// # Arguments
+///
+/// * `reader` - cursor after the layout byte; left on the next even offset
+/// * `meta` - registration-time shape facts
+/// * `encode` - shared encoding tables for group-size computation
+/// * `shape` - the stream grid
+/// * `pairs` - one empty record per (file, side) stream, indexed
+///   `file * sides + side`
+///
+/// # Returns
+///
+/// The material key in the file's color orientation. All streams share
+/// this orientation because probing selects the side and pawn file before
+/// choosing the stream.
+///
+/// # Errors
+///
+/// Returns [`SyzygyError`] on a read past end of file, a piece list
+/// contradicting registered material or another stream, or a group layout
+/// out of bounds.
+fn read_piece_blocks(
+    reader: &mut Reader<'_>,
+    meta: TableMeta,
+    encode: &EncodeTables,
+    shape: Shape,
+    pairs: &mut [PairsData],
+) -> Result<u64, SyzygyError> {
+    let mut material_key = None;
+    let mut leading_pawn = None;
+    for file_index in 0..shape.files {
         let order_low = reader.u8()?;
-        let order_high = if pawns_on_both { reader.u8()? } else { 0xFF };
+        let order_high = if shape.pawns_on_both {
+            reader.u8()?
+        } else {
+            0xFF
+        };
         let orders = [
             [order_low & 0x0F, order_high & 0x0F],
             [order_low >> 4, order_high >> 4],
         ];
         let mut piece_bytes = [0u8; TB_PIECES];
-        for byte in piece_bytes.iter_mut().take(piece_count) {
+        for byte in piece_bytes.iter_mut().take(shape.piece_count) {
             *byte = reader.u8()?;
         }
-        for side in 0..sides {
-            let data = &mut pairs[file_index * sides + side];
-            for (piece, byte) in data.pieces.iter_mut().zip(&piece_bytes).take(piece_count) {
+        for side in 0..shape.sides {
+            let data = &mut pairs[file_index * shape.sides + side];
+            for (piece, byte) in data
+                .pieces
+                .iter_mut()
+                .zip(&piece_bytes)
+                .take(shape.piece_count)
+            {
                 *piece = if side == 1 { byte >> 4 } else { byte & 0x0F };
+            }
+            let stream_key = table_pieces_key(&data.pieces[..shape.piece_count])
+                .filter(|key| meta.material_keys.contains(key))
+                .ok_or_else(|| SyzygyError::new("table pieces contradict material"))?;
+            if *material_key.get_or_insert(stream_key) != stream_key {
+                return Err(SyzygyError::new(
+                    "table streams disagree on material colors",
+                ));
+            }
+            if meta.has_pawns {
+                // Every stream must begin with the same white or black pawn code.
+                let piece = data.pieces[0];
+                if !matches!(piece, 1 | 9) || *leading_pawn.get_or_insert(piece) != piece {
+                    return Err(SyzygyError::new("table leading pawn is inconsistent"));
+                }
             }
             set_groups(data, meta, encode, orders[side], file_index)?;
         }
     }
     reader.align_even();
+    material_key.ok_or_else(|| SyzygyError::new("table has no piece streams"))
+}
 
-    // Compression headers per stream. `counts[i]` records how many sparse
-    // and block-length entries stream `i` owns in the shared regions below.
-    let mut counts = vec![(0usize, 0usize); pairs.len()];
-    for file_index in 0..files {
-        for side in 0..sides {
-            let stream = file_index * sides + side;
-            counts[stream] = read_sizes(&mut reader, &mut pairs[stream])?;
+/// Used for reading the DTZ value map and recording where each outcome's
+/// sequence starts.
+///
+/// # Arguments
+///
+/// * `reader` - cursor after the compression headers; left on the next even
+///   offset after the map
+/// * `shape` - the stream grid
+/// * `pairs` - the streams, whose `map_idx` the mapped ones receive
+///
+/// # Returns
+///
+/// The raw map bytes.
+///
+/// # Errors
+///
+/// Returns [`SyzygyError`] on a misaligned or overflowing wide map, an index
+/// past 16 bits, or a read past end of file.
+fn read_dtz_map(
+    reader: &mut Reader<'_>,
+    shape: Shape,
+    pairs: &mut [PairsData],
+) -> Result<Vec<u8>, SyzygyError> {
+    let map_start = reader.pos;
+    for file_index in 0..shape.files {
+        let flags = pairs[file_index * shape.sides].flags;
+        if flags & FLAG_MAPPED == 0 {
+            continue;
         }
-    }
-
-    // DTZ value map.
-    let mut map = Vec::new();
-    if kind == TableKind::Dtz {
-        let map_start = reader.pos;
-        for file_index in 0..files {
-            let flags = pairs[file_index * sides].flags;
-            if flags & FLAG_MAPPED == 0 {
-                continue;
-            }
-            let mut map_idx = [0u16; 4];
-            if flags & FLAG_WIDE != 0 {
-                reader.align_even();
-                for slot in &mut map_idx {
-                    let relative = reader.pos - map_start;
-                    if relative % 2 != 0 {
-                        return Err(SyzygyError::new("wide DTZ map is misaligned"));
-                    }
-                    *slot = u16::try_from(relative / 2 + 1)
-                        .map_err(|_| SyzygyError::new("DTZ map index exceeds 16 bits"))?;
-                    let count = u64::from(reader.u16_le()?);
-                    reader.pos = reader
-                        .pos
-                        .checked_add(count * 2)
-                        .ok_or_else(|| SyzygyError::new("DTZ map length overflows"))?;
+        let mut map_idx = [0u16; 4];
+        if flags & FLAG_WIDE != 0 {
+            reader.align_even();
+            for slot in &mut map_idx {
+                let relative = reader.pos - map_start;
+                if relative % 2 != 0 {
+                    return Err(SyzygyError::new("wide DTZ map is misaligned"));
                 }
-            } else {
-                for slot in &mut map_idx {
-                    *slot = u16::try_from(reader.pos - map_start + 1)
-                        .map_err(|_| SyzygyError::new("DTZ map index exceeds 16 bits"))?;
-                    let count = u64::from(reader.u8()?);
-                    reader.pos += count;
-                }
+                *slot = u16::try_from(relative / 2 + 1)
+                    .map_err(|_| SyzygyError::new("DTZ map index exceeds 16 bits"))?;
+                let count = u64::from(reader.u16_le()?);
+                reader.pos = reader
+                    .pos
+                    .checked_add(count * 2)
+                    .ok_or_else(|| SyzygyError::new("DTZ map length overflows"))?;
             }
-            pairs[file_index * sides].map_idx = map_idx;
+        } else {
+            for slot in &mut map_idx {
+                *slot = u16::try_from(reader.pos - map_start + 1)
+                    .map_err(|_| SyzygyError::new("DTZ map index exceeds 16 bits"))?;
+                let count = u64::from(reader.u8()?);
+                reader.pos += count;
+            }
         }
-        let map_length = usize::try_from(reader.pos - map_start)
-            .map_err(|_| SyzygyError::new("DTZ map exceeds address space"))?;
-        map = file.read_vec_at(map_start, map_length)?;
-        reader.align_even();
+        pairs[file_index * shape.sides].map_idx = map_idx;
     }
+    let map_length = usize::try_from(reader.pos - map_start)
+        .map_err(|_| SyzygyError::new("DTZ map exceeds address space"))?;
+    let map = reader.file.read_vec_at(map_start, map_length)?;
+    reader.align_even();
+    Ok(map)
+}
 
-    // Sparse indices, then block lengths, then 64-byte-aligned data blocks.
-    for file_index in 0..files {
-        for side in 0..sides {
-            let stream = file_index * sides + side;
-            let data = &mut pairs[stream];
-            if data.is_single_value() {
-                continue;
-            }
-            let bytes = counts[stream]
-                .0
-                .checked_mul(6)
-                .ok_or_else(|| SyzygyError::new("sparse index region overflows"))?;
-            let raw = reader.bytes(bytes)?;
-            data.sparse_index = raw
-                .chunks_exact(6)
-                .map(|entry| {
-                    (
-                        u32::from_le_bytes(entry[0..4].try_into().expect("four bytes")),
-                        u16::from_le_bytes(entry[4..6].try_into().expect("two bytes")),
-                    )
-                })
-                .collect();
+/// Used for locating each compressed stream's data blocks: the regions are
+/// 64-byte aligned and follow one another, and are skipped rather than read.
+///
+/// # Arguments
+///
+/// * `reader` - cursor after the block lengths; left after the last block
+/// * `pairs` - the streams, whose `data_offset` the compressed ones receive
+///
+/// # Errors
+///
+/// Returns [`SyzygyError`] when a region size or the running offset
+/// overflows.
+fn place_data_blocks(reader: &mut Reader<'_>, pairs: &mut [PairsData]) -> Result<(), SyzygyError> {
+    for data in pairs {
+        if data.is_single_value() {
+            continue;
         }
+        reader.align64();
+        data.data_offset = reader.pos;
+        let span = u64::from(data.blocks_num)
+            .checked_mul(data.block_size as u64)
+            .ok_or_else(|| SyzygyError::new("data-block region overflows"))?;
+        reader.pos = reader
+            .pos
+            .checked_add(span)
+            .ok_or_else(|| SyzygyError::new("data-block region overflows"))?;
     }
-    for file_index in 0..files {
-        for side in 0..sides {
-            let stream = file_index * sides + side;
-            let data = &mut pairs[stream];
-            if data.is_single_value() {
-                continue;
-            }
-            let bytes = counts[stream]
-                .1
-                .checked_mul(2)
-                .ok_or_else(|| SyzygyError::new("block length region overflows"))?;
-            let raw = reader.bytes(bytes)?;
-            data.block_length = raw
-                .chunks_exact(2)
-                .map(|entry| u16::from_le_bytes(entry.try_into().expect("two bytes")))
-                .collect();
-        }
-    }
-    for file_index in 0..files {
-        for side in 0..sides {
-            let data = &mut pairs[file_index * sides + side];
-            if data.is_single_value() {
-                continue;
-            }
-            reader.align64();
-            data.data_offset = reader.pos;
-            let span = u64::from(data.blocks_num)
-                .checked_mul(data.block_size as u64)
-                .ok_or_else(|| SyzygyError::new("data-block region overflows"))?;
-            reader.pos = reader
-                .pos
-                .checked_add(span)
-                .ok_or_else(|| SyzygyError::new("data-block region overflows"))?;
-        }
-    }
-    if reader.pos > file.byte_len() {
-        return Err(SyzygyError::new("table data region exceeds file length"));
-    }
-
-    Ok(LoadedTable {
-        file,
-        kind,
-        sides,
-        files,
-        pairs,
-        map,
-    })
+    Ok(())
 }
 
 /// Used for computing one stream's piece groups and index multipliers.
@@ -456,7 +612,9 @@ pub(crate) fn load_table(
 /// Groups collect adjacent identical pieces; the leading group is the king
 /// pair or the unique-piece triple for pawnless tables and the leading
 /// pawns otherwise. The header's `order` nibbles say where the leading
-/// group and the second-side pawns sit in the multiplier chain.
+/// group and the second-side pawns sit in the multiplier chain. Each must
+/// name an existing group ordinal, distinct when both pawn groups are present,
+/// so every group receives exactly one multiplier.
 ///
 /// # Arguments
 ///
@@ -472,8 +630,8 @@ pub(crate) fn load_table(
 ///
 /// # Errors
 ///
-/// Returns [`SyzygyError`] when a group is larger than the encoding tables
-/// support or a multiplier overflows.
+/// Returns [`SyzygyError`] for inconsistent group ordinals, a group larger
+/// than the encoding tables support, or an overflowing multiplier.
 fn set_groups(
     data: &mut PairsData,
     meta: TableMeta,
@@ -505,6 +663,11 @@ fn set_groups(
     data.group_len[n] = 0;
 
     let pawns_on_both = meta.has_pawns && meta.pawn_count[1] > 0;
+    if usize::from(order[0]) >= n
+        || (pawns_on_both && (usize::from(order[1]) >= n || order[0] == order[1]))
+    {
+        return Err(SyzygyError::new("group order nibbles are inconsistent"));
+    }
     let mut next = if pawns_on_both { 2 } else { 1 };
     let mut free_squares = 64usize
         .saturating_sub(usize::from(data.group_len[0]))
@@ -551,9 +714,6 @@ fn set_groups(
             .checked_mul(factor)
             .ok_or_else(|| SyzygyError::new("group multiplier overflows"))?;
         k += 1;
-        if k > 16 {
-            return Err(SyzygyError::new("group order nibbles are inconsistent"));
-        }
     }
     data.group_idx[n] = idx;
     Ok(())
@@ -561,9 +721,9 @@ fn set_groups(
 
 /// Used for parsing one stream's compression header.
 ///
-/// Fills the Huffman shape, pairing tree, and expansion counts, and
-/// reserves exact capacities for the sparse index and block lengths that
-/// the caller reads afterwards.
+/// Fills the Huffman shape, pairing tree, and expansion counts. Sparse-index
+/// and block-length counts are returned for the caller's later region reads;
+/// this stage does not allocate those regions.
 ///
 /// # Arguments
 ///
@@ -612,8 +772,9 @@ fn read_sizes(
     let padding = reader.u8()?;
     data.blocks_num = reader.u32_le()?;
     let block_length_count = usize::try_from(data.blocks_num)
-        .map_err(|_| SyzygyError::new("block count exceeds address space"))?
-        + usize::from(padding);
+        .ok()
+        .and_then(|count| count.checked_add(usize::from(padding)))
+        .ok_or_else(|| SyzygyError::new("block count exceeds address space"))?;
 
     data.max_sym_len = reader.u8()?;
     data.min_sym_len = reader.u8()?;
@@ -627,7 +788,7 @@ fn read_sizes(
     let raw_lowest = reader.bytes(length_count * 2)?;
     data.lowest_sym = raw_lowest
         .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes(pair.try_into().expect("two bytes")))
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
         .collect();
     data.base64 = build_base64(&data.lowest_sym, data.min_sym_len)?;
 

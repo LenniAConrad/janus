@@ -2,17 +2,25 @@
 //!
 //! One move updates the mailbox, piece bitboards, color occupancies, cached king
 //! squares, castling permissions, en-passant metadata, clocks, and side to move
-//! as a single invariant. Public validation is completed before mutation; the
+//! as a single invariant. Fallible validation is completed before mutation; the
 //! returned typed undo record owns exactly the state needed for LIFO reversal.
+//! Movement geometry and king safety belong to the generator or caller. This
+//! module changes no history stack or evaluator cache and authenticates no undo
+//! record; exact rollback requires the matching pair on its immediate child.
 
-use super::{CastleUndo, NullUndo, Position, Undo};
+use super::{
+    CastleUndo, CastlingRight, CastlingRights, NullUndo, Position, Undo, CHECKERS_UNKNOWN,
+};
 use crate::{Color, CoreError, Move, Piece, PieceKind, Square};
 
 /// Used for applying one legal or pseudo-legal move through the shared
 /// transition path.
 ///
-/// All validation (side to move, promotion metadata, castling preconditions,
-/// and capture targets) is completed before any board mutation. The update
+/// Every fallible check (side to move, promotion metadata, recognized-castle
+/// endpoints, and capture targets) is completed before any board mutation.
+/// An `Err` therefore preserves all fields. These checks do not prove movement
+/// geometry, clear travel paths, castling transit safety, or king safety; the
+/// caller must supply a move generated for this position. The update
 /// then strips castling rights via [`castling_keep_mask`], moves the pieces
 /// through the mailbox/bitboard accessors, recomputes the en-passant target,
 /// updates both clocks, and flips the side to move as one invariant.
@@ -38,6 +46,9 @@ use crate::{Color, CoreError, Move, Piece, PieceKind, Square};
 ///
 /// Panics only if a square validated as occupied is unexpectedly empty while
 /// pieces are removed, which would indicate a violated internal invariant.
+// Not an error path: the board was already mutated when these run, so
+// returning `Err` would leave a half-applied move behind a "failed" result.
+#[allow(clippy::expect_used)] // Invariant: a validated square is occupied.
 pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreError> {
     let from = mv.from();
     let encoded_to = mv.to();
@@ -73,17 +84,22 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
     };
 
     let undo = Undo {
+        checkers: position.checkers,
+        structure_keys: position.structure_keys,
         moved: moving,
         captured,
         castle,
         castling_rights: position.castling_rights,
         en_passant: position.en_passant,
+        double_push_history: position.double_push_history,
         halfmove_clock: position.halfmove_clock,
         fullmove_number: position.fullmove_number,
     };
 
     if position.castling_rights.bits() != 0 {
-        position.castling_rights.0 &= castling_keep_mask(position, from, encoded_to);
+        position
+            .castling_rights
+            .retain(castling_keep_mask(position, from, encoded_to));
     }
     position
         .take(from)
@@ -102,7 +118,27 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
     let placed = Piece::new(moving.color, mv.promotion().unwrap_or(moving.kind));
     position.put(placed, actual_to);
 
-    position.en_passant = position.next_en_passant(moving, from, actual_to);
+    // Each changed bitboard contributes once, with both ends of a relocation
+    // folded together. Castling can leave either piece on its original square.
+    if placed == moving {
+        position.update_structure_key(moving, from.bit() ^ actual_to.bit());
+    } else {
+        position.update_structure_key(moving, from.bit());
+        position.update_structure_key(placed, actual_to.bit());
+    }
+    if let Some((piece, square)) = captured {
+        position.update_structure_key(piece, square.bit());
+    }
+    if let Some(record) = castle {
+        position.update_structure_key(record.rook, record.rook_from.bit() ^ record.rook_to.bit());
+    }
+
+    position.double_push_history = position.double_push_hint(moving, from, actual_to);
+    position.en_passant = super::movegen::legal_en_passant(
+        position,
+        moving.color.opposite(),
+        position.double_push_history,
+    );
     if moving.kind == PieceKind::Pawn || captured.is_some() {
         position.halfmove_clock = 0;
     } else {
@@ -112,6 +148,7 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
         position.fullmove_number = position.fullmove_number.saturating_add(1);
     }
     position.side_to_move = position.side_to_move.opposite();
+    position.checkers = CHECKERS_UNKNOWN;
     Ok(undo)
 }
 
@@ -120,7 +157,10 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
 /// Restores the side to move, castling rights, en-passant target, and both
 /// clocks from the undo record, then returns the moved piece (undoing any
 /// promotion) plus any captured piece or castling rook to their original
-/// squares.
+/// squares. Reversing the piece operations restores the piece and pawn
+/// hashes. The mixed structure keys are restored from the undo record.
+/// Every later real or null transition must already have been undone.
+/// Mismatched records can corrupt state without triggering an assertion.
 ///
 /// # Arguments
 ///
@@ -132,10 +172,14 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
 ///
 /// Panics if a square recorded by the undo pair is unexpectedly empty, which
 /// would indicate the LIFO move/undo discipline was violated.
+// Not an error path: `unmake_move` has no result, and continuing after a
+// broken LIFO discipline would corrupt the board silently.
+#[allow(clippy::expect_used)] // Invariant: the undo pair names occupied squares.
 pub(super) fn unmake_move(position: &mut Position, mv: Move, undo: Undo) {
     position.side_to_move = position.side_to_move.opposite();
     position.castling_rights = undo.castling_rights;
     position.en_passant = undo.en_passant;
+    position.double_push_history = undo.double_push_history;
     position.halfmove_clock = undo.halfmove_clock;
     position.fullmove_number = undo.fullmove_number;
     if let Some(castle) = undo.castle {
@@ -156,6 +200,8 @@ pub(super) fn unmake_move(position: &mut Position, mv: Move, undo: Undo) {
             position.put(piece, square);
         }
     }
+    position.checkers = undo.checkers;
+    position.structure_keys = undo.structure_keys;
 }
 
 /// Used for applying a reversible search-only null move after the normal
@@ -176,19 +222,24 @@ pub(super) fn unmake_move(position: &mut Position, mv: Move, undo: Undo) {
 /// # Errors
 ///
 /// Returns a [`CoreError`] when the side to move is in check, where a null
-/// move is illegal.
+/// move is illegal. The error leaves the entire position unchanged. Repetition
+/// boundaries and all other pruning eligibility checks belong to search.
 pub(super) fn make_null(position: &mut Position) -> Result<NullUndo, CoreError> {
     if position.in_check(position.side_to_move) {
         return Err(CoreError::new("cannot make a null move while in check"));
     }
     let undo = NullUndo {
+        checkers: position.checkers,
         side_to_move: position.side_to_move,
         en_passant: position.en_passant,
+        double_push_history: position.double_push_history,
         halfmove_clock: position.halfmove_clock,
         fullmove_number: position.fullmove_number,
     };
     position.en_passant = None;
+    position.double_push_history = None;
     position.side_to_move = position.side_to_move.opposite();
+    position.checkers = CHECKERS_UNKNOWN;
     Ok(undo)
 }
 
@@ -196,6 +247,8 @@ pub(super) fn make_null(position: &mut Position) -> Result<NullUndo, CoreError> 
 ///
 /// Writes the recorded side to move, en-passant target, and clocks straight
 /// back onto the position; no piece state was changed by the null move.
+/// Caller-owned repetition boundaries are restored separately. This method
+/// cannot detect an intervening real move that the caller forgot to unmake.
 ///
 /// # Arguments
 ///
@@ -203,7 +256,9 @@ pub(super) fn make_null(position: &mut Position) -> Result<NullUndo, CoreError> 
 /// * `undo` - undo record returned by the matching [`make_null`] call
 pub(super) fn unmake_null(position: &mut Position, undo: NullUndo) {
     position.side_to_move = undo.side_to_move;
+    position.checkers = undo.checkers;
     position.en_passant = undo.en_passant;
+    position.double_push_history = undo.double_push_history;
     position.halfmove_clock = undo.halfmove_clock;
     position.fullmove_number = undo.fullmove_number;
 }
@@ -286,10 +341,11 @@ fn validate_capture(
 /// Used for resolving and validating castling rook/target metadata before
 /// mutation.
 ///
-/// Right values `1` and `4` select the kingside king/rook targets; the other
-/// rights castle queenside. The rook bound to the right must be a friendly
+/// The permission selects the king and rook targets. The bound rook must be a friendly
 /// rook on its recorded square, and both final squares must be empty unless
 /// they coincide with the king's or rook's current square.
+/// Complete path clearance and attacks are checked by move generation, not
+/// here; accepting these endpoints does not establish a legal castle.
 ///
 /// # Arguments
 ///
@@ -313,12 +369,12 @@ fn prepare_castle(
     position: &Position,
     moving: Piece,
     king_from: Square,
-    right: Option<u8>,
+    right: Option<CastlingRight>,
 ) -> Result<Option<CastleUndo>, CoreError> {
     let Some(right) = right else {
         return Ok(None);
     };
-    let kingside = matches!(right, 1 | 4);
+    let kingside = right.is_kingside();
     let rook_from = position
         .castling_rook(right)
         .ok_or_else(|| CoreError::new("castling right has no rook"))?;
@@ -364,8 +420,7 @@ fn castling_keep_mask(position: &Position, first: Square, second: Square) -> u8 
 /// Used for computing the permissions retained after one king/rook identity
 /// square changes.
 ///
-/// A change on a king's square strips both rights of that color (bits `1 | 2`
-/// for White, `4 | 8` for Black); a change on a castling rook's square strips
+/// A change on a king's square strips both rights of that color; a change on a castling rook's square strips
 /// only the single right bound to that rook.
 ///
 /// # Arguments
@@ -377,16 +432,17 @@ fn castling_keep_mask(position: &Position, first: Square, second: Square) -> u8 
 ///
 /// Bit mask of castling rights that survive the change on `square`.
 fn castling_square_keep_mask(position: &Position, square: Square) -> u8 {
-    let mut keep = 1 | 2 | 4 | 8;
-    if position.kings[Color::White.index()] == Some(square) {
-        keep &= !(1 | 2);
+    let mut keep =
+        CastlingRights::color_mask(Color::White) | CastlingRights::color_mask(Color::Black);
+    if position.king_square(Color::White) == square {
+        keep &= !CastlingRights::color_mask(Color::White);
     }
-    if position.kings[Color::Black.index()] == Some(square) {
-        keep &= !(4 | 8);
+    if position.king_square(Color::Black) == square {
+        keep &= !CastlingRights::color_mask(Color::Black);
     }
-    for (right, mask) in [(1, !1), (2, !2), (4, !4), (8, !8)] {
+    for right in CastlingRight::ALL {
         if position.castling_rook(right) == Some(square) {
-            keep &= mask;
+            keep &= !right.bit();
         }
     }
     keep

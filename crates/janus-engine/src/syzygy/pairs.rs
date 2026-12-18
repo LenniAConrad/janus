@@ -8,19 +8,23 @@
 //! policy stays outside the decoding layer. All loops are explicitly
 //! bounded so corrupt data yields a [`SyzygyError`] rather than divergence.
 
+// Bytes from table files and the helper process are untrusted: parse errors
+// are `Err`, never a panic. Tests keep their unwraps.
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
 use super::{SyzygyError, TB_PIECES};
 
-/// Table flag: the stored side to move (DTZ tables only).
+/// Used for flagging the stored side to move (DTZ tables only).
 pub(crate) const FLAG_STM: u8 = 1;
-/// Table flag: DTZ values pass through an explicit value map.
+/// Used for flagging that DTZ values pass through an explicit value map.
 pub(crate) const FLAG_MAPPED: u8 = 2;
-/// Table flag: DTZ win values are stored in plies rather than moves.
+/// Used for flagging that DTZ win values are stored in plies rather than moves.
 pub(crate) const FLAG_WIN_PLIES: u8 = 4;
-/// Table flag: DTZ loss values are stored in plies rather than moves.
+/// Used for flagging that DTZ loss values are stored in plies rather than moves.
 pub(crate) const FLAG_LOSS_PLIES: u8 = 8;
-/// Table flag: the DTZ value map holds 16-bit entries.
+/// Used for flagging that the DTZ value map holds 16-bit entries.
 pub(crate) const FLAG_WIDE: u8 = 16;
-/// Table flag: every position of this table stores one identical value.
+/// Used for flagging that every position of this table stores one identical value.
 pub(crate) const FLAG_SINGLE_VALUE: u8 = 128;
 
 /// One three-byte Recursive Pairing tree entry.
@@ -28,7 +32,7 @@ pub(crate) const FLAG_SINGLE_VALUE: u8 = 128;
 /// Twelve bits name the left child symbol and twelve bits the right child;
 /// a right child of `0xFFF` marks a leaf whose left field stores the value.
 #[derive(Clone, Copy)]
-pub(crate) struct LrEntry(pub [u8; 3]);
+pub(crate) struct LrEntry(pub(crate) [u8; 3]);
 
 impl LrEntry {
     /// Used for extracting the left child symbol or leaf value.
@@ -36,7 +40,7 @@ impl LrEntry {
     /// # Returns
     ///
     /// The low twelve bits of the packed entry.
-    pub fn left(self) -> u16 {
+    pub(crate) fn left(self) -> u16 {
         (u16::from(self.0[1] & 0x0F) << 8) | u16::from(self.0[0])
     }
 
@@ -45,8 +49,25 @@ impl LrEntry {
     /// # Returns
     ///
     /// The high twelve bits of the packed entry; `0xFFF` marks a leaf.
-    pub fn right(self) -> u16 {
+    pub(crate) fn right(self) -> u16 {
         (u16::from(self.0[2]) << 4) | u16::from(self.0[1] >> 4)
+    }
+}
+
+/// Validated file region of fixed-width entries.
+#[derive(Default)]
+pub(super) struct IndexRegion {
+    pub(super) start: u64,
+    pub(super) count: usize,
+}
+
+impl IndexRegion {
+    /// Returns the file offset only for a complete entry inside the region.
+    fn offset<const WIDTH: usize>(&self, index: usize) -> Option<u64> {
+        if index >= self.count {
+            return None;
+        }
+        self.start.checked_add(index.checked_mul(WIDTH)? as u64)
     }
 }
 
@@ -56,80 +77,56 @@ impl LrEntry {
 /// Huffman shape (`base64`, `lowest_sym`, symbol lengths), the Recursive
 /// Pairing tree, the sparse block index, and the piece grouping used by the
 /// position encoder. Populated once at table load and immutable afterwards.
+/// The default is an unpopulated record with empty vectors and zeroed
+/// scalars and arrays; header parsing must populate it before probing.
+#[derive(Default)]
 pub(crate) struct PairsData {
     /// Used for storing the sub-table flag byte (`FLAG_*`).
-    pub flags: u8,
+    pub(crate) flags: u8,
     /// Used for storing the shortest Huffman code length in bits; for
     /// single-value tables this field stores the value itself.
-    pub min_sym_len: u8,
+    pub(crate) min_sym_len: u8,
     /// Used for storing the longest Huffman code length in bits.
-    pub max_sym_len: u8,
+    pub(crate) max_sym_len: u8,
     /// Used for counting the compressed blocks of this sub-table.
-    pub blocks_num: u32,
+    pub(crate) blocks_num: u32,
     /// Used for sizing each compressed block in bytes.
-    pub block_size: usize,
+    pub(crate) block_size: usize,
     /// Used for spacing the sparse index: one entry per `span` values.
-    pub span: u64,
+    pub(crate) span: u64,
     /// Used for jumping near a value index: `(block, offset)` pairs.
-    pub sparse_index: Vec<(u32, u16)>,
+    pub(super) sparse_index: IndexRegion,
     /// Used for storing the number of values (minus one) in each block.
-    pub block_length: Vec<u16>,
+    pub(super) block_length: IndexRegion,
     /// Used for storing the 64-bit padded lowest code of each length.
-    pub base64: Vec<u64>,
+    pub(crate) base64: Vec<u64>,
     /// Used for storing the lowest symbol of each code length.
-    pub lowest_sym: Vec<u16>,
+    pub(crate) lowest_sym: Vec<u16>,
     /// Used for storing the number of values (minus one) each symbol
     /// expands to.
-    pub symlen: Vec<u8>,
+    pub(crate) symlen: Vec<u8>,
     /// Used for storing the Recursive Pairing expansion tree.
-    pub btree: Vec<LrEntry>,
+    pub(crate) btree: Vec<LrEntry>,
     /// Used for storing the table's piece sequence in on-disk nibble
     /// encoding (type in bits `0..3`, color in bit `3`).
-    pub pieces: [u8; TB_PIECES],
+    pub(crate) pieces: [u8; TB_PIECES],
     /// Used for storing each encoding group's index multiplier.
-    pub group_idx: [u64; TB_PIECES + 1],
+    pub(crate) group_idx: [u64; TB_PIECES + 1],
     /// Used for storing each encoding group's piece count, zero terminated.
-    pub group_len: [u8; TB_PIECES + 1],
+    pub(crate) group_len: [u8; TB_PIECES + 1],
     /// Used for locating the four per-outcome DTZ map sequences.
-    pub map_idx: [u16; 4],
+    pub(crate) map_idx: [u16; 4],
     /// Used for locating the first compressed block in the file.
-    pub data_offset: u64,
+    pub(crate) data_offset: u64,
 }
 
 impl PairsData {
-    /// Used for creating an all-zero record before header parsing fills it.
-    ///
-    /// # Returns
-    ///
-    /// A record whose vectors are empty and whose scalars are zero.
-    pub fn empty() -> Self {
-        Self {
-            flags: 0,
-            min_sym_len: 0,
-            max_sym_len: 0,
-            blocks_num: 0,
-            block_size: 0,
-            span: 0,
-            sparse_index: Vec::new(),
-            block_length: Vec::new(),
-            base64: Vec::new(),
-            lowest_sym: Vec::new(),
-            symlen: Vec::new(),
-            btree: Vec::new(),
-            pieces: [0; TB_PIECES],
-            group_idx: [0; TB_PIECES + 1],
-            group_len: [0; TB_PIECES + 1],
-            map_idx: [0; 4],
-            data_offset: 0,
-        }
-    }
-
     /// Used for testing whether every position stores one identical value.
     ///
     /// # Returns
     ///
     /// `true` when the single-value flag is set.
-    pub fn is_single_value(&self) -> bool {
+    pub(crate) fn is_single_value(&self) -> bool {
         self.flags & FLAG_SINGLE_VALUE != 0
     }
 
@@ -141,6 +138,7 @@ impl PairsData {
     /// # Arguments
     ///
     /// * `idx` - position index produced by the position encoder
+    /// * `read` - bounded reader for sparse-index and block-length entries
     ///
     /// # Returns
     ///
@@ -150,16 +148,17 @@ impl PairsData {
     ///
     /// Returns [`SyzygyError`] when the sparse index or block lengths are
     /// inconsistent with the requested index.
-    pub fn locate(&self, idx: u64) -> Result<(u32, u32), SyzygyError> {
+    pub(super) fn locate(
+        &self,
+        idx: u64,
+        mut read: impl FnMut(u64, &mut [u8]) -> Result<(), SyzygyError>,
+    ) -> Result<(u32, u32), SyzygyError> {
         if self.span == 0 {
             return Err(SyzygyError::new("zero span in pairs data"));
         }
         let sparse = usize::try_from(idx / self.span)
             .map_err(|_| SyzygyError::new("sparse index exceeds address space"))?;
-        let &(block, offset) = self
-            .sparse_index
-            .get(sparse)
-            .ok_or_else(|| SyzygyError::new("sparse index out of range"))?;
+        let (block, offset) = self.sparse_entry(sparse, &mut read)?;
         let mut block = i64::from(block);
         // Signed distance from the sparse entry's reference value index.
         let in_span = i64::try_from(idx % self.span)
@@ -174,10 +173,10 @@ impl PairsData {
         loop {
             if offset < 0 {
                 block -= 1;
-                let length = self.block_value_count(block)?;
+                let length = self.block_value_count(block, &mut read)?;
                 offset += length;
             } else {
-                let length = self.block_value_count(block)?;
+                let length = self.block_value_count(block, &mut read)?;
                 if offset >= length {
                     offset -= length;
                     block += 1;
@@ -193,27 +192,48 @@ impl PairsData {
         Ok((block, offset))
     }
 
-    /// Used for reading the value count of one block during location.
-    ///
-    /// # Arguments
-    ///
-    /// * `block` - candidate block number from the sparse-index walk
-    ///
-    /// # Returns
-    ///
-    /// The number of values stored in the block (`block_length + 1`).
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SyzygyError`] when the block number leaves the table.
-    fn block_value_count(&self, block: i64) -> Result<i64, SyzygyError> {
+    /// Reads the nearest block and offset entry from its six on-disk bytes.
+    pub(super) fn sparse_entry(
+        &self,
+        index: usize,
+        read: impl FnOnce(u64, &mut [u8]) -> Result<(), SyzygyError>,
+    ) -> Result<(u32, u16), SyzygyError> {
+        let offset = self
+            .sparse_index
+            .offset::<6>(index)
+            .ok_or_else(|| SyzygyError::new("sparse index out of range"))?;
+        let mut bytes = [0; 6];
+        read(offset, &mut bytes)?;
+        let [block_lo, block_mid_lo, block_mid_hi, block_hi, offset_lo, offset_hi] = bytes;
+        Ok((
+            u32::from_le_bytes([block_lo, block_mid_lo, block_mid_hi, block_hi]),
+            u16::from_le_bytes([offset_lo, offset_hi]),
+        ))
+    }
+
+    /// Reads the stored value count minus one for a compressed or padding block.
+    pub(super) fn block_length_at(
+        &self,
+        index: usize,
+        read: impl FnOnce(u64, &mut [u8]) -> Result<(), SyzygyError>,
+    ) -> Result<u16, SyzygyError> {
+        let offset = self
+            .block_length
+            .offset::<2>(index)
+            .ok_or_else(|| SyzygyError::new("block walk ran past the last block"))?;
+        let mut bytes = [0; 2];
+        read(offset, &mut bytes)?;
+        Ok(u16::from_le_bytes(bytes))
+    }
+
+    fn block_value_count(
+        &self,
+        block: i64,
+        read: impl FnOnce(u64, &mut [u8]) -> Result<(), SyzygyError>,
+    ) -> Result<i64, SyzygyError> {
         let index =
             usize::try_from(block).map_err(|_| SyzygyError::new("block walk went below zero"))?;
-        let length = self
-            .block_length
-            .get(index)
-            .ok_or_else(|| SyzygyError::new("block walk ran past the last block"))?;
-        Ok(i64::from(*length) + 1)
+        Ok(i64::from(self.block_length_at(index, read)?) + 1)
     }
 
     /// Used for decoding the value at a given offset inside one block.
@@ -234,12 +254,12 @@ impl PairsData {
     ///
     /// # Errors
     ///
-    /// Returns [`SyzygyError`] when the stream is exhausted or inconsistent
-    /// with the declared Huffman shape.
-    pub fn decode(&self, block: &[u8], offset: u32) -> Result<u16, SyzygyError> {
+    /// Returns [`SyzygyError`] when the stream is exhausted, inconsistent
+    /// with the declared Huffman shape, or yields an unrepresentable symbol.
+    pub(crate) fn decode(&self, block: &[u8], offset: u32) -> Result<u16, SyzygyError> {
         let mut offset = i64::from(offset);
         let mut position = 0usize;
-        let mut buffer = read_be_u64(block, &mut position)?;
+        let mut buffer = u64::from_be_bytes(read_block_word(block, &mut position)?);
         let mut buffer_bits = 64i32;
         let min_len = u32::from(self.min_sym_len);
 
@@ -259,14 +279,21 @@ impl PairsData {
                 .and_then(|value| value.checked_sub(min_len))
                 .filter(|value| *value < 64 && len < self.base64.len())
                 .ok_or_else(|| SyzygyError::new("symbol length exceeds Huffman table"))?;
+            let consumed = i32::try_from(len).map_err(|_| SyzygyError::new("length overflow"))?
+                + i32::from(self.min_sym_len);
+            if consumed > buffer_bits {
+                return Err(SyzygyError::new("block stream exhausted"));
+            }
             symbol = u16::try_from((buffer.wrapping_sub(self.base64[len])) >> shift)
                 .map_err(|_| SyzygyError::new("decoded symbol exceeds 16 bits"))?;
-            symbol = symbol.wrapping_add(
-                *self
-                    .lowest_sym
-                    .get(len)
-                    .ok_or_else(|| SyzygyError::new("lowest-symbol table too short"))?,
-            );
+            symbol = symbol
+                .checked_add(
+                    *self
+                        .lowest_sym
+                        .get(len)
+                        .ok_or_else(|| SyzygyError::new("lowest-symbol table too short"))?,
+                )
+                .ok_or_else(|| SyzygyError::new("decoded symbol exceeds 16 bits"))?;
             let expansion = i64::from(
                 *self
                     .symlen
@@ -278,15 +305,17 @@ impl PairsData {
                 break;
             }
             offset -= expansion;
-            let consumed = i32::try_from(len).expect("length bounded by Huffman table")
-                + i32::from(self.min_sym_len);
             buffer <<= consumed;
             buffer_bits -= consumed;
-            if buffer_bits <= 32 {
+            // The last word may still contain the requested symbol. Refilling
+            // beyond the block rejects valid tail values; the bit-count check
+            // above separately refuses a symbol whose bits are unavailable.
+            if buffer_bits <= 32 && position < block.len() {
                 buffer_bits += 32;
-                let refill = read_be_u32(block, &mut position)?;
-                buffer |= u64::from(refill)
-                    << (64 - u32::try_from(buffer_bits).expect("bits stay positive"));
+                let refill = u32::from_be_bytes(read_block_word(block, &mut position)?);
+                let held = u32::try_from(buffer_bits)
+                    .map_err(|_| SyzygyError::new("bit buffer underflows"))?;
+                buffer |= u64::from(refill) << (64 - held);
             }
         }
         if !found {
@@ -321,52 +350,36 @@ impl PairsData {
     }
 }
 
-/// Used for reading a big-endian 64-bit word from a block stream.
+/// Used for copying one fixed-width word from a compressed block without advancing on error.
+///
+/// The decoder chooses the word width through its integer conversion. Bounds
+/// are checked against the remaining slice before advancing the byte cursor.
 ///
 /// # Arguments
 ///
 /// * `block` - raw block bytes
-/// * `position` - stream cursor, advanced by eight on success
+/// * `position` - stream cursor, advanced by `N` on success
 ///
 /// # Returns
 ///
-/// The decoded word.
+/// The next `N` bytes in on-disk order.
 ///
 /// # Errors
 ///
-/// Returns [`SyzygyError`] when fewer than eight bytes remain.
-fn read_be_u64(block: &[u8], position: &mut usize) -> Result<u64, SyzygyError> {
+/// Returns [`SyzygyError`] when the cursor is outside the block or fewer
+/// than `N` bytes remain.
+fn read_block_word<const N: usize>(
+    block: &[u8],
+    position: &mut usize,
+) -> Result<[u8; N], SyzygyError> {
     let bytes = block
-        .get(*position..*position + 8)
+        .get(*position..)
+        .and_then(|remaining| remaining.get(..N))
         .ok_or_else(|| SyzygyError::new("block stream exhausted"))?;
-    *position += 8;
-    Ok(u64::from_be_bytes(
-        bytes.try_into().expect("slice has eight bytes"),
-    ))
-}
-
-/// Used for reading a big-endian 32-bit refill word from a block stream.
-///
-/// # Arguments
-///
-/// * `block` - raw block bytes
-/// * `position` - stream cursor, advanced by four on success
-///
-/// # Returns
-///
-/// The decoded word.
-///
-/// # Errors
-///
-/// Returns [`SyzygyError`] when fewer than four bytes remain.
-fn read_be_u32(block: &[u8], position: &mut usize) -> Result<u32, SyzygyError> {
-    let bytes = block
-        .get(*position..*position + 4)
-        .ok_or_else(|| SyzygyError::new("block stream exhausted"))?;
-    *position += 4;
-    Ok(u32::from_be_bytes(
-        bytes.try_into().expect("slice has four bytes"),
-    ))
+    let mut word = [0; N];
+    word.copy_from_slice(bytes);
+    *position += N;
+    Ok(word)
 }
 
 /// Used for computing the padded canonical-code boundaries per code length.
@@ -388,7 +401,7 @@ fn read_be_u32(block: &[u8], position: &mut usize) -> Result<u32, SyzygyError> {
 /// # Errors
 ///
 /// Returns [`SyzygyError`] when the declared lengths cannot form a
-/// canonical code (boundary underflow or shift overflow).
+/// canonical code or padding would discard nonzero boundary bits.
 pub(crate) fn build_base64(lowest_sym: &[u16], min_sym_len: u8) -> Result<Vec<u64>, SyzygyError> {
     let mut base64 = vec![0u64; lowest_sym.len()];
     if base64.is_empty() {
@@ -412,6 +425,9 @@ pub(crate) fn build_base64(lowest_sym: &[u16], min_sym_len: u8) -> Result<Vec<u6
         if shift >= 64 {
             return Err(SyzygyError::new("code length underflows the pad"));
         }
+        if *boundary > (u64::MAX >> shift) {
+            return Err(SyzygyError::new("canonical code boundary exceeds 64 bits"));
+        }
         *boundary <<= shift;
     }
     Ok(base64)
@@ -419,9 +435,10 @@ pub(crate) fn build_base64(lowest_sym: &[u16], min_sym_len: u8) -> Result<Vec<u6
 
 /// Used for computing every symbol's expansion count iteratively.
 ///
-/// Walks the Recursive Pairing tree with an explicit stack instead of
-/// recursion, so hostile trees cannot overflow the call stack; cycles and
-/// out-of-range children surface as errors.
+/// Walks the Recursive Pairing graph in postorder with one reusable stack,
+/// so disconnected roots share scratch capacity and hostile trees cannot
+/// overflow the call stack. Completed symbols retain their expansion counts
+/// for shared children; cycles and out-of-range children surface as errors.
 ///
 /// # Arguments
 ///
@@ -439,20 +456,18 @@ pub(crate) fn build_symlen(btree: &[LrEntry]) -> Result<Vec<u8>, SyzygyError> {
     let count = btree.len();
     let mut symlen = vec![0u8; count];
     let mut state = vec![WalkState::Unvisited; count];
+    let mut stack = Vec::new();
 
     for root in 0..count {
         if state[root] != WalkState::Unvisited {
             continue;
         }
-        let mut stack = vec![root];
-        while let Some(&symbol) = stack.last() {
+        stack.push(root);
+        while let Some(symbol) = stack.pop() {
             match state[symbol] {
-                WalkState::Done => {
-                    stack.pop();
-                }
+                WalkState::Done => {}
                 WalkState::InProgress => {
                     // Both children resolved; combine them.
-                    stack.pop();
                     let entry = btree[symbol];
                     let left = usize::from(entry.left());
                     let right = usize::from(entry.right());
@@ -466,7 +481,6 @@ pub(crate) fn build_symlen(btree: &[LrEntry]) -> Result<Vec<u8>, SyzygyError> {
                     if entry.right() == 0x0FFF {
                         symlen[symbol] = 0;
                         state[symbol] = WalkState::Done;
-                        stack.pop();
                         continue;
                     }
                     let left = usize::from(entry.left());
@@ -475,6 +489,7 @@ pub(crate) fn build_symlen(btree: &[LrEntry]) -> Result<Vec<u8>, SyzygyError> {
                         return Err(SyzygyError::new("pairing tree child out of range"));
                     }
                     state[symbol] = WalkState::InProgress;
+                    stack.push(symbol);
                     for child in [left, right] {
                         match state[child] {
                             WalkState::Unvisited => stack.push(child),
