@@ -20,6 +20,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # Use Stockfish’s pinned network from GitHub on hosted runners. The fetcher
+  # checks the size on download and verifies SHA-256 even on cache hits.
+  JANUS_NETWORK_BASE_URL: https://github.com/official-stockfish/networks/raw/156a8da79636dd62b7c226b39f774d9fab3b221f
   # Intel's Software Development Emulator, for the jobs that need a CPU no
   # runner has; pinned by version and SHA-256.
   SDE_VERSION: 10.13.1-2026-07-28
@@ -292,6 +295,7 @@ jobs:
           key: nnue-fcf986aea78a22de420ec0f0d1f4cf5b2b8497896aa678ff1e1bee5922fab113
       - name: Fetch and verify the network the check plays with
         shell: bash
+        timeout-minutes: 5
         run: bash scripts/fetch_network.sh nn-fcf986aea78a.nnue "${RUNNER_TEMP}/networks"
       - name: Every answer inside its clock
         shell: bash
@@ -363,6 +367,7 @@ jobs:
           key: nnue-fcf986aea78a22de420ec0f0d1f4cf5b2b8497896aa678ff1e1bee5922fab113
       - name: Fetch and verify the network the checks play with
         shell: bash
+        timeout-minutes: 5
         run: bash scripts/fetch_network.sh nn-fcf986aea78a.nnue "${RUNNER_TEMP}/networks"
       - name: Handshake, options, bench signature and end of input
         shell: bash
@@ -416,7 +421,7 @@ jobs:
           - {tier: avx2, sde_cpu: hsw}
           - {tier: avx512-novnni, sde_cpu: skx}
           - {tier: avx512, sde_cpu: clx}
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # Same SDE environment as the CPU floor job.
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -445,6 +450,7 @@ jobs:
           key: nnue-fcf986aea78a22de420ec0f0d1f4cf5b2b8497896aa678ff1e1bee5922fab113
       - name: Fetch and verify the network the comparison searches with
         shell: bash
+        timeout-minutes: 5
         run: bash scripts/fetch_network.sh nn-fcf986aea78a.nnue "${RUNNER_TEMP}/networks"
       - name: The tier passes kernel tests and searches exactly like scalar
         shell: bash
@@ -505,7 +511,9 @@ jobs:
     # `cargo install --path` produces is held to the same floor, so the
     # README's install command is shown to keep the checked-in flags.
     name: CPU floor (portable on Nehalem, avx2 on Haswell)
-    runs-on: ubuntu-latest
+    # Keep the loader and libc used under Nehalem emulation on Noble.
+    # The native Linux jobs continue to exercise ubuntu-latest.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0

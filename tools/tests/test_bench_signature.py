@@ -165,6 +165,17 @@ class CheckTest(unittest.TestCase):
         self.assertIn("FAILED", printed)
         self.assertIn("observed: signature 9999456789abcdef", printed)
 
+    def test_process_failure_reports_diagnostics_even_after_a_valid_signature(self) -> None:
+        failed = bench_signature.subprocess.CompletedProcess(
+            ["janus"], 17, f"info string bench {ROW}\n", "emulator failed"
+        )
+        with mock.patch.object(bench_signature.subprocess, "run", return_value=failed):
+            status, printed, _ = self.run_with([])
+        self.assertEqual(status, 1)
+        self.assertIn("process exit 17", printed)
+        self.assertIn("emulator failed", printed)
+        self.assertNotIn("search answers", printed)
+
     def test_no_signature_line_fails(self) -> None:
         status, printed, _ = self.run_with(["info string bench timing elapsed_ms 5"])
         self.assertEqual(status, 1)

@@ -30,8 +30,8 @@ Usage::
         --key classical --key depth
 
 Exit status: 0 when every key matched, 1 when one did not, had no row or no
-report line of its kind, or did not finish within `BENCH_TIMEOUT_SECONDS` (the
-message says which), 2 for a usage error.
+report line of its kind, exited unsuccessfully, or did not finish within
+`BENCH_TIMEOUT_SECONDS` (the message says which), 2 for a usage error.
 """
 
 from __future__ import annotations
@@ -225,6 +225,13 @@ def check(binary: pathlib.Path, key: str, network: pathlib.Path | None,
     except subprocess.TimeoutExpired:
         print(f"bench fingerprint {key}: FAILED (the bench did not finish within "
               f"{BENCH_TIMEOUT_SECONDS} s; no fingerprint was read)", file=sys.stderr)
+        return False
+    if result.returncode:
+        print(f"bench fingerprint {key}: FAILED (process exit {result.returncode})",
+              file=sys.stderr)
+        for stream in (result.stdout, result.stderr):
+            if stream.strip():
+                print(stream.strip()[-2000:], file=sys.stderr)
         return False
     kind = ROW_KINDS[key]
     observed = observed_rows(result.stdout, kind)

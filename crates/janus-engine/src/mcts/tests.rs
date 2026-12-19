@@ -1714,32 +1714,22 @@ fn zero_budget_returns_a_deterministic_legal_fallback() {
 /// One cold prediction must age out instead of reserving time forever.
 #[test]
 fn audit06_cold_first_simulation_does_not_end_the_search_early() {
-    struct ColdFirst {
-        cold: bool,
+    // Replay a 50 ms first evaluation and 1 ms steady-state evaluations.
+    // Scheduler delays in a real sleep can consume the whole search budget.
+    let mut costs = SimulationCosts::default();
+    let mut remaining = Duration::from_millis(200);
+    let mut completed = 0;
+    while next_simulation_fits(|| Some(remaining), completed, costs.recent_maximum()) {
+        let cost = Duration::from_millis(if completed == 0 { 50 } else { 1 });
+        remaining -= cost;
+        costs.record(cost);
+        completed += 1;
     }
-    impl Evaluator for ColdFirst {
-        fn evaluate(&mut self, _position: &Position) -> i32 {
-            if self.cold {
-                self.cold = false;
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            0
-        }
-        fn allows_mcts_quiescence(&self) -> bool {
-            false
-        }
-    }
-    let started = Instant::now();
-    let result = Mcts::new(ColdFirst { cold: true }).search_with_limits(
-        &Position::start(),
-        MctsLimits::simulations(u64::MAX).with_time(Duration::from_millis(200)),
-    );
-    let elapsed = started.elapsed();
-    assert!(result.simulations > 16, "{result:?}");
-    assert!(
-        elapsed >= Duration::from_millis(175),
-        "cold cost retained for too long: {elapsed:?}"
-    );
+
+    // The steady-state reserve is 2.125 ms. A stale cold cost would stop
+    // the search with 57 ms still available.
+    assert_eq!(completed, 149);
+    assert_eq!(remaining, Duration::from_millis(2));
 }
 
 /// The cold cost remains protective for eight completions, then expires;
