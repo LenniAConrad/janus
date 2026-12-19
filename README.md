@@ -5,36 +5,88 @@
 <h1 align="center">Janus</h1>
 
 <p align="center">
-  <strong>A Rust chess engine with built-in Classical evaluation. No weights to download.</strong>
+  <strong>A UCI chess engine written in Rust for Windows, Linux and macOS.</strong>
 </p>
 
 <p align="center">
   <a href="#download">Download</a> ·
   <a href="#see-janus-choose-a-move">Try a search</a> ·
+  <a href="#playing-strength">Playing strength</a> ·
   <a href="docs/USER_GUIDE.md">User guide</a>
 </p>
 
-Use Janus to play or analyse in a UCI chess GUI. In a fresh engine session,
-a one-thread Classical search to a fixed depth or node limit is reproducible
-with the same build, options, position and move history.
-See [reproducibility](docs/USER_GUIDE.md#reproducibility).
+Play against Janus in a chess GUI or use it to analyse a position from the
+terminal. **Classical evaluation works out of the box.** You can also load a
+[compatible neural network](docs/NETWORKS.md).
 
-Janus builds with zero third-party Rust dependencies and can also load
-[compatible NNUE networks](docs/NETWORKS.md).
+Janus supports standard chess and Chess960, analysis of multiple lines with
+MultiPV, pondering and Syzygy endgame tablebases. Its four Rust crates build
+without third-party Rust dependencies.
 
 ## Install and run
 
 ### Download
 
-Open **Assets** on the release page and extract the archive for your system.
-If your platform is missing, use the source installer below.
-[Latest release](https://github.com/LenniAConrad/janus/releases/latest) ·
-[Archive names and checksums](docs/USER_GUIDE.md#download)
+1. Open the [latest release](https://github.com/LenniAConrad/janus/releases/latest)
+   and find your system under **Assets**. If your platform is missing,
+   [build from source](#build-from-source).
+2. On Apple silicon, choose `macos-aarch64`. On x86-64 with POPCNT, start with
+   `scalar` if you are unsure. Run `janus --version` to see which faster builds
+   your CPU supports.
+3. [Verify the checksum](docs/USER_GUIDE.md#download), extract the archive and
+   [add Janus to your GUI](docs/UCI_QUICKSTART.md#add-janus-to-a-gui) as a UCI
+   engine. Select `janus.exe` on Windows or `janus` on Linux and macOS.
 
-### Build from source
+### See Janus choose a move
 
-For a source build, choose **Code → Download ZIP** on GitHub, extract it,
-and run the installer for your system from the extracted source folder.
+Open a terminal in the folder containing the executable. Ask Janus to
+search the starting position.
+
+| Terminal | Command |
+| --- | --- |
+| Linux or macOS | `./janus go depth 4` |
+| Windows PowerShell | `.\janus.exe go depth 4` |
+
+With the default settings, the search ends with this line.
+
+```text
+bestmove b1c3 ponder b8c6
+```
+
+Janus moves the knight from b1 to c3 and predicts that Black will move the
+knight from b8 to c6. For a deeper search, change `4` to `12`.
+See a [full UCI session](docs/screenshots/README.md) or learn how to
+[reproduce a search](docs/USER_GUIDE.md#reproducibility).
+
+## Playing strength
+
+**Classical, no network.** Janus played 500 games against three versions
+of Stockfish at full strength. Each side had 3 seconds plus 30 milliseconds
+per move, one thread and 64 MiB of hash. Janus played both colours from
+each opening.
+
+| Opponent | Janus score | Relative Elo (95% interval) |
+| --- | ---: | ---: |
+| Stockfish 4 | 30% | −147 (−205 to −96) |
+| Stockfish 6 | 9.75% | −387 (−456 to −330) |
+| Stockfish 8 | 4.5% | −531 (−636 to −449) |
+
+Janus scored 13 wins, 34 draws and 53 losses against Stockfish 4. That
+puts it about **150 Elo below Stockfish 4** in this test. Up to six games
+ran at once, each on a separate core. These short games give a relative
+comparison only. They cannot establish a human or tournament rating.
+
+**Optional NNUE.** In an earlier 400-game test with a Stockfish network,
+Janus scored 63% against Stockfish 11 and 43% against Stockfish 12.
+That test used a different build and a longer clock. See the
+[match settings, results and uncertainty intervals](docs/USER_GUIDE.md#measured-playing-strength)
+for both experiments.
+
+## Build from source
+
+Download the source with **Code → Download ZIP**, extract it and run the
+installer from the source folder. The installer checks for build tools and
+prints the path to the finished executable.
 
 | System | Installer |
 | --- | --- |
@@ -42,57 +94,21 @@ and run the installer for your system from the extracted source folder.
 | macOS | `bash install-macos.sh` |
 | Windows | Open `install-windows.cmd` |
 
-The installers get the build tools and pinned Rust toolchain if needed.
-If you already have the toolchain and a C linker, run
-`cargo build --release --locked -p janus-uci`. The executable is in
-`target/release/` by default. See the [build guide](docs/BUILDING.md) for
-prerequisites, installer options and CPU tiers.
+With the pinned Rust toolchain and a C linker installed, you can also run
 
-Once you have the executable, [add it as a UCI engine](docs/UCI_QUICKSTART.md#add-janus-to-a-gui)
-in a GUI such as Cute Chess or En Croissant, or try it in a terminal.
-
-## See Janus choose a move
-
-Launch the executable in a terminal. From the extracted binary directory,
-run `./janus` on Linux or macOS, or `.\janus.exe` in PowerShell. With the default
-Linux or macOS source install, run `"$HOME/.local/bin/janus"`. The source
-installers print the executable's path.
-
-Enter `uci` and wait for `uciok`. Then enter these lines one at a time.
-
-```text
-setoption name Threads value 1
-setoption name Eval value Classical
-isready
+```sh
+cargo build --release --locked -p janus-uci
 ```
 
-After `readyok`, give Janus the starting position and ask it to search to
-depth four.
-
-```text
-position startpos
-go depth 4
-```
-
-In this abbreviated run from a source build, `>` marks the commands entered.
-
-```text
-> position startpos
-> go depth 4
-bestmove b1c3 ponder b8c6
-```
-
-`b1c3` moves the knight from b1 to c3. After `bestmove`, enter `quit` to exit.
-See [another terminal example](docs/screenshots/README.md) for the full
-protocol exchange from a position after `e2e4 e7e5`.
+The executable is in `target/release/` by default. See the
+[build guide](docs/BUILDING.md) for prerequisites and CPU options.
 
 ## Guides
 
-- [User guide](docs/USER_GUIDE.md) · GUI setup, engine options and troubleshooting
-- [Networks and licences](docs/NETWORKS.md) · Supported NNUE files and model terms
+- [User guide](docs/USER_GUIDE.md) · Engine options, setup and troubleshooting
 - [Architecture](docs/ARCHITECTURE.md) · Chess rules, search and evaluation
-- [Measured playing strength](docs/USER_GUIDE.md#measured-playing-strength) · Dated match results with the tested revision, network and uncertainty
-- [Build a Chess Engine](https://lenniaconrad.github.io/build-a-chess-engine/) · Companion book with a sample and interactive algorithms
+- [Testing strength](docs/STRENGTH_TESTING.md) · Paired games and Elo estimates
+- [Build a Chess Engine](https://lenniaconrad.github.io/build-a-chess-engine/) · Companion book with interactive examples
 
 ## Version
 

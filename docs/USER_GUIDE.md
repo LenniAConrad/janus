@@ -2,7 +2,7 @@
 
 [Install and run](../README.md) · [UCI quickstart](UCI_QUICKSTART.md)
 
-Janus is a UCI chess engine written in safe, dependency-free Rust. It plays
+Janus is a UCI chess engine written in Rust. It plays
 inside any UCI graphical interface or match runner, such as
 [Cute Chess](https://github.com/cutechess/cutechess),
 [En Croissant](https://encroissant.org),
@@ -44,9 +44,54 @@ sources Janus learned from.
 
 ## Measured playing strength
 
-**Classical** runs without a network and has no measured rating against
-rated opponents yet. The results below used **UpstreamNNUE** with a
-third-party Stockfish network.
+### Classical without a network
+
+On 19 December 2026, the Linux x86-64 scalar build of
+[`7dd598c7`](https://github.com/LenniAConrad/janus/commit/7dd598c7fc08a9d85aadae6d009d13b4cdc73fb8)
+played 500 games with `Search=AlphaBeta` and `Eval=Classical`. Each engine
+had 3 seconds plus 0.03 seconds per move, one thread, 64 MiB of hash
+and pondering off. Stockfish played at skill level 20.
+
+| Opponent | Janus W/D/L | Score | Relative Elo (95% interval) |
+| --- | ---: | ---: | ---: |
+| Stockfish 4 | 13/34/53 | 30% | −147 (−205 to −96) |
+| Stockfish 6 | 6/27/167 | 9.75% | −387 (−456 to −330) |
+| Stockfish 8 | 0/18/182 | 4.5% | −531 (−636 to −449) |
+
+Each row compares Janus with that opponent at this time control. The
+score is wins plus half the draws, divided by games. For a score fraction
+`s`, the Elo difference is `400 × log10(s / (1 − s))`. The experiment
+does not establish an absolute, FIDE or CCRL rating.
+
+Cute Chess CLI 1.5.1 ran the matches. Janus played both colours from
+the first 100 openings of
+Stockfish's [8moves_v3 book](https://github.com/official-stockfish/books/blob/65815ccdbc7727cd4f6aee252ba8f67fb740e92f/8moves_v3.pgn.zip)
+against Stockfish 6 and 8. Against Stockfish 4 it played the first 50.
+Both engines restarted before each game. Janus and Stockfish 6 and 8
+used 10 ms move overhead. Stockfish 4 used its own time management.
+The runner allowed no extra time. All 500 games finished without time
+forfeits, crashes or illegal moves.
+
+The table below counts how often Janus earned each total across the
+two games from one opening. Each row sums to the number of openings.
+
+| Opponent | 0 | ½ | 1 | 1½ | 2 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Stockfish 4 | 12 | 21 | 13 | 3 | 1 |
+| Stockfish 6 | 69 | 23 | 8 | 0 | 0 |
+| Stockfish 8 | 85 | 12 | 3 | 0 | 0 |
+
+The 95% intervals use 20,000 bootstrap samples of whole opening pairs
+per opponent (seed `20261219`). This was a short comparison with up to
+six simultaneous games on separate physical cores of an i9-11900K.
+The intervals capture variation across openings. They exclude the effects
+of machine load and time control. The project uses a separate
+[one-game-at-a-time test](STRENGTH_TESTING.md) to judge engine changes.
+
+### Earlier test with an optional network
+
+This experiment used a different build, evaluator and time control.
+The difference between the two tables cannot be attributed to the network alone.
 
 On **2026-10-30**, development revision
 `54f5f18baef1ddd52e37d4c9b7cba675bc6981cd` played a predeclared 400-game
@@ -72,9 +117,8 @@ actual options and evaluator/network probes were checked. Pair-bootstrap
 intervals use 20,000 resamples, seed 20261030, separately per opponent.
 The i9-11900K host had intermittent SMT sibling contention (5.47% overall,
 12.15% during SF11); intervals do not include scheduling/systematic error.
-The measured bracket is SF11 HCE to SF12 NNUE under these conditions, not
-a human/FIDE/CCRL rating, a gain over September, or evidence about Classical
-or other time controls. Measurement ID: `DIAG-20261030-1294`.
+The tested network build scored above 50% against SF11 HCE and below 50%
+against SF12 NNUE. The measurement ID is `DIAG-20261030-1294`.
 See [testing strength](STRENGTH_TESTING.md) and [network provenance](NETWORKS.md).
 
 ## Quick start
