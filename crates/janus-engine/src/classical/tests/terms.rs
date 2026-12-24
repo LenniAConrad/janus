@@ -4,7 +4,76 @@ use super::*;
 use crate::classical::geometry::board_square;
 
 #[test]
-fn windowed_exact_scores_match_full_evaluation_along_legal_walks() {
+fn shared_scan_matches_mailbox_material_and_placement() {
+    // Include blocked home pieces, promotion captures in both directions,
+    // multiple queens, an empty mobility scan and Chess960 castling.
+    for fen in [
+        "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+        "1r5k/P7/8/8/8/8/8/4K3 w - - 0 1",
+        "4k3/8/8/8/8/8/p7/1R5K b - - 0 1",
+        "6k1/8/6p1/2Q1QQ2/8/1n6/6P1/6K1 b - - 0 1",
+        "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+        "4k3/8/8/8/8/8/8/R1K4R w HA - 0 1",
+    ] {
+        let mut position = Position::from_fen(fen).unwrap();
+        let check = |board: &Position| {
+            let mut material = 0;
+            let mut placement = 0;
+            let phase = game_phase(board);
+            for index in 0..64 {
+                let square = board_square(index);
+                if let Some(piece) = board.piece_at(square) {
+                    let sign = color_sign(piece.color);
+                    material += sign * MATERIAL[piece.kind.index()];
+                    placement += sign * tapered_piece_square(piece, square, phase);
+                }
+            }
+            let score = Classical::breakdown(board);
+            assert_eq!(score.material, material, "{}", board.to_fen());
+            assert_eq!(score.piece_square, placement, "{}", board.to_fen());
+        };
+        check(&position);
+        for mv in position.legal_moves() {
+            let undo = position.make_move(mv).unwrap();
+            check(&position);
+            position.unmake_move(mv, undo);
+        }
+    }
+}
+
+#[test]
+fn placement_visits_each_mobile_piece_once_in_both_attack_modes() {
+    let position =
+        Position::from_fen("r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1")
+            .unwrap();
+    for rich in [false, true] {
+        let mut seen = 0_u64;
+        let maps = AttackMaps::build_with::<false, _, _>(
+            &position,
+            rich,
+            &Release,
+            &mut NoTrace,
+            |piece, square, _| {
+                assert_eq!(position.piece_at(square), Some(piece));
+                assert_eq!(seen & square.bit(), 0);
+                seen |= square.bit();
+            },
+        );
+        let mut expected = position.occupancy();
+        for color in [Color::White, Color::Black] {
+            expected &= !position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
+            expected &= !position.king_square(color).bit();
+        }
+        assert_eq!(seen, expected);
+        assert_eq!(
+            maps,
+            AttackMaps::build_with_mobility::<false>(&position, rich)
+        );
+    }
+}
+
+#[test]
+fn search_scores_match_full_evaluation_along_legal_walks() {
     let roots = [
         "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
         "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
@@ -20,23 +89,14 @@ fn windowed_exact_scores_match_full_evaluation_along_legal_walks() {
         let mut position = Position::from_fen(fen).unwrap();
         for ply in 0..64 {
             let full = Classical::evaluate_position(&position);
-            for (alpha, beta) in [
-                (-INFINITY, INFINITY),
-                (full - 1, full + 1),
-                (full, full + 1),
-                (full - 1, full),
-                (-2_001, -2_000),
-                (2_000, 2_001),
-                (i32::MIN, i32::MAX),
-            ] {
-                assert_eq!(
-                    Classical.evaluate_windowed(&position, alpha, beta),
-                    (full, true),
-                    "{} [{alpha}, {beta}]",
-                    position.to_fen()
-                );
-                exact_count += 1;
-            }
+            assert_eq!(Classical.evaluate(&position), full, "{}", position.to_fen());
+            assert_eq!(
+                Classical.evaluate_at(&position, ply),
+                full,
+                "ply {ply} on {}",
+                position.to_fen()
+            );
+            exact_count += 1;
             let moves = position.legal_moves();
             if moves.is_empty() {
                 break;
@@ -62,12 +122,12 @@ fn exact_paths_and_cache_agree_across_halfmove_clocks() {
     };
     assert_eq!(
         (
-            Classical.evaluate_windowed(&shuffling, -INFINITY + 1, INFINITY - 1),
+            Classical.evaluate_at(&shuffling, 1),
             Classical.evaluation_cache_policy(),
             Classical::research_eval_batch(false).evaluation_cache_policy(),
         ),
-        ((full_score, true), expected_policy, expected_policy),
-        "finite-window exact score and release cache policies at a full halfmove clock"
+        (full_score, expected_policy, expected_policy),
+        "exact search score and release cache policies at a full halfmove clock"
     );
 }
 
@@ -638,9 +698,9 @@ fn passed_pawn_candidate_fast_path_matches_research_columns() {
         let position = Position::from_fen(fen).unwrap();
         let phase = game_phase(&position);
         let attacks = AttackMaps::build(&position);
-        let file_pawns = pawn_file_counts(&position);
+        let pawn_files = pawn_file_masks(&position);
         let (_, cheap) =
-            pawn_structure_and_passed_candidate_features(&position, file_pawns, &attacks, phase);
+            pawn_structure_and_passed_candidate_features(&position, pawn_files, &attacks, phase);
         let full = passed_pawn_features(&position, &attacks, phase);
         assert_eq!(cheap.blocked_advance, full.blocked_advance);
         assert_eq!(cheap.unsafe_advance, full.unsafe_advance);
@@ -1010,5 +1070,97 @@ fn initiative_research_false_is_exact_composed_baseline() {
                 Classical::breakdown(&position).white_score()
             )
         );
+    }
+}
+
+/// Check every combination of empty, single and stacked files against
+/// independent file counts. Include the two edges and stacks up to six deep.
+#[test]
+fn pawn_file_masks_match_individual_file_penalties() {
+    for mut pattern in 0..3_usize.pow(8) {
+        let mut counts = [0; 8];
+        let mut pawns = 0_u64;
+        for (file, count) in counts.iter_mut().enumerate() {
+            *count = match pattern % 3 {
+                0 => 0,
+                1 => 1,
+                _ => 2 + file % 5,
+            };
+            pattern /= 3;
+            for rank in 0..*count {
+                pawns |= 1_u64 << ((1 + (file + rank) % 6) * 8 + file);
+            }
+        }
+        let mut extra = 0;
+        let mut isolated = 0;
+        for (file, &count) in counts.iter().enumerate() {
+            extra += count.saturating_sub(1);
+            if (file == 0 || counts[file - 1] == 0) && (file == 7 || counts[file + 1] == 0) {
+                isolated += count;
+            }
+        }
+        let files = occupied_pawn_files(pawns);
+        assert_eq!(
+            pawns::pawn_defects(pawns, files),
+            (
+                i32::try_from(extra).unwrap(),
+                i32::try_from(isolated).unwrap()
+            ),
+            "{counts:?}"
+        );
+    }
+}
+
+/// A file can contain multiple promoted rooks. Each rook earns its own bonus.
+#[test]
+fn rook_file_bonuses_count_pieces_on_shared_files() {
+    for fen in [
+        "4k3/p7/8/8/R6R/R6R/8/4K3 w - - 0 1",
+        "4k3/8/1r4r1/1r4r1/8/8/1P4p1/4K3 b - - 0 1",
+    ] {
+        let position = Position::from_fen(fen).unwrap();
+        let mut expected = 0;
+        for color in [Color::White, Color::Black] {
+            for rook in
+                Square::in_bitboard(position.piece_bitboard(Piece::new(color, PieceKind::Rook)))
+            {
+                let on_file = |side| {
+                    Square::in_bitboard(position.piece_bitboard(Piece::new(side, PieceKind::Pawn)))
+                        .any(|pawn| pawn.file() == rook.file())
+                };
+                if !on_file(color) {
+                    let bonus = if on_file(color.opposite()) {
+                        *Release.rook_semi_open_file()
+                    } else {
+                        *Release.rook_open_file()
+                    };
+                    expected += color_sign(color) * bonus;
+                }
+            }
+        }
+        assert_eq!(Classical::breakdown(&position).rooks, expected);
+    }
+}
+
+/// The three material classes count both colours, with promoted material
+/// capped at the opening phase. Check against the original per-piece sum.
+#[test]
+fn game_phase_counts_mixed_armies_and_caps_promotions() {
+    for fen in [
+        "4k3/8/8/8/8/8/8/4K3 w - - 0 1",
+        "4k3/rb6/6n1/8/8/5N2/2BQ4/4K3 b - - 0 1",
+        "3qk3/1r5r/8/8/8/8/2RR4/1QQ1KQQ1 w - - 0 1",
+    ] {
+        let position = Position::from_fen(fen).unwrap();
+        let mut expected = 0;
+        for square in Square::in_bitboard(position.occupancy()) {
+            expected += match position.piece_at(square).unwrap().kind {
+                PieceKind::Knight | PieceKind::Bishop => 1,
+                PieceKind::Rook => 2,
+                PieceKind::Queen => 4,
+                PieceKind::Pawn | PieceKind::King => 0,
+            };
+        }
+        assert_eq!(game_phase(&position), expected.min(MAX_PHASE), "{fen}");
     }
 }

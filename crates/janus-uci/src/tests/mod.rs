@@ -2,8 +2,8 @@
 //! search lifecycle across `AlphaBeta` and MCTS, ponder and stop semantics,
 //! and the bounded developer perft extension.
 
-use crate::cli::run;
 use crate::commands::replay_position;
+use crate::coordinator::run_with_default_eval_file;
 use crate::evaluator::JanusEvaluator;
 use crate::memory::memory_budget;
 use crate::protocol::PositionSpec;
@@ -111,7 +111,7 @@ fn bestmove_counts_wait_for_line_terminators() {
 /// Panics if the shell reports an I/O error or writes invalid UTF-8.
 pub(super) fn run_script(script: impl AsRef<[u8]>) -> String {
     let mut output = Vec::new();
-    run(Cursor::new(script.as_ref().to_vec()), &mut output).unwrap();
+    run_with_default_eval_file(Cursor::new(script.as_ref().to_vec()), &mut output, "").unwrap();
     String::from_utf8(output).unwrap()
 }
 
@@ -341,12 +341,13 @@ impl StagedUci {
         let output = SharedOutput::new();
         let thread_output = output.clone();
         let handle = thread::spawn(move || {
-            run(
+            run_with_default_eval_file(
                 BufReader::new(ChunkReader {
                     receiver,
                     current: Cursor::new(Vec::new()),
                 }),
                 thread_output,
+                "",
             )
         });
         Self {

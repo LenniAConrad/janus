@@ -15,14 +15,13 @@ use std::time::Duration;
 
 #[test]
 fn worker_pools_admit_their_own_eval_cache_sizes() {
-    let mut many = alpha_beta_workers(&JanusEvaluator::Classical, 32, 1, None);
+    for threads in [24, 32] {
+        let mut many = alpha_beta_workers(&JanusEvaluator::Classical, threads, 1, None);
+        many[0].prepare_search_memory().unwrap();
+        assert_eq!(many[0].eval_cache_entries(), Some(1 << 19));
+    }
     let mut single = alpha_beta_workers(&JanusEvaluator::Classical, 1, 1, None);
-    many[0].prepare_search_memory().unwrap();
     single[0].prepare_search_memory().unwrap();
-    assert_eq!(
-        many[0].eval_cache_entries(),
-        Some(janus_engine::eval_cache_size_for_threads(32))
-    );
     assert_eq!(
         single[0].eval_cache_entries(),
         Some(janus_engine::eval_cache_size_for_threads(1))

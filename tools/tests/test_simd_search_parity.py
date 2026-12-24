@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import io
 import pathlib
 import unittest
@@ -12,10 +13,16 @@ from unittest import mock
 import simd_search_parity as parity
 
 
+def ready(model: str = "UpstreamNNUE") -> list[str]:
+    fingerprint = hashlib.sha256(pathlib.Path(__file__).read_bytes()).hexdigest()
+    return [f"info string Eval File sha256 {fingerprint}",
+            f"info string eval 13 raw 13 evaluator {model}", "readyok"]
+
+
 class SearchVerdictTest(unittest.TestCase):
     """Matching refusals must not establish cross-backend search parity."""
 
-    def run_comparison(self, scalar: list[str], vector: list[str]) -> int:
+    def run_comparison(self, scalar: list[str], vector: list[str], *, evaluator="UpstreamNNUE", probe=None) -> int:
         """Run the real comparator against model-free scripted transports."""
         def engine(executable):
             driver = mock.MagicMock()
@@ -26,13 +33,14 @@ class SearchVerdictTest(unittest.TestCase):
             backend = "scalar" if portable else "avx2"
             driver.collect_until.side_effect = lambda sentinel, _: {
                 "uciok": [f"info string NNUE backend: {backend}", "uciok"],
-                "readyok": ["info string loaded evaluator UpstreamNNUE", "readyok"],
+                "readyok": probe if probe is not None else ready(evaluator),
                 "bestmove": scalar if portable else vector,
             }[sentinel]
             return driver
 
-        with mock.patch.object(parity.sys, "argv", ["simd_search_parity.py", "scalar", "vector"]), \
-                mock.patch.object(parity, "locate_model", return_value=pathlib.Path("model.nnue")), \
+        argv = ["simd_search_parity.py", "scalar", "vector", "--eval", evaluator, "--model", __file__]
+        with mock.patch.object(parity.sys, "argv", argv), \
+                mock.patch.object(parity, "locate_model", return_value=pathlib.Path(__file__)), \
                 mock.patch.object(parity, "UciEngine", side_effect=engine), \
                 contextlib.redirect_stdout(io.StringIO()):
             return parity.main()
@@ -58,7 +66,7 @@ class SearchVerdictTest(unittest.TestCase):
                     return search
                 if not state["loaded"]:
                     state["loaded"] = True
-                    return ["info string loaded evaluator UpstreamNNUE", "readyok"]
+                    return ready()
                 lines = ["readyok"]
                 if state["searched"] and not portable and vector_stray:
                     lines.insert(0, vector_stray)
@@ -69,10 +77,27 @@ class SearchVerdictTest(unittest.TestCase):
             return driver
 
         with mock.patch.object(parity.sys, "argv", ["simd_search_parity.py", "scalar", "vector"]), \
-                mock.patch.object(parity, "locate_model", return_value=pathlib.Path("model.nnue")), \
+                mock.patch.object(parity, "locate_model", return_value=pathlib.Path(__file__)), \
                 mock.patch.object(parity, "UciEngine", side_effect=engine), \
                 contextlib.redirect_stdout(io.StringIO()):
             return parity.main()
+
+    def test_small_requires_matching_digest_and_evaluator(self) -> None:
+        search = ["info depth 1 nodes 100 score cp 17 pv e2e4", "bestmove e2e4"]
+        self.assertEqual(self.run_comparison(search, search, evaluator="SMALLNNUE"), 0)
+        valid = ready("SMALLNNUE")
+        for probe in (ready(), valid[1:], valid[:1], ["info string Eval File sha256 wrong", *valid],
+                      [valid[0], valid[1], valid[1]], ["info string invalid option", *valid]):
+            with self.subTest(probe=probe):
+                self.assertEqual(self.run_comparison(search, search, evaluator="SMALLNNUE", probe=probe), 1)
+
+    def test_an_explicit_small_model_and_finite_search_are_required(self) -> None:
+        for arguments in (["--nodes", "0"], ["--nodes", "-1"], ["--nodes", str(2**64)], ["--eval", "SMALLNNUE"]):
+            argv = ["simd_search_parity.py", "scalar", "vector", *arguments]
+            with self.subTest(arguments=arguments), mock.patch.object(parity.sys, "argv", argv), \
+                    contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                parity.main()
+            self.assertEqual(error.exception.code, 2)
 
     def test_a_stray_line_after_bestmove_on_one_backend_fails_parity(self) -> None:
         self.assertEqual(self.run_with_stray_after_bestmove(""), 0)
@@ -261,6 +286,13 @@ class ReportedBackendTest(unittest.TestCase):
             parity.reported_backend(silent, "janus")
 
         self.assertIn("names no NNUE backend", str(caught.exception))
+
+    def test_backend_must_be_known_and_unambiguous(self) -> None:
+        for name in ("", "unknown", "avx2"):
+            line = parity.BACKEND_PREFIX + name
+            handshake = [*self.HANDSHAKE, line] if name == "avx2" else [line]
+            with self.assertRaises(parity.ParityError):
+                parity.reported_backend(handshake, "janus")
 
     def test_scalar_is_read_as_scalar(self) -> None:
         """The reference side must be identifiable, not merely present."""

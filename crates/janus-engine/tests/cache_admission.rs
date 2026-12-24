@@ -3,6 +3,27 @@
 use janus_core::Position;
 use janus_engine::{eval_cache_size_for_threads, AlphaBeta, Classical, SearchError, SearchLimits};
 
+/// A change of bucket count or layout can only turn a hit into a recomputation.
+#[test]
+fn worker_cache_tiers_preserve_fixed_work_search_results() {
+    let mut reference = None;
+    for threads in [1, 17, 33, 65] {
+        let mut engine = AlphaBeta::with_tt_entries(Classical, 1024);
+        let entries = eval_cache_size_for_threads(threads);
+        engine.set_eval_cache_size(entries);
+        let mut result = engine
+            .search(&Position::start(), SearchLimits::depth(12).with_nodes(5000))
+            .unwrap();
+        assert_eq!(engine.eval_cache_entries(), Some(entries));
+        result.elapsed = std::time::Duration::ZERO;
+        if let Some(first) = &reference {
+            assert_eq!(first, &result);
+        } else {
+            reference = Some(result);
+        }
+    }
+}
+
 /// Used for verifying that a refused resize preserves resident storage and allows a later
 /// valid search.
 #[test]

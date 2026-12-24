@@ -7,7 +7,7 @@ use super::priors::match_unordered_policy_logits;
 use super::proof::root_child_proof;
 use super::tree::{Child, Edge, Node};
 use super::*;
-use crate::evaluator::MaterialEvaluator;
+use crate::evaluator::{Evaluator, MaterialEvaluator};
 use crate::limits::SearchClock;
 use std::sync::Arc;
 
@@ -417,7 +417,9 @@ impl Evaluator for PreferredMove {
     fn evaluate(&mut self, _position: &Position) -> i32 {
         0
     }
+}
 
+impl MctsEvaluator for PreferredMove {
     /// Used for supplying the single preferred-move logit.
     ///
     /// # Arguments
@@ -459,6 +461,8 @@ impl Evaluator for SlowEvaluator {
     }
 }
 
+impl MctsEvaluator for SlowEvaluator {}
+
 /// Evaluator stub that activates a live deadline on its first call.
 ///
 /// Lets deadline tests assert exactly how many evaluations were admitted
@@ -488,6 +492,8 @@ impl Evaluator for DeadlineActivatingEvaluator {
         0
     }
 }
+
+impl MctsEvaluator for DeadlineActivatingEvaluator {}
 
 /// Slow direct-leaf evaluator that exposes prediction admission to a test.
 ///
@@ -524,7 +530,9 @@ impl Evaluator for SignallingSlowEvaluator {
         let _ = self.release.recv_timeout(Duration::from_secs(5));
         0
     }
+}
 
+impl MctsEvaluator for SignallingSlowEvaluator {
     /// Used for disabling leaf quiescence below expanded nodes.
     ///
     /// # Returns
@@ -560,7 +568,9 @@ impl Evaluator for DirectLeafEvaluator {
         self.calls += 1;
         0
     }
+}
 
+impl MctsEvaluator for DirectLeafEvaluator {
     /// Used for disabling leaf quiescence below expanded nodes.
     ///
     /// # Returns
@@ -605,7 +615,9 @@ impl Evaluator for ForcedLineEvaluator {
     fn evaluate(&mut self, _position: &Position) -> i32 {
         panic!("forced-line test evaluator expects policy/value evaluation")
     }
+}
 
+impl MctsEvaluator for ForcedLineEvaluator {
     /// Used for supplying one overwhelming logit along the forced line.
     ///
     /// # Arguments
@@ -679,7 +691,9 @@ impl Evaluator for PathObserver {
     fn evaluate(&mut self, _position: &Position) -> i32 {
         0
     }
+}
 
+impl MctsEvaluator for PathObserver {
     /// Used for restarting the active path at a new simulation root.
     ///
     /// # Arguments
@@ -1648,7 +1662,9 @@ fn handcrafted_priors_accept_full_ordering_score_range() {
         fn evaluate(&mut self, _position: &Position) -> i32 {
             0
         }
+    }
 
+    impl MctsEvaluator for ConstantOrdering {
         fn move_ordering_score(&mut self, _position: &Position, _mv: Move) -> i32 {
             self.0
         }
@@ -1759,6 +1775,8 @@ fn audit06_unstored_terminals_need_no_evaluation() {
             panic!("terminal leaf must not request inference");
         }
     }
+
+    impl MctsEvaluator for NoEvaluation {}
     let root = Position::start();
     let limits = MctsLimits::simulations(1);
     let stop = AtomicBool::new(false);
@@ -1792,7 +1810,9 @@ fn interrupted_leaf_preserves_completed_visits_and_does_not_mark_tree_exhausted(
         fn evaluate(&mut self, _position: &Position) -> i32 {
             panic!("no extra evaluation expected")
         }
+    }
 
+    impl MctsEvaluator for InterruptAfterRoot {
         fn allows_mcts_quiescence(&self) -> bool {
             false
         }

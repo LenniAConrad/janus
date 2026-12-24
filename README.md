@@ -55,32 +55,18 @@ bestmove b1c3 ponder b8c6
 
 Janus moves the knight from b1 to c3 and predicts that Black will move the
 knight from b8 to c6. For a deeper search, change `4` to `12`.
-See a [full UCI session](docs/screenshots/README.md) or learn how to
+Follow the [UCI quick start](docs/UCI_QUICKSTART.md#start-without-a-model) or learn how to
 [reproduce a search](docs/USER_GUIDE.md#reproducibility).
 
 ## Playing strength
 
-**Classical, no network.** Janus played 500 games against three versions
-of Stockfish at full strength. Each side had 3 seconds plus 30 milliseconds
-per move, one thread and 64 MiB of hash. Janus played both colours from
-each opening.
+With **Classical evaluation** and no network, the development build scored
+**61.7%** against [Janus 2026-12-18](https://github.com/LenniAConrad/janus/releases/tag/v2026-12-18)
+in 1,000 games at one second plus 10 ms per move. The estimated gain was
+**83 Elo** (95% interval +68 to +99) at that clock.
 
-| Opponent | Janus score | Relative Elo (95% interval) |
-| --- | ---: | ---: |
-| Stockfish 4 | 30% | −147 (−205 to −96) |
-| Stockfish 6 | 9.75% | −387 (−456 to −330) |
-| Stockfish 8 | 4.5% | −531 (−636 to −449) |
-
-Janus scored 13 wins, 34 draws and 53 losses against Stockfish 4. That
-puts it about **150 Elo below Stockfish 4** in this test. Up to six games
-ran at once, each on a separate core. These short games give a relative
-comparison only. They cannot establish a human or tournament rating.
-
-**Optional NNUE.** In an earlier 400-game test with a Stockfish network,
-Janus scored 63% against Stockfish 11 and 43% against Stockfish 12.
-That test used a different build and a longer clock. See the
-[match settings, results and uncertainty intervals](docs/USER_GUIDE.md#measured-playing-strength)
-for both experiments.
+See the [match conditions and results](docs/USER_GUIDE.md#measured-playing-strength).
+The estimate compares two versions of Janus. It does not predict a human rating.
 
 ## Build from source
 
@@ -112,9 +98,10 @@ The executable is in `target/release/` by default. See the
 
 ## Version
 
-This source snapshot is release `2026-12-18`. See the
-[source tag](https://github.com/LenniAConrad/janus/tree/v2026-12-18)
-and [published binaries](https://github.com/LenniAConrad/janus/releases).
+Source for release `2026-12-24`. Check the
+[releases page](https://github.com/LenniAConrad/janus/releases) for available downloads.
+After publication, the [source tag](https://github.com/LenniAConrad/janus/tree/v2026-12-24)
+identifies the exact revision used for the binaries.
 
 Janus is [GPL-3.0-only](LICENSE.txt).
 [Credits](ACKNOWLEDGEMENTS.md) · [Changelog](CHANGELOG.md)

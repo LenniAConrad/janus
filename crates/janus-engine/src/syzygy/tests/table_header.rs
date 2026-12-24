@@ -22,6 +22,21 @@ use janus_core::PieceKind;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+/// Force the disk path even though this eight-stream table fits in memory.
+#[test]
+fn disk_header_load_has_bounded_read_count() {
+    use crate::syzygy::file::HandlePool;
+    use std::sync::Arc;
+    let directory = super::Directory::new("kpvk-header");
+    let path = directory.0.join("KPvK.rtbw");
+    std::fs::write(&path, compressed_kpvk_wdl()).unwrap();
+    let pool = Arc::new(HandlePool::default());
+    let file = BoundedFile::open(&path.into(), 1, &pool, 0).unwrap();
+    let meta = TableMeta::from_sides(&[PieceKind::Pawn], &[]);
+    load_table(file, TableKind::Wdl, meta, &EncodeTables::new()).unwrap();
+    assert_eq!(pool.read_count(), 1);
+}
+
 /// One structured table the sweeps start from.
 struct Seed {
     /// Used for naming the seed in assertion messages.

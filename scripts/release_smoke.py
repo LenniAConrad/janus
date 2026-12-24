@@ -8,11 +8,11 @@ the files people download. This takes an archive written by
 it, and runs the binary inside:
 
 * the layout is exactly the binary plus `LICENSE.txt`, `README.md`,
-  `CHANGELOG.md`, `ACKNOWLEDGEMENTS.md` and the curated guides/illustrations under one
+  `CHANGELOG.md`, `ACKNOWLEDGEMENTS.md` and the reader guides and logo under one
   `janus-<date>-<platform>/` directory, with the binary's member mode 0755 and
   each document's 0644, the modes a user's unpacker applies; this holds for an
-  archive of any platform, including one this host cannot run. The historical
-  four-document layout remains accepted as a complete alternative;
+  archive of any platform, including one this host cannot run. The verifier also recognises
+  the earlier four-document archives and the December 18 illustration set;
 * `--version` names the archive's release date and the NNUE backend its CPU
   tier must compile to, and with `--source-commit` the commit it was built
   from; an x86-64 binary must list `popcnt` among its target features;
@@ -283,9 +283,16 @@ def unpack(archive: pathlib.Path, destination: pathlib.Path) -> pathlib.Path:
                 elif not (member.isdir() and member.name == root):
                     raise SmokeError(f"unexpected archive member: {member.name}")
     files = {name.removeprefix(root + "/") for name in contents}
-    # Historical releases used the complete four-document layout. Neither
-    # layout admits partial additions, arbitrary files or path traversal.
-    if files == historical:
+    # The December 18 release included a recorded terminal session and
+    # social images. Require the complete set on that date only.
+    if match.group(1) == "2026-12-18":
+        screenshots = pathlib.PurePosixPath("docs", "screenshots")
+        expected.update(
+            (screenshots / name).as_posix()
+            for name in ("README.md", "janus-terminal.png", "janus-terminal.svg", "janus-terminal.txt")
+        )
+        expected.update(("assets/janus-banner.svg", "assets/janus-social-preview.png", "assets/janus-social-preview.svg"))
+    elif match.group(1) < "2026-12-18" and files == historical:
         expected = historical
     if sorted(names) != sorted([root] + [f"{root}/{n}" for n in expected]) or files != expected:
         raise SmokeError(f"archive layout is not {root}/{{{', '.join(sorted(expected))}}}: {names}")

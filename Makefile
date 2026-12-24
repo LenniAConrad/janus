@@ -1,6 +1,6 @@
 # Offline native build for OpenBench and other make-based clients.
-# Install the pinned Rust toolchain before invoking make. Networks are loaded
-# at runtime. EVALFILE records an optional default path for the UCI process.
+# EVALFILE records a default path for the UCI process. EMBED_NNUE instead
+# builds a standalone engine containing a SMALLNNUE network.
 #
 #   make                       release build copied to ./janus (./janus.exe on Windows)
 #   make TIER=avx2 EXE=/tmp/j  tiered build, verified to report that backend
@@ -16,8 +16,9 @@ RUSTC ?= rustc
 CARGO_TARGET_DIR ?= target
 EXE ?= janus
 EVALFILE ?=
+EMBED_NNUE ?=
 # Prevent Make from separately expanding the original command-line value.
-unexport EVALFILE
+unexport EVALFILE EMBED_NNUE
 TARGET ?= $(CARGO_BUILD_TARGET)
 TIER ?=
 PREFIX ?= /usr/local
@@ -38,8 +39,12 @@ OUTPUT := $(if $(and $(WINDOWS),$(filter-out %.exe %.EXE,$(EXE))),$(EXE).exe,$(E
 # check runs only when the binary is native and the host can execute the tier.
 # Pass the path as literal build metadata without interpolating it into a shell.
 build: private override export JANUS_DEFAULT_EVAL_FILE := $(value EVALFILE)
+build: private override export JANUS_EMBED_NNUE := $(value EMBED_NNUE)
 build:
 	@target="$(TARGET)"; \
+	if [ -n "$$JANUS_EMBED_NNUE" ] && [ -n "$$JANUS_DEFAULT_EVAL_FILE" ]; then \
+	  echo "Choose either EVALFILE or EMBED_NNUE" >&2; exit 1; \
+	fi; \
 	version=$$($(RUSTC) -vV) || exit 1; \
 	host=$$(printf '%s\n' "$$version" | sed -n 's/^host: //p'); \
 	[ -n "$$target" ] || target="$$host"; \
@@ -62,12 +67,20 @@ build:
 	case "$$target" in \
 	  *windows*) binary="$$binary.exe" ;; \
 	esac; \
-	if [ -n "$$tier" ] && [ "$$target" = "$$host" ]; then \
+	can_run=no; \
+	if [ "$$target" = "$$host" ]; then can_run=yes; fi; \
+	if [ -n "$$tier" ] && [ "$$can_run" = yes ]; then \
 	  if bash -c '. scripts/backend_tier.sh; janus_host_runs_tier "$$1"' _ "$$tier"; then \
 	    bash -c '. scripts/backend_tier.sh; janus_assert_tier_backend "$$1" "$$2"' _ "$$binary" "$$tier" || exit 1; \
 	  else \
+	    can_run=no; \
 	    echo "note: this host cannot run tier $$tier; backend not verified" >&2; \
 	  fi; \
+	fi; \
+	if [ -n "$$JANUS_EMBED_NNUE" ] && [ "$$can_run" = yes ]; then \
+	  check=$$(printf 'isready\neval\nquit\n' | "$$binary") || exit 1; \
+	  printf '%s\n' "$$check" | grep -q '^info string eval .* evaluator SMALLNNUE' || { \
+	    echo "Embedded network failed validation" >&2; printf '%s\n' "$$check" >&2; exit 1; }; \
 	fi; \
 	mkdir -p "$$(dirname -- "$(OUTPUT)")" && cp "$$binary" "$(OUTPUT)"
 

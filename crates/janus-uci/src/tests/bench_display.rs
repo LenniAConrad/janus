@@ -6,7 +6,7 @@ use crate::evaluator::JanusEvaluator;
 use crate::memory::MIN_TT_ENTRIES;
 #[cfg(feature = "cnn")]
 use crate::state::EngineState;
-use crate::workers::{capped_alpha_beta_workers, search_thread_builder};
+use crate::workers::{capped_alpha_beta_workers, worker_thread_builder};
 #[cfg(feature = "cnn")]
 use janus_engine::test_fixtures::fixture_or_skip;
 #[cfg(feature = "cnn")]
@@ -277,7 +277,7 @@ fn engine_worker_threads_reserve_their_own_stack() {
         return;
     }
 
-    let worker = search_thread_builder().spawn(|| deep(512)).unwrap();
+    let worker = worker_thread_builder().spawn(|| deep(512)).unwrap();
     assert!(worker.join().is_ok());
 }
 

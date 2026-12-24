@@ -15,7 +15,7 @@ use janus_core::{
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::SyncSender as Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -81,7 +81,7 @@ pub(super) fn start_perft(
     root: &Position,
     options: PerftOptions,
     uci_chess960: bool,
-    sender: Sender<CoordinatorEvent>,
+    sender: SyncSender<CoordinatorEvent>,
     job_id: u64,
 ) -> io::Result<ActivePerft> {
     let root = root.clone();

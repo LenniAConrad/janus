@@ -29,30 +29,49 @@ tuned with.
 
 | Feature | Implementation | Parameters and rules |
 |---|---|---|
-| Iterative deepening | `search_with_observer_worker` | Depth 1 up to the limit, `MAX_DEPTH` 118 (the 126 plies a path may use of the 128-ply search stack, less an 8-ply quiescence tail). Stop checks happen between iterations (`should_stop_before_iteration`); one iteration is always completed (`guaranteed_depth`). |
+| Iterative deepening | `run_root_iterations` | Depth 1 up to the limit, `MAX_DEPTH` 118 (the 126 plies a path may use of the 128-ply search stack, less an 8-ply quiescence tail). Stop checks happen between iterations (`should_stop_before_iteration`); one iteration is always completed (`guaranteed_depth`). |
 | Mate in one | `find_mate_in_one` | Answered at depth 1 with `MATE_SCORE - 1` and no nodes searched. |
-| Aspiration windows | `search_with_observer_worker`, `aspiration_grow` | From `ASPIRATION_START_DEPTH` (4), window `ASPIRATION_WINDOW` 37 around the previous score, full window before that. A failed bound doubles the window and only ever widens it. |
+| Aspiration windows | `run_root_iterations`, `aspiration_grow` | From `ASPIRATION_START_DEPTH` (4), window `ASPIRATION_WINDOW` 37 around the previous score, full window before that. A failed bound doubles the window and only ever widens it. |
 | Root fail-high reduction | `root_research_depth` | After a fail high the re-search depth drops by one ply by default. |
 | Partial iterations | `accepted_partial_root` | An aborted iteration's new best move is kept only if it beats the previous best move's score in that same iteration; never for mate scores or at completed depth 0. |
 | PVS | `negamax` | First move full window; later moves a null window at reduced depth, re-searched at full depth and then with the full window when they beat alpha. |
-| MultiPV | `search_multi_pv_with_observer_worker` | `MultiPV` 1 to 256, at most one line per legal root move. Line *k* is searched with the better lines excluded from the root list and its own aspiration window. The root is not tablebase-filtered. |
+| MultiPV | `search_ranked_iteration` | `MultiPV` 1 to 256, at most one line per legal root move. Line *k* is searched with the better lines excluded from the root list and its own aspiration window. The root is not tablebase-filtered. |
 
 ## Quiescence (`quiescence`)
 
-- Searches captures and promotions (`legal_tactical_moves`); no quiet checks.
-  In check it searches every evasion with no pruning. Depth is capped at
-  `QUIESCENCE_MAX_PLY` (8).
+At depth zero or below, `negamax` transfers its counted node and clipped
+mate window directly to `quiescence_node`. That function records the
+repetition key and checks for draws once. Checkmate takes priority over
+a draw claim. Recursive tactical moves and the initial `ProbCut` probe
+enter through `quiescence` and count their own nodes.
+
+- The search considers captures and promotions (`legal_tactical_moves_into`).
+  It adds no quiet checks. In check it searches every evasion with no
+  pruning. Depth is capped at `QUIESCENCE_MAX_PLY` (8).
+- Each ply keeps its legal and ordered move buffers. The search borrows
+  the scoring buffer only for a nonempty list and returns it before
+  searching any child, including one that stops at the node limit.
 - Stand-pat returns on `stand_pat >= beta` after a stalemate check
-  (`has_legal_move`); the correction-adjusted evaluation is read, not learned.
+  (`has_legal_move`). Outside check, a pawn can safely push into an
+  empty square when its departure cannot expose the king. If move
+  generation has already identified pins, Janus excludes pinned pawns.
+  Otherwise it excludes all pawns on slider lines through the king.
+  If this test finds no push, the usual legality checks still apply.
+  The search reads the correction-adjusted evaluation
+  without updating the correction history here.
 - Delta pruning skips a non-promotion capture when `stand_pat + victim +
   margin <= alpha`, `DELTA_MARGIN` 150, with the victim valued
   in the evaluator's units (`evaluator_material_value`) and `|alpha|` below
-  `MATE_THRESHOLD`.
-- Losing captures (`is_losing_capture`) are skipped when SEE is negative.
-  Promotions and en passant are never skipped.
+  `TB_WIN_THRESHOLD`. When `beta = alpha + 1` after stand pat, an
+  improvement immediately ends the search at this node. The threshold
+  therefore stays fixed while moves remain. Janus can discard these
+  captures before scoring exchanges and sorting the list. Wider windows
+  check each move against the latest alpha during iteration.
+- The losing-capture test skips captures with negative SEE. It exempts
+  promotions and en passant. The delta test above still counts an
+  en-passant victim as a pawn.
 - The transposition table is probed and stored only at the first quiescence
   ply, with no depth requirement for the cutoff.
-- Mate-distance clamping and `is_search_draw` apply here as in the main search.
 
 ## Transposition table use
 
@@ -67,16 +86,36 @@ Table layout and the sequence-lock protocol are documented in
 | Store | `negamax` | Stores the post-reduction depth, the bound derived from `alpha`/`beta`, and the was-PV bit. Skipped under singular exclusion and when the root list is restricted. |
 | Estimate | `bound_aligned_tt_estimate` | A bound-consistent table score replaces the static evaluation in reverse futility and null move only; mate-range scores are ignored. |
 | Generation | `begin_search_generation` | Advanced once per search. An evaluator that does not keep position-keyed state across roots also has the table, correction history and evaluation cache cleared. |
+| Shared table reset | `clear_exclusive`, `clear_with_workers` | An idle pool with exclusive ownership invalidates scores and saved lines by changing the reset epoch. A sweep clears the metadata before an epoch is reused. Other holders require a locked clear. |
+| Local table reset | `CompactLayout`, `clear_with_workers` | Compact tables use bits recoverable from the bucket index for the reset epoch. Small full-width tables still sweep on each nonempty clear. |
+
+In the shared table the reset epoch and search generation each occupy 16 bits of the same
+metadata word. A hit from an earlier search can still help within a game.
+A hit from an earlier epoch is always ignored, even when deciding whether
+to keep a deeper entry or counting occupied buckets for `hashfull`.
+
+In the compact local table, the low index bits encode the corresponding
+bits of `key ^ (key >> 32)`. The stored tag retains at least the upper
+32 bits of `key ^ data`, so the index, tag and payload together identify
+the entire key. The tag uses the recovered space for 16 generation bits
+and a nonzero epoch. For example, a table with 2,097,152 buckets has five
+epoch bits and sweeps on every 31st reset of a nonempty table. An empty
+reset consumes no epoch.
 
 ## Pruning (`negamax`)
 
 All of these are skipped when the node is in check or a singular verification
 is excluding a move; "non-PV" means `pv_node` is false.
 
+For each quiet move, the search checks futility first, including its
+score update. It then tries late-move pruning. Only a move that survives
+both tests can require an exchange calculation. The direct-check
+exemption applies only to futility.
+
 | Feature | Implementation | Parameters |
 |---|---|---|
 | Mate-distance pruning | `negamax` | Clamps alpha and beta to `-MATE + ply` and `MATE - ply - 1` at every node. |
-| Reverse futility | `negamax` | `REVERSE_FUTILITY_MARGIN` 90, depth at most `REVERSE_FUTILITY_MAX_DEPTH` 4. Returns the estimate when `estimate - 90 * (depth - improving) >= beta`. Non-PV, not `tt_pv`, `abs(beta)` below `MATE_THRESHOLD`. |
+| Reverse futility | `negamax` | `REVERSE_FUTILITY_MARGIN` 90, depth at most `REVERSE_FUTILITY_MAX_DEPTH` 4. Returns the estimate when `estimate - 90 * (depth - improving) >= beta` and a legal move exists. Non-PV, not `tt_pv`, `abs(beta)` below `MATE_THRESHOLD`. |
 | Null move | `negamax`, `null_move_reduction` | Depth at least `NULL_MOVE_MIN_DEPTH` 3, estimate at least beta, the side owns a knight, bishop, rook or queen (`has_null_move_material`), no null move on the previous ply. Reduction `3 + depth / 4 + clamp((eval - beta) / 200, 0, 3)`. Accepted on a non-mate fail high. |
 | Null-move verification | `requires_null_move_verification`, `verify_null_move` | From depth `NULL_MOVE_VERIFICATION_MIN_DEPTH` 16 the node is searched again at the reduced depth with window `(beta - 1, beta)` before the cutoff is trusted; null pruning is disabled in that subtree until `null_move_verification_min_ply`. |
 | ProbCut | `probcut_trigger_allowed`, `probcut` | Depth at least `PROBCUT_MIN_DEPTH` 5, margin `PROBCUT_MARGIN` 135, reduction `PROBCUT_REDUCTION` 4. Tactical moves whose SEE reaches `probcut_beta - static_eval` are verified by quiescence and then a null-window search; success stores a lower bound and returns the shifted value. |
@@ -89,7 +128,7 @@ is excluding a move; "non-PV" means `pv_node` is false.
 
 | Feature | Implementation | Rule |
 |---|---|---|
-| Late-move reductions | `lmr_reduction`, `released_late_move_reduction` | Base `round(0.75 + ln(depth) * ln(move_number) / 2.25)` with both inputs clamped to 63 and the result capped at `depth - 1`. Adjusted by −1 for PV or `tt_pv` nodes, −1 when butterfly history is at least `depth^2`, +1 when not improving, −1 or +1 when the continuation score is at least +4096 or at most −4096. Not applied when in check, to tactical moves, below depth 3 or before the third move searched. A reduced move that beats alpha is re-searched at full depth. |
+| Late-move reductions | `lmr_reduction`, `late_move_reduction_for` | Base `round(0.75 + ln(depth) * ln(move_number) / 2.25)` with both inputs clamped to 63 and the result capped at `depth - 1`. Adjusted by −1 for PV or `tt_pv` nodes, −1 when butterfly history is at least `depth^2`, +1 when not improving, −1 or +1 when the continuation score is at least +4096 or at most −4096. Not applied when in check, to tactical moves, below depth 3 or until three siblings have been searched. A reduced move that beats alpha is re-searched at full depth. |
 | Internal iterative reduction | `negamax` | At depth at least `IIR_MIN_DEPTH` 4 with no table move, depth drops by one. |
 | Hindsight depth | `hindsight_depth_change` | If the parent reduced this node by 3 or more plies and the two static evaluations sum to at most 0, depth +1; if reduced by 2 or more, depth at least 2 and the sum is above 100, depth −1. |
 | Singular extension | `singular_trigger_allowed`, `singular_verification_value` | Depth at least `SINGULAR_MIN_DEPTH` 8, table depth within `SINGULAR_TT_DEPTH_MARGIN` 3, lower-bound entry, non-mate score. Verification searches every other move to depth `(depth - 1) / 2` against `singular_beta = tt_score - 72 * depth / 64` (`SINGULAR_MARGIN` 72). If all fail low the table move is extended by two plies at a non-PV node and by one at a PV node (`STR-20261020-929`). |
@@ -102,8 +141,26 @@ passed-pawn, recapture or one-reply extension).
 
 ## Move ordering
 
-`order_moves` scores the full legal list and sorts it once (`move_order_score`);
-there is no staged generator.
+`score_moves` scores all legal moves before the first child can change
+history. It selects the one-, two- and four-ply continuation rows once
+per move list. A missing predecessor contributes a zero row. Each
+eight-byte entry stores the move, its exchange result and
+a signed sort key. The low 11 bits of the key break ties in generation order.
+
+Janus encodes the table move once per list for 16-bit comparisons.
+The code includes promotion choice. A missing move uses `NO_MOVE`,
+which no legal move can encode. When scoring a quiet move, Janus selects
+the mask of attacks by cheaper pieces once for the mover. It tests both
+squares against that mask so a move between two attacked squares
+earns the same zero adjustment as a move between two safe squares.
+
+The main search uses `OrderedMove::best_first` to select the highest-scoring
+move. The minimum key also gives its original slot, so a freshly
+scored row needs only one integer minimum. If the row has been
+reordered, Janus finds that key in its current slot instead.
+A cutoff on the first move saves sorting the rest. If the search
+continues, it sorts the remaining entries using their original scores. Quiescence and
+ProbCut sort their shorter lists up front with `order_moves`.
 
 | Class | Score |
 |---|---|
@@ -119,24 +176,56 @@ there is no staged generator.
 | Table | Implementation | Rule |
 |---|---|---|
 | Butterfly | `update_history` | Indexed from-to, not coloured. Bonus `clamp(depth^2, 1, 2048)`, gravity bound `HISTORY_MAX` 16384. Rewarded on a quiet beta cutoff and a quiet table cutoff; there is no malus on tried quiets. |
-| Continuation | `continuation_score`, `continuation_four_score`, `update_continuation` | 1-ply, 2-ply and 4-ply piece-square tables. Quiet ordering reads all three; reductions read the 1-ply and 2-ply sum (`STR-20261021-941`). The cutoff move is rewarded and the quiets tried before it are penalised. |
+| Continuation | `continuation_score`, `ordering_rows`, `update_continuation` | Quiet ordering reads the 1-ply, 2-ply and 4-ply piece-square tables. Reductions read the 1-ply and 2-ply sum (`STR-20261021-941`). The cutoff move is rewarded and the quiets tried before it are penalised. |
 | Capture | `update_capture_history` | Piece × destination × victim. Bound `CAPTURE_HISTORY_MAX` 8192; the best capture is rewarded and other tried captures penalised. Ordering only. A Chess960 castle, encoded as the king landing on its own rook, is not a capture and has no cell here (`captured_piece` returns none). |
 | Killers | `record_killer` | Two per ply from quiet beta cutoffs. |
 | Correction history | `correction_keys`, `apply_correction`, `update_correction_history` | Three tables of `CORRECTION_ENTRIES` 16384 per side: pawn structure, White non-pawn placement, Black non-pawn placement. The static evaluation is adjusted by `sum / CORRECTION_GRAIN` (32); updates are `clamp(residual × 32 × depth / 4, ±256)` with limit `CORRECTION_LIMIT` 1024, written only for quiet best moves at non-mate scores with a consistent bound. |
 
-Butterfly, continuation, capture and killer tables are rebuilt for each search.
-Only the correction history, the transposition table and the evaluation cache
-persist between moves of a game.
+Every search starts with empty butterfly, continuation, capture and killer
+tables. Workers keep their buffers and clear only the continuation rows they
+wrote during the previous search. Correction history, transposition entries
+and cached evaluations can survive between moves of a game.
+
+Each continuation table has 768 rows and 384 columns. A row records the
+earlier mover's colour, piece type and destination. The distance fixes the
+responding colour, so a column needs only a piece type and destination.
+A null move switches sides and supplies no row. The three arrays together
+use 1,728 KiB per worker.
 
 ## Exchanges, repetition and the fifty-move rule
 
-- **SEE.** `static_exchange_eval`, `quiet_exchange_eval` and
-  `exchange_after_move`: least-valuable-attacker swap with a backward
-  minimax pass, values 100/300/300/500/900. It ignores pins.
+- **Static exchange evaluation (SEE)** uses the least valuable attacker
+  at each step. The search values are 100/300/300/500/900. Ties go to the
+  lowest square index, and the simulation ignores pins. Either player may
+  stop instead of recapturing. The best stopping score seen for the mover
+  gives a lower bound and the opponent's gives an upper bound. When the
+  bounds meet, further captures cannot change the result. Removing an
+  attacker can reveal a slider along its line to the target. Janus updates
+  just that family of rays and retains the other visible attackers. See
+  `static_exchange_eval` and `exchange_after_move`.
+- For quiet pruning, `QuietThreats` completes the attack maps from ordering
+  with the enemy king and queens. If neither endpoint was attacked, the
+  move is safe. When only the origin was attacked, moving away can uncover
+  a slider, so Janus checks the destination again under the new occupancy.
+  Away from the back ranks either player can stop after a capture. Losing
+  the moving piece sets a lower bound. If a pawn can take it, winning back
+  that pawn sets an upper bound. Back ranks need special care because a
+  recapturing pawn could promote. Unresolved exchanges use a one-point
+  window ending at the cutoff. A tie keeps the move.
 - **Draws.** `is_search_draw` reports a draw at halfmove clock 100, for
   insufficient material, on the first repetition inside the search path and on
   the third occurrence counting game history. It is not applied at the root.
-  A node with no legal move scores mate or stalemate, not a draw.
+  Checkmate takes priority over a draw claim. Outside check, a draw
+  needs no move list because stalemate scores zero too.
+- **Stalemate before pruning.** Reverse futility and null-move pruning
+  can run before normal move generation. Both check for a legal move
+  before taking the shortcut. For example, White has an extra bishop in
+  `k7/8/8/8/8/5p1p/5P1P/6BK w - - 0 1`, but the blocked pawns trap it
+  and neither the king nor the pawns can move.
+- **Stack limit.** At the last usable ply, both search entry points clear
+  the old principal variation and resolve mate, stalemate and applicable
+  draws before falling back to static evaluation. The child of a search-only
+  null move still skips draw claims.
 - **Contempt.** None.
 
 ## Tablebases
@@ -159,8 +248,9 @@ to WDL; when DTZ proves the result, interior probing is switched off.
 `Threads` above 1 starts Lazy SMP; the mechanism and the pool are described in
 [ARCHITECTURE.md](ARCHITECTURE.md). The search-side pieces are:
 
-- Worker 0 is authoritative; helpers run `search_as_helper_with_history` on the
-  same root and communicate only through the shared table. Node budgets are
+- Worker 0 is authoritative. Helpers submit a `SearchRequest` with a positive
+  `worker_index`, the same history and the same prepared root. Workers share
+  only the transposition table during search. Node budgets are
   split exactly (`per_worker_limits` in `janus-uci`).
 - Helper *i* skips depth *d* when `((d + HELPER_SKIP_PHASE[i-1]) /
   HELPER_SKIP_SIZE[i-1]) % 2 == 1`, so helpers desynchronise across
@@ -178,7 +268,7 @@ to WDL; when DTZ proves the result, interior probing is switched off.
 | Overhead | `alpha_beta_limits` in `janus-uci` | `Move Overhead` (default 10 ms, at most 5000) comes off the hard budget, and off the soft budget up to a quarter of it. |
 | Fixed time and nodes | `alpha_beta_limits` | `movetime` is a hard limit only; `infinite` and `ponder` have no budget; `go mate N` deepens until a completed iteration proves a mate in at most `N` moves (`SearchLimits::with_mate_moves`), with no depth cap of its own. |
 | Stability scaling | `stability_budget_millis` | The soft budget is scaled by how many completed iterations kept the same best move: ×1.7 for 0, ×1.0 for 1, ×0.75 for 2 to 3, ×0.55 for 4 or more. |
-| Single reply | `SINGLE_REPLY_SOFT_CAP_MILLIS` | Soft target capped at 50 ms when the root has one legal move. |
+| Single reply | `SINGLE_REPLY_SOFT_CAP_MILLIS` | Before stability scaling, cap the soft target at 50 ms only if the board has exactly one legal move. Count replies before `searchmoves` and tablebase filtering. |
 | Hard checks | `enter_node` | The clock is read on every node for the first 512 (`STOP_CHECK_EVERY_NODE_UNTIL`), then on a schedule timed per batch: the first batch is 64 nodes (`CLOCK_POLL_FIRST_INTERVAL`), and each next one halves after a batch slower than 1,000 microseconds (`CLOCK_POLL_TARGET_MICROS`) and doubles, up to 1,024 (`STOP_CHECK_INTERVAL`), after one taking at most half that, so reads stay about a millisecond apart whatever a node costs; the stop token and node limit are checked on every node. |
 | Ponder | `SearchClock`, `transition_ponderhit` | `go ponder` runs unbudgeted and holds `bestmove` until `stop` or `ponderhit`; `ponderhit` starts the live clock with the clock-derived budgets. |
 

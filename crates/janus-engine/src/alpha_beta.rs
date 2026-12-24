@@ -18,8 +18,7 @@ use crate::score::{
     MATE_THRESHOLD, TB_WIN_SCORE, TB_WIN_THRESHOLD,
 };
 use crate::search_math::{
-    falling_eval_budget_millis, late_move_prune_threshold, lmr_reduction, null_move_reduction,
-    stability_budget_millis,
+    late_move_prune_threshold, lmr_reduction, null_move_reduction, stability_budget_millis,
 };
 use crate::syzygy::{Prober, SyzygyConfig};
 use crate::tt::{Bound, SharedTranspositionTable, TranspositionTable, TtHit, TtPayload};
@@ -50,23 +49,22 @@ pub mod search_stats;
 mod static_eval;
 mod storage;
 #[cfg(test)]
-use exchange::is_losing_capture;
-use exchange::{material_value, quiet_exchange_eval, CheckSquares, LesserThreats};
-use history::{
-    capture_history_index, continuation_target, CONTINUATION_BAD, CONTINUATION_GOOD,
-    NO_CONTINUATION,
-};
+use exchange::{is_losing_capture, quiet_exchange_eval};
+use exchange::{material_value, CheckSquares, LesserThreats, QuietThreats};
 #[cfg(test)]
 use history::{CAPTURE_HISTORY_BUCKETS, CONTINUATION_BUCKETS};
+use history::{CONTINUATION_BAD, CONTINUATION_GOOD, NO_CONTINUATION};
 pub use params::DEFAULT_ROOT_FAIL_HIGH_REDUCTION;
 use params::{SearchParams, ASPIRATION_WINDOW};
 #[cfg(test)]
 use static_eval::correction_bonus;
 use static_eval::{CorrectionEntry, CORRECTION_ENTRIES, CORRECTION_TABLES};
 pub use storage::eval_cache_size_for_threads;
+#[cfg(test)]
+use storage::try_empty_rows;
 use storage::{
-    bounded_eval_cache_size, try_empty_rows, try_filled_vec, EvaluationCache, OrderingHistory,
-    TableStorage, EVAL_CACHE_ENTRIES_LARGE,
+    bounded_eval_cache_size, try_filled_vec, EvaluationCache, OrderingHistory, TableStorage,
+    EVAL_CACHE_ENTRIES_LARGE,
 };
 
 /// Used for selecting the first iterative-deepening depth that narrows the
@@ -75,6 +73,8 @@ const ASPIRATION_START_DEPTH: u8 = 4;
 /// Used for bounding the stack depth and principal-variation length of every
 /// search path.
 const MAX_SEARCH_PLY: usize = 128;
+/// A WDL verdict covers this many extra plies for TT replacement and reuse.
+const TABLEBASE_DEPTH_BONUS: i32 = 6;
 /// Used for spacing, in nodes, progress-report polls and helper node-tally
 /// publications, and for capping the batch between two hard-clock reads,
 /// which `clock_poll::ClockPoll` otherwise sizes from measured time.
@@ -456,6 +456,22 @@ pub struct AlphaBeta<E = Classical> {
     ordering_history: OrderingHistory,
 }
 
+/// Restore the same allocation to every helper even if a reset unwinds.
+struct RejoinTable<'a, E> {
+    /// The leader keeps its original handle throughout the reset.
+    table: &'a mut Arc<SharedTranspositionTable>,
+    /// Helpers that temporarily released their handles.
+    helpers: &'a mut [AlphaBeta<E>],
+}
+
+impl<E> Drop for RejoinTable<'_, E> {
+    fn drop(&mut self) {
+        for worker in &mut *self.helpers {
+            worker.table = TableStorage::Shared(Arc::clone(self.table));
+        }
+    }
+}
+
 impl AlphaBeta<Classical> {
     /// Used for creating the standard dependency-free classical searcher.
     ///
@@ -766,6 +782,65 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
         self.clear_worker_state();
     }
 
+    /// Reset an idle pool, clearing a common table only once. If another
+    /// owner can access it, retain the usual per-bucket locking. Pools with
+    /// independent tables clear each worker normally.
+    ///
+    /// # Arguments
+    ///
+    /// * `pool` - idle searchers whose tables and private state must reset
+    /// * `budget` - maximum number of threads for table maintenance
+    pub fn clear_pool(pool: &mut [Self], budget: usize) {
+        let Some((leader, helpers)) = pool.split_first_mut() else {
+            return;
+        };
+        if let TableStorage::Shared(table) = &mut leader.table {
+            if helpers.iter().all(|worker| {
+                matches!(&worker.table, TableStorage::Shared(other) if Arc::ptr_eq(table, other))
+            }) {
+                Self::clear_common_table(table, helpers, budget);
+                for worker in pool {
+                    worker.clear_worker_state();
+                }
+                return;
+            }
+        }
+        for worker in pool {
+            worker.clear_with_workers(budget);
+        }
+    }
+
+    /// Temporarily release the helpers' handles so `Arc::get_mut` can prove
+    /// exclusivity. Even an external weak handle forces the locked path.
+    fn clear_common_table(
+        table: &mut Arc<SharedTranspositionTable>,
+        helpers: &mut [Self],
+        budget: usize,
+    ) {
+        // Counts are only an early exit. Only get_mut can authorize a sweep
+        // without locks, including when a weak reference can be upgraded.
+        if Arc::strong_count(table) != helpers.len() + 1 {
+            table.clear_with_workers(budget);
+            return;
+        }
+        // Keep the searchers valid without allocating another full table.
+        // All helpers share one tiny placeholder for the duration of the reset.
+        let Some(placeholder) = SharedTranspositionTable::try_new(1) else {
+            table.clear_with_workers(budget);
+            return;
+        };
+        let placeholder = Arc::new(placeholder);
+        let pool = RejoinTable { table, helpers };
+        for worker in &mut *pool.helpers {
+            worker.table = TableStorage::Shared(Arc::clone(&placeholder));
+        }
+        if let Some(owned) = Arc::get_mut(pool.table) {
+            owned.clear_exclusive(budget);
+        } else {
+            pool.table.clear_with_workers(budget);
+        }
+    }
+
     /// Used for clearing this worker's private search state without clearing
     /// its transposition table.
     ///
@@ -976,19 +1051,21 @@ struct SearchContext<'a, E> {
     /// target, and victim kind.
     capture_history: &'a mut [i16],
     /// Used for storing the one-ply piece-square continuation-history table.
-    continuation_one: &'a mut [i16],
+    continuation_one: &'a mut storage::ContinuationTable,
     /// Used for storing the two-ply piece-square continuation-history table.
-    continuation_two: &'a mut [i16],
+    continuation_two: &'a mut storage::ContinuationTable,
     /// Legal-move generation rows shared by negamax, quiescence and `ProbCut`.
-    move_scratch: Vec<Vec<Move>>,
+    move_scratch: &'a mut [Vec<Move>],
     /// Ordered moves and their exchange results survive descendant searches.
-    order_scratch: Vec<Vec<history::OrderedMove>>,
+    order_scratch: &'a mut [Vec<history::OrderedMove>],
+    /// Alternate rows for singular searches re-entering an occupied ply.
+    verification_scratch: &'a mut [Vec<history::OrderedMove>],
     /// Piece-square targets of quiet moves tried at each ply.
-    quiet_scratch: Vec<Vec<u16>>,
+    quiet_scratch: &'a mut [Vec<u16>],
     /// Used for the per-ply tried-capture bookkeeping buffer.
-    capture_scratch: Vec<Vec<usize>>,
+    capture_scratch: &'a mut [Vec<usize>],
     /// Four-ply piece-square continuation history used by quiet ordering.
-    continuation_four: &'a mut [i16],
+    continuation_four: &'a mut storage::ContinuationTable,
     /// Runtime settings shared with the searcher that owns this context.
     params: SearchParams,
     /// Residual cells laid out by side to move, structural table and key.
@@ -1024,7 +1101,7 @@ struct SearchContext<'a, E> {
     tt_pvs: [bool; MAX_SEARCH_PLY],
     /// Used for assembling an independent principal-variation suffix at each
     /// ply.
-    pv: Vec<Vec<Move>>,
+    pv: &'a mut [Vec<Move>],
     /// Used for holding the optional legal root subset applied by searchmoves
     /// and `MultiPV` exclusion.
     root_moves: Option<Box<[Move]>>,
@@ -1117,8 +1194,7 @@ impl<'a, E: SearchEvaluator> SearchContext<'a, E> {
         eval_cache: &'a mut EvaluationCache,
         ordering_history: &'a mut OrderingHistory,
     ) -> Result<Self, SearchError> {
-        ordering_history.clear();
-        let pv = try_empty_rows(MAX_SEARCH_PLY, 16)?;
+        ordering_history.prepare()?;
         let incremental_evaluator = evaluator.uses_incremental_search_state();
         let cache_position_scores =
             evaluator.evaluation_cache_policy() != EvaluationCachePolicy::Disabled;
@@ -1159,10 +1235,11 @@ impl<'a, E: SearchEvaluator> SearchContext<'a, E> {
             cache_position_scores,
             history: &mut ordering_history.butterfly,
             capture_history: &mut ordering_history.captures,
-            move_scratch: try_empty_rows(MAX_SEARCH_PLY + 1, 64)?,
-            order_scratch: try_empty_rows(MAX_SEARCH_PLY + 1, 64)?,
-            quiet_scratch: try_empty_rows(MAX_SEARCH_PLY + 1, 32)?,
-            capture_scratch: try_empty_rows(MAX_SEARCH_PLY + 1, 32)?,
+            move_scratch: &mut ordering_history.moves,
+            order_scratch: &mut ordering_history.ordered,
+            verification_scratch: &mut ordering_history.verification,
+            quiet_scratch: &mut ordering_history.quiets,
+            capture_scratch: &mut ordering_history.tried_captures,
             continuation_one: &mut ordering_history.one,
             continuation_two: &mut ordering_history.two,
             continuation_four: &mut ordering_history.four,
@@ -1176,7 +1253,7 @@ impl<'a, E: SearchEvaluator> SearchContext<'a, E> {
             static_evals: [NO_STATIC_SCORE; MAX_SEARCH_PLY],
             child_reductions: [0; MAX_SEARCH_PLY],
             tt_pvs: [false; MAX_SEARCH_PLY],
-            pv,
+            pv: &mut ordering_history.pv,
             root_moves: None,
             single_reply_root: false,
             partial_root: None,
@@ -1572,8 +1649,7 @@ impl<'a, E: SearchEvaluator> SearchContext<'a, E> {
                     failed_high,
                     self.params.root_fail_high_reduction,
                 ),
-                alpha,
-                beta,
+                (alpha, beta),
                 0,
                 true,
                 false,
@@ -1687,11 +1763,15 @@ impl<'a, E: SearchEvaluator> SearchContext<'a, E> {
             soft_millis = soft_millis.min(SINGLE_REPLY_SOFT_CAP_MILLIS);
         }
         let stable = stability_budget_millis(soft_millis, stable_iterations);
-        Duration::from_millis(falling_eval_budget_millis(
+        #[cfg(janus_research_tools)]
+        let stable = crate::search_math::falling_eval_budget_millis(
             stable,
             dropped,
             self.params.falling_eval_percent,
-        ))
+        );
+        #[cfg(not(janus_research_tools))]
+        let _ = dropped;
+        Duration::from_millis(stable)
     }
 
     /// Used for accounting one node and enforcing hard limits at bounded
@@ -1904,7 +1984,7 @@ impl<'a, E: SearchEvaluator> SearchContext<'a, E> {
     ) {
         // Record the verdict at a strengthened depth so shallower probes
         // reuse it instead of touching the tables again.
-        let stored_depth = depth_u16(depth + 6);
+        let stored_depth = depth_u16(depth + TABLEBASE_DEPTH_BONUS);
         self.table.store(
             tt_key,
             TtPayload::new(
@@ -1916,6 +1996,20 @@ impl<'a, E: SearchEvaluator> SearchContext<'a, E> {
             .with_pv(self.tt_pvs[ply]),
             self.generation,
         );
+    }
+
+    /// Resolve a node at the stack limit without entering another ply.
+    /// The caller counted this node but has not yet cleared its old line.
+    fn ply_limit_score(&mut self, position: &Position, ply: usize, null_node: bool) -> i32 {
+        self.pv[ply].clear();
+        let mut checks = position.check_info();
+        if !checks.has_legal_move() {
+            return terminal_score(checks.in_check(), ply_u16(ply));
+        }
+        if !null_node && self.is_search_draw(position, ply, position.key()) {
+            return 0;
+        }
+        self.static_score(position, ply)
     }
 
     /// Used for detecting rule draws, true game-history threefolds, and

@@ -2,6 +2,234 @@
 
 use super::*;
 
+/// Independent pre-move reference for the colored piece-square index.
+fn continuation_target(position: &Position, mv: Move) -> u16 {
+    let piece = position.piece_at(mv.from()).unwrap();
+    u16::try_from(piece.index() * 64 + usize::from(mv.to().index())).unwrap()
+}
+
+/// Compute the expected bucket without using ordering or the move record.
+fn capture_history_index(position: &Position, mv: Move) -> Option<usize> {
+    position.piece_at(mv.from())?;
+    let victim = captured_piece(position, mv)?;
+    Some(usize::from(continuation_target(position, mv)) * 6 + victim.kind.index())
+}
+
+/// With empty history the ordering term is symmetric. Each pair leaves
+/// and enters the same threat tier: pawn, minor or rook.
+#[test]
+fn quiet_ordering_weights_lesser_threats_in_both_directions() {
+    let stop = AtomicBool::new(false);
+    let mut evaluator = NeutralEvaluator;
+    let mut table = TableStorage::Local(TranspositionTable::new(16));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(1),
+        &stop,
+        &mut history,
+    );
+    let leave = Position::from_fen("7k/r7/4p3/1n1N1B2/3R4/Q7/6P1/1K6 w - - 0 1").unwrap();
+    let enter = Position::from_fen("7k/r7/4p3/1n6/4BN2/1Q1R4/6P1/1K6 w - - 0 1").unwrap();
+    let score = |position: &Position, uci| {
+        let mv = position.parse_uci_move(uci).unwrap();
+        context.move_order_score(position, mv, None, 0)
+    };
+    for (out, into, weight) in [
+        ("d5f4", "f4d5", 8192),
+        ("f5e4", "e4f5", 8192),
+        ("d4d3", "d3d4", 12288),
+        ("a3b3", "b3a4", 16384),
+    ] {
+        assert_eq!(score(&leave, out), weight, "{out}");
+        assert_eq!(score(&enter, into), -weight, "{into}");
+    }
+    // A queen stays threatened on a4. A rook on a4 faces only an equal.
+    assert_eq!(score(&leave, "a3a4"), 0);
+    assert_eq!(score(&leave, "d4a4"), 12288);
+    let exempt = ["g2g3", "b1c1"].map(|uci| enter.parse_uci_move(uci).unwrap());
+    assert!(context
+        .score_moves(&enter, &exempt, None, 0, &mut Vec::new())
+        .is_none());
+}
+
+/// Exercise both sides of the delta boundary with a neutral stand pat.
+/// The wider window still applies its changing threshold during iteration.
+#[test]
+fn narrow_quiescence_filters_only_fixed_delta_captures_before_ordering() {
+    let pawn = super::super::params::DELTA_MARGIN + evaluator_material_value(PieceKind::Pawn);
+    let mixed = "7k/8/8/3p1q2/4P3/8/8/K7 w - - 0 1";
+    let ep = "7k/8/8/5pP1/8/8/8/1K6 w - f6 0 25";
+    let promotion = "7k/P7/8/8/8/8/8/1K6 w - - 0 1";
+    let checked = "7k/8/8/8/8/8/1p6/K7 w - - 0 1";
+    for (fen, alpha, width, kept) in [
+        (mixed, pawn - 1, 1, 2),
+        (mixed, pawn, 1, 1),
+        (mixed, pawn, 2, 2),
+        (mixed, TB_WIN_THRESHOLD, 1, 2),
+        (ep, pawn - 1, 1, 1),
+        (ep, pawn, 1, 0),
+        (promotion, pawn, 1, 4),
+        (checked, pawn, 1, 3),
+    ] {
+        let mut position = Position::from_fen(fen).unwrap();
+        let mut search = OnePlySearch::new(
+            NeutralEvaluator,
+            TableStorage::Local(TranspositionTable::new(16)),
+            AtomicBool::new(false),
+        );
+        let mut context = search.context();
+        let score = context.quiescence(&mut position, alpha, alpha + width, 1, 0, false);
+        assert_eq!(score, Some(0), "{fen}");
+        let moves = &context.order_scratch[1];
+        assert_eq!(moves.len(), kept, "{fen} alpha={alpha} width={width}");
+        if fen == mixed && kept == 1 {
+            assert_eq!(moves[0].mv.to_string(), "e4f5");
+        }
+        assert_eq!(position.to_fen(), fen);
+    }
+}
+
+/// Compare against ordering the full tactical list and then pruning it.
+/// A hash move gets priority only if it survives both filters.
+#[test]
+fn quiescence_keeps_the_same_order_after_filtering() {
+    let mut search = OnePlySearch::classical(AtomicBool::new(false));
+    let context = search.context();
+    for (i, cell) in context.capture_history.iter_mut().enumerate() {
+        *cell = i16::try_from(i % 11).unwrap() * 500 - 2500;
+    }
+    let mut full = Vec::new();
+    let mut filtered = Vec::new();
+    for fen in [
+        "k7/8/2p5/3p4/4Q3/8/8/4K3 w - - 0 1",
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/1P4P1/8/8/8/8/1p4p1/R3K2R w KQkq - 0 1",
+        "7k/8/8/5pP1/8/8/8/1K6 w - f6 0 25",
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+    ] {
+        let board = Position::from_fen(fen).unwrap();
+        assert!(!board.check_info().in_check());
+        let moves = board.legal_tactical_moves();
+        for tt in std::iter::once(None).chain(moves.iter().copied().map(Some)) {
+            context.order_moves(&board, &moves, tt, 0, &mut full);
+            for limit in std::iter::once(None).chain(
+                PieceKind::ALL
+                    .into_iter()
+                    .map(|kind| Some(evaluator_material_value(kind))),
+            ) {
+                let expected: Vec<_> = full
+                    .iter()
+                    .map(|e| e.mv)
+                    .filter(|&mv| {
+                        if mv.promotion().is_some() {
+                            return true;
+                        }
+                        let victim = captured_piece(&board, mv).unwrap();
+                        let moving = board.piece_at(mv.from()).unwrap();
+                        !limit.is_some_and(|v| evaluator_material_value(victim.kind) <= v)
+                            && (material_value(victim.kind) >= material_value(moving.kind)
+                                || mailbox_static_exchange_eval::<false>(&board, mv) >= 0)
+                    })
+                    .collect();
+                context.order_quiescence_tactics(&board, &moves, tt, limit, &mut filtered);
+                let actual: Vec<_> = filtered.iter().map(|e| e.mv).collect();
+                assert_eq!(actual, expected, "{fen}, hash {tt:?}, limit {limit:?}");
+            }
+        }
+    }
+}
+
+/// White has a spare bishop, but it is boxed in by two blocked pawns.
+/// Both black pawns attack g2, the king's only unoccupied destination.
+#[test]
+fn stalemate_precedes_reverse_futility() {
+    assert_stalemate_cutoff(1);
+}
+
+/// Beyond the reverse futility depth a bishop qualifies for null-move
+/// pruning. Stalemate must resolve before a pass can spend another node.
+#[test]
+fn stalemate_precedes_null_move() {
+    assert_stalemate_cutoff(5);
+}
+
+/// Give a stalemated non-root node just enough budget to enter the search.
+fn assert_stalemate_cutoff(depth: i32) {
+    let fen = "k7/8/8/8/8/5p1p/5P1P/6BK w - - 0 1";
+    let mut position = Position::from_fen(fen).unwrap();
+    assert!(!position.in_check(position.side_to_move()));
+    assert!(position.legal_moves().is_empty());
+    let stop = AtomicBool::new(false);
+    let mut evaluator = Classical;
+    assert!(evaluator.evaluate(&position) >= 190);
+    let mut table = TableStorage::Local(TranspositionTable::new(1024));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let mut context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(5).with_nodes(1),
+        &stop,
+        &mut history,
+    );
+    assert_eq!(
+        context.negamax(&mut position, depth, (99, 100), 1, false, false),
+        Some(0),
+        "depth {depth}"
+    );
+    assert_eq!(context.nodes, 1);
+    assert_eq!(position.to_fen(), fen);
+}
+
+/// At the hard ply limit both entry points must still recognize a terminal
+/// board or an available draw. A search-only pass skips draw claims.
+#[test]
+fn ply_limit_keeps_terminal_scores_and_clears_the_line() {
+    let ply = MAX_SEARCH_PLY - 2;
+    for (fen, null_node, expected) in [
+        (
+            "7k/6Q1/6K1/8/8/8/8/8 b - - 100 80",
+            false,
+            -MATE_SCORE + ply_i32(ply),
+        ),
+        ("7k/5Q2/6K1/8/8/8/8/8 b - - 0 80", true, 0),
+        ("4k2r/8/8/8/8/8/8/R3K3 w - - 100 80", false, 0),
+        ("4k2r/8/8/8/8/8/8/R3K3 w - - 100 80", true, 500),
+        ("4k2r/8/8/8/8/8/8/R3K3 w - - 0 80", false, 500),
+    ] {
+        let mut position = Position::from_fen(fen).unwrap();
+        let stop = AtomicBool::new(false);
+        let mut evaluator = WhiteAdvantageEvaluator(500);
+        let mut table = TableStorage::Local(TranspositionTable::new(1024));
+        let mut history = OrderingHistory::try_new().unwrap();
+        let mut context = SearchContext::for_test(
+            &mut evaluator,
+            &mut table,
+            shallow_limits(1),
+            &stop,
+            &mut history,
+        );
+        for tactical in [false, true] {
+            context.pv[ply].push(Position::start().legal_moves()[0]);
+            let score = if tactical {
+                context.quiescence(&mut position, -INFINITY, INFINITY, ply, 0, null_node)
+            } else {
+                context.negamax(
+                    &mut position,
+                    1,
+                    (-INFINITY, INFINITY),
+                    ply,
+                    false,
+                    null_node,
+                )
+            };
+            assert_eq!(score, Some(expected), "{fen}, tactical={tactical}");
+            assert!(context.pv[ply].is_empty());
+        }
+    }
+}
+
 /// Used for verifying that the rule-50 key ignores low clocks and the
 /// fullmove number, changes once per bucket after that, and puts the
 /// score guard exactly on a bucket edge.
@@ -132,7 +360,7 @@ fn main_search_preserves_a_losing_capture_that_gives_check() {
     let mut context = search.context();
 
     context
-        .negamax(&mut position, 1, -100, 100, 1, false, false)
+        .negamax(&mut position, 1, (-100, 100), 1, false, false)
         .expect("bounded checking-capture search completes");
 
     assert_eq!(context.losing_capture_prunes, 0);
@@ -166,7 +394,7 @@ fn a_quiet_checking_move_survives_shallow_futility() {
     // The zero static evaluation sits 400 below alpha, inside the futility
     // margin for every quiet move of this depth-1 node.
     context
-        .negamax(&mut position, 1, 400, 401, 1, false, false)
+        .negamax(&mut position, 1, (400, 401), 1, false, false)
         .expect("bounded futility search completes");
 
     assert!(
@@ -263,6 +491,62 @@ fn capture_history_index_covers_colored_movers_victims_and_en_passant() {
     assert_eq!(capture_history_index(&Position::start(), white_ep), None);
 }
 
+/// Ordering can skip a table move or the only move in a list. All paths
+/// must agree with the board and with the move record after playing it.
+#[test]
+fn played_move_history_matches_pre_move_lookup() {
+    let stop = AtomicBool::new(false);
+    let mut evaluator = NeutralEvaluator;
+    let mut table = TableStorage::Local(TranspositionTable::new(16));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(1),
+        &stop,
+        &mut history,
+    );
+    let mut row = Vec::new();
+    for fen in [
+        janus_core::START_FEN,
+        "r3k2r/8/8/8/8/8/8/R3K2R b KQkq - 0 1",
+        "r1k4r/8/8/8/8/8/8/R1K4R w HAha - 0 1",
+        // The knight and the pawn can both reach d6. Only the pawn captures.
+        "7k/8/8/3pP3/2N5/8/8/K7 w - d6 0 2",
+        "4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1",
+        "1r5k/P7/8/8/8/8/8/K7 w - - 0 1",
+    ] {
+        let mut position = Position::from_fen(fen).unwrap();
+        let moves = position.legal_moves();
+        for &mv in &moves {
+            let capture = capture_history_index(&position, mv);
+            let target = continuation_target(&position, mv);
+            for (list, tt) in [
+                (moves.as_slice(), None),
+                (moves.as_slice(), Some(mv)),
+                (std::slice::from_ref(&mv), None),
+            ] {
+                context.score_moves(&position, list, tt, 0, &mut row);
+                let entry = row.iter().find(|entry| entry.mv == mv).unwrap();
+                assert_eq!(
+                    entry.exchange.is_capture(&position, mv),
+                    capture.is_some(),
+                    "{fen} {mv:?} TT {tt:?}"
+                );
+            }
+            let undo = position.make_move(mv).unwrap();
+            let played = history::piece_square_target(undo.moved_piece(), mv);
+            assert_eq!(played, target);
+            assert_eq!(
+                undo.captured()
+                    .map(|(victim, _)| history::capture_bucket(played, victim.kind)),
+                capture
+            );
+            position.unmake_move(mv, undo);
+        }
+    }
+}
+
 /// Used for verifying that a Chess960 castle, encoded as the king landing on
 /// its own rook, is a non-capture to every exchange and history helper.
 ///
@@ -288,6 +572,7 @@ fn chess960_castle_is_not_a_capture_to_exchange_or_history_helpers() {
         assert_eq!(capture_history_index(&position, castle), None);
         assert_eq!(quiet_exchange_eval::<false>(&position, castle), 0);
         assert_eq!(quiet_exchange_eval::<true>(&position, castle), 0);
+        assert!(!QuietThreats::new(&position, None).below(&position, castle, -10));
     }
 
     let real = Position::from_fen("2k5/8/8/8/8/8/8/6Kr w - - 0 1").unwrap();
@@ -332,7 +617,7 @@ fn searched_chess960_castle_leaves_capture_history_untouched() {
     context.root_moves = Some(vec![castle].into_boxed_slice());
 
     let score = context
-        .negamax(&mut position, 2, -INFINITY, INFINITY, 0, true, false)
+        .negamax(&mut position, 2, (-INFINITY, INFINITY), 0, true, false)
         .expect("bounded Chess960 castle search completes");
 
     assert!(score > -INFINITY);
@@ -416,7 +701,7 @@ fn searched_best_capture_activates_depth_squared_history() {
     context.root_moves = Some(vec![capture].into_boxed_slice());
 
     let score = context
-        .negamax(&mut position, 2, -INFINITY, INFINITY, 0, true, false)
+        .negamax(&mut position, 2, (-INFINITY, INFINITY), 0, true, false)
         .expect("bounded capture-history activation search completes");
 
     assert!(score > -INFINITY);
@@ -451,14 +736,14 @@ fn quiet_tt_beta_cutoff_teaches_butterfly_and_continuation_history() {
     context.path_context[1] = prior_context;
 
     let score = context
-        .negamax(&mut position, 4, 0, 100, 1, false, false)
+        .negamax(&mut position, 4, (0, 100), 1, false, false)
         .expect("depth-qualified TT cutoff completes");
 
     assert_eq!(score, 200);
     assert_eq!(context.nodes, 1);
     assert_eq!(context.history[history_index(cutoff_move)], 16);
     assert_eq!(
-        context.continuation_one[continuation_index(prior_context, cutoff_target)],
+        context.continuation_one.cells()[continuation_index(prior_context, cutoff_target)],
         16
     );
     assert_eq!(context.tt_predecessor_penalties, 0);
@@ -494,27 +779,27 @@ fn quiet_tt_beta_cutoff_penalizes_first_quiet_predecessor_contexts() {
     context.first_quiet_predecessor[3] = true;
 
     let score = context
-        .negamax(&mut position, 4, 0, 100, 3, false, false)
+        .negamax(&mut position, 4, (0, 100), 3, false, false)
         .expect("depth-qualified TT refutation completes");
 
     assert_eq!(score, 200);
     assert_eq!(context.nodes, 1);
     assert_eq!(context.tt_predecessor_penalties, 1);
     assert_eq!(
-        context.continuation_one[continuation_index(one_ply_prior, predecessor)],
+        context.continuation_one.cells()[continuation_index(one_ply_prior, predecessor)],
         -16
     );
     assert_eq!(
-        context.continuation_two[continuation_index(two_ply_prior, predecessor)],
+        context.continuation_two.cells()[continuation_index(two_ply_prior, predecessor)],
         -16
     );
     assert_eq!(context.history[history_index(cutoff_move)], 16);
     assert_eq!(
-        context.continuation_one[continuation_index(predecessor, cutoff_target)],
+        context.continuation_one.cells()[continuation_index(predecessor, cutoff_target)],
         16
     );
     assert_eq!(
-        context.continuation_two[continuation_index(one_ply_prior, cutoff_target)],
+        context.continuation_two.cells()[continuation_index(one_ply_prior, cutoff_target)],
         16
     );
 }
@@ -551,18 +836,18 @@ fn tt_fail_low_does_not_reward_quiet_history() {
     context.first_quiet_predecessor[3] = true;
 
     let score = context
-        .negamax(&mut position, 4, -100, 0, 3, false, false)
+        .negamax(&mut position, 4, (-100, 0), 3, false, false)
         .expect("depth-qualified TT fail-low completes");
 
     assert_eq!(score, -200);
     assert_eq!(context.nodes, 1);
     assert_eq!(context.history[history_index(stored_move)], 0);
     assert_eq!(
-        context.continuation_one[continuation_index(prior_context, stored_target)],
+        context.continuation_one.cells()[continuation_index(prior_context, stored_target)],
         0
     );
     assert_eq!(
-        context.continuation_one[continuation_index(older_context, prior_context)],
+        context.continuation_one.cells()[continuation_index(older_context, prior_context)],
         0
     );
     assert_eq!(context.tt_predecessor_penalties, 0);
@@ -594,13 +879,13 @@ fn tt_refutation_without_move_or_qualified_predecessor_does_not_apply_malus() {
     context.first_quiet_predecessor[2] = true;
 
     let score = context
-        .negamax(&mut position, 4, 0, 100, 2, false, false)
+        .negamax(&mut position, 4, (0, 100), 2, false, false)
         .expect("move-less TT beta cutoff completes");
 
     assert_eq!(score, 200);
     assert_eq!(context.tt_predecessor_penalties, 0);
     assert_eq!(
-        context.continuation_one[continuation_index(prior, predecessor)],
+        context.continuation_one.cells()[continuation_index(prior, predecessor)],
         0
     );
 
@@ -608,7 +893,7 @@ fn tt_refutation_without_move_or_qualified_predecessor_does_not_apply_malus() {
     context.penalize_first_quiet_predecessor(4, 2);
     assert_eq!(context.tt_predecessor_penalties, 0);
     assert_eq!(
-        context.continuation_one[continuation_index(prior, predecessor)],
+        context.continuation_one.cells()[continuation_index(prior, predecessor)],
         0
     );
 }
@@ -623,32 +908,38 @@ fn principal_variation_lmr_retains_existing_full_depth_exemptions() {
         move_kind: LmrMove::Quiet,
         depth: 8,
         searched: 8,
-        min_searched: RELEASED_LMR_MIN_SEARCHED,
-        history_score: 0,
         improving: true,
-        continuation_score: 0,
         child_depth: 7,
     };
-    let cut_reduction = late_move_reduction_for(cut_context);
-    let pv_reduction = late_move_reduction_for(LateMoveReductionContext {
-        node: LmrNode::PrincipalVariation,
-        ..cut_context
-    });
+    let cut_reduction = late_move_reduction_for(cut_context, || (0, 0));
+    let pv_reduction = late_move_reduction_for(
+        LateMoveReductionContext {
+            node: LmrNode::PrincipalVariation,
+            ..cut_context
+        },
+        || (0, 0),
+    );
 
     assert!(cut_reduction > 1);
     assert_eq!(pv_reduction, cut_reduction - 1);
     assert_eq!(
-        late_move_reduction_for(LateMoveReductionContext {
-            in_check: true,
-            ..cut_context
-        }),
+        late_move_reduction_for(
+            LateMoveReductionContext {
+                in_check: true,
+                ..cut_context
+            },
+            || (0, 0)
+        ),
         0
     );
     assert_eq!(
-        late_move_reduction_for(LateMoveReductionContext {
-            move_kind: LmrMove::Tactical,
-            ..cut_context
-        }),
+        late_move_reduction_for(
+            LateMoveReductionContext {
+                move_kind: LmrMove::Tactical,
+                ..cut_context
+            },
+            || (0, 0)
+        ),
         0
     );
 }
@@ -663,10 +954,7 @@ fn lmr_honours_every_full_depth_exemption() {
         move_kind: LmrMove::Quiet,
         depth: 8,
         searched: 8,
-        min_searched: RELEASED_LMR_MIN_SEARCHED,
-        history_score: 0,
         improving: true,
-        continuation_score: 0,
         child_depth: 7,
     };
     for exempt in [
@@ -684,7 +972,10 @@ fn lmr_honours_every_full_depth_exemption() {
             ..base
         },
     ] {
-        assert_eq!(late_move_reduction_for(exempt), 0);
+        assert_eq!(
+            late_move_reduction_for(exempt, || unreachable!("exempt move read history")),
+            0
+        );
     }
 }
 
@@ -699,18 +990,17 @@ fn released_lmr_never_extends_over_the_input_grid() {
                     for improving in [false, true] {
                         for node in [LmrNode::Cut, LmrNode::PrincipalVariation] {
                             let context = LateMoveReductionContext {
-                                min_searched: RELEASED_LMR_MIN_SEARCHED,
                                 node,
                                 in_check: false,
                                 move_kind: LmrMove::Quiet,
                                 depth,
                                 searched,
-                                history_score,
                                 improving,
-                                continuation_score,
                                 child_depth: depth - 1,
                             };
-                            let released = late_move_reduction_for(context);
+                            let released = late_move_reduction_for(context, || {
+                                (history_score, continuation_score)
+                            });
                             assert!((0..=depth - 1).contains(&released));
                         }
                     }
@@ -777,7 +1067,7 @@ fn shallow_tt_bound_tightens_rfp_without_replacing_raw_static_eval() {
         calls: usize,
     }
 
-    impl SearchEvaluator for ZeroEvaluator {
+    impl Evaluator for ZeroEvaluator {
         /// Used for returning zero while counting each evaluation call.
         ///
         /// # Arguments
@@ -792,6 +1082,8 @@ fn shallow_tt_bound_tightens_rfp_without_replacing_raw_static_eval() {
             0
         }
     }
+
+    impl SearchEvaluator for ZeroEvaluator {}
 
     let mut position = Position::start();
     let stop = AtomicBool::new(false);
@@ -812,7 +1104,7 @@ fn shallow_tt_bound_tightens_rfp_without_replacing_raw_static_eval() {
     );
 
     let score = context
-        .negamax(&mut position, 1, -1_000, 100, 1, false, false)
+        .negamax(&mut position, 1, (-1_000, 100), 1, false, false)
         .expect("bounded RFP activation search completes");
 
     assert_eq!(score, 500);
@@ -843,7 +1135,7 @@ fn shallow_tt_bound_rejects_tablebase_estimate_and_searches_children() {
     );
 
     let score = context
-        .negamax(&mut position, 1, -1_000, 100, 1, false, false)
+        .negamax(&mut position, 1, (-1_000, 100), 1, false, false)
         .expect("bounded search completes");
 
     assert_eq!(score, 0);
@@ -925,8 +1217,7 @@ fn deep_null_fail_high_is_verified_and_restores_the_root_position() {
         .negamax(
             &mut position,
             NULL_MOVE_VERIFICATION_MIN_DEPTH,
-            -1,
-            0,
+            (-1, 0),
             0,
             false,
             false,
@@ -950,7 +1241,7 @@ fn rejected_null_verification_resumes_the_ordinary_move_search() {
         root_key: u64,
     }
 
-    impl SearchEvaluator for RootOptimisticEvaluator {
+    impl Evaluator for RootOptimisticEvaluator {
         /// Used for scoring the root and Black-to-move nodes high while
         /// penalizing other White-to-move nodes.
         ///
@@ -970,6 +1261,8 @@ fn rejected_null_verification_resumes_the_ordinary_move_search() {
             }
         }
     }
+
+    impl SearchEvaluator for RootOptimisticEvaluator {}
 
     let mut position = Position::from_fen("4k2r/8/8/8/8/8/8/R3K3 w - - 0 1").unwrap();
     let original_fen = position.to_fen();
@@ -995,8 +1288,7 @@ fn rejected_null_verification_resumes_the_ordinary_move_search() {
         .negamax(
             &mut position,
             NULL_MOVE_VERIFICATION_MIN_DEPTH,
-            -1,
-            0,
+            (-1, 0),
             0,
             false,
             false,
@@ -1055,7 +1347,7 @@ fn tt_pv_initialization_and_inheritance_exempt_reverse_futility() {
             &mut ordering_history,
         );
         context.tt_pvs[1] = !expected_pv;
-        let score = context.negamax(&mut position, 1, -101, -100, 1, pv_node, false);
+        let score = context.negamax(&mut position, 1, (-101, -100), 1, pv_node, false);
         assert_eq!(score, Some(0));
         assert_eq!(context.tt_pvs[1], expected_pv);
         assert_eq!(context.nodes > 1, expected_pv);
@@ -1100,7 +1392,7 @@ fn quiescence_replacement_preserves_probed_tt_pv() {
                 );
                 context.tt_pvs[1] = !was_pv;
                 assert_eq!(
-                    context.quiescence(&mut position, alpha, beta, 1, 0, true, false, None),
+                    context.quiescence(&mut position, alpha, beta, 1, 0, false),
                     Some(0),
                 );
                 let hit = context.table.probe(position.tt_key()).unwrap();
@@ -1252,11 +1544,20 @@ fn singular_verification_runs_once_and_stores_the_full_depth_bound() {
     );
 
     let score = context
-        .negamax(&mut position, SINGULAR_MIN_DEPTH, 150, 300, 1, false, false)
+        .negamax(
+            &mut position,
+            SINGULAR_MIN_DEPTH,
+            (150, 300),
+            1,
+            false,
+            false,
+        )
         .expect("bounded singular verification search completes");
 
     assert!(score < 300);
     assert_eq!(context.singular_verifications, 1);
+    assert!(context.verification_scratch[1].capacity() > 0);
+    assert!(context.order_scratch[1].capacity() >= 64);
     assert!(context.excluded_moves.iter().all(|slot| *slot == NO_MOVE));
     assert_eq!(position.to_fen(), original_fen);
     let hit = context
@@ -1280,6 +1581,7 @@ fn cancelled_singular_verification_restores_its_exclusion_slot() {
     let mut search = OnePlySearch::classical(AtomicBool::new(true));
     let mut context = search.context();
 
+    let order_row = context.order_scratch[3].as_ptr();
     let singular_beta = 200 - SINGULAR_MARGIN * SINGULAR_MIN_DEPTH / 64;
     assert_eq!(
         context.singular_verification_value(
@@ -1292,6 +1594,7 @@ fn cancelled_singular_verification_restores_its_exclusion_slot() {
         None
     );
     assert_eq!(context.singular_verifications, 1);
+    assert_eq!(context.order_scratch[3].as_ptr(), order_row);
     assert!(context.excluded_moves.iter().all(|slot| *slot == NO_MOVE));
     assert_eq!(position.to_fen(), original_fen);
 }
@@ -1318,7 +1621,14 @@ fn excluded_forced_move_fails_low_at_alpha_without_a_tt_store() {
     context.excluded_moves[2] = only_move.raw();
     context.tt_pvs[2] = true;
 
-    let score = context.negamax(&mut position, SINGULAR_MIN_DEPTH, -75, 75, 2, false, false);
+    let score = context.negamax(
+        &mut position,
+        SINGULAR_MIN_DEPTH,
+        (-75, 75),
+        2,
+        false,
+        false,
+    );
 
     assert_eq!(score, Some(-75));
     assert_eq!(context.nodes, 1);
@@ -1358,8 +1668,7 @@ fn active_exclusion_suppresses_tt_cutoff_store_and_recursive_singular() {
         .negamax(
             &mut position,
             SINGULAR_MIN_DEPTH,
-            -100,
-            100,
+            (-100, 100),
             1,
             false,
             false,
@@ -1415,7 +1724,14 @@ fn failed_high_singular_verification_returns_the_multi_cut_value() {
     );
 
     let score = context
-        .negamax(&mut position, SINGULAR_MIN_DEPTH, -100, 100, 1, true, false)
+        .negamax(
+            &mut position,
+            SINGULAR_MIN_DEPTH,
+            (-100, 100),
+            1,
+            true,
+            false,
+        )
         .expect("bounded multi-cut search completes");
 
     assert_eq!(
@@ -1436,4 +1752,214 @@ fn failed_high_singular_verification_returns_the_multi_cut_value() {
     );
     assert_eq!(score_from_tt(hit.payload.score(), 1), 500);
     assert_eq!(hit.payload.bound(), Bound::Lower);
+}
+
+/// Compare both orderers with an independent stable sort of the old
+/// per-move scores. Check the exchange attached to each emitted capture.
+#[test]
+fn full_and_deferred_ordering_match_the_stable_reference() {
+    let stop = AtomicBool::new(false);
+    let mut evaluator = NeutralEvaluator;
+    let mut table = TableStorage::Local(TranspositionTable::new(16));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(1),
+        &stop,
+        &mut history,
+    );
+    let mut row = Vec::new();
+    for fen in [
+        janus_core::START_FEN,
+        "r3k2r/p1ppqpb1/bn2pnp1/3PN3/1p2P3/2N2Q1p/PPPBBPPP/R3K2R w KQkq - 0 1",
+        "r3k2r/1P4P1/8/8/8/8/1p4p1/R3K2R w KQkq - 0 1",
+        "rnbqkbnr/ppp1p1pp/8/3pPp2/8/8/PPPP1PPP/RNBQKBNR w KQkq f6 0 3",
+    ] {
+        let position = Position::from_fen(fen).unwrap();
+        let moves = position.legal_moves();
+        for tt_move in std::iter::once(None).chain(moves.iter().copied().map(Some)) {
+            let mut reference = moves.clone();
+            reference.sort_by_key(|&mv| {
+                std::cmp::Reverse(context.move_order_score(&position, mv, tt_move, 0))
+            });
+            context.order_moves(&position, &moves, tt_move, 0, &mut row);
+            assert!(row
+                .iter()
+                .map(|entry| entry.mv)
+                .eq(reference.iter().copied()));
+            context.score_moves(&position, &moves, tt_move, 0, &mut row);
+            let actual: Vec<_> = history::OrderedMove::best_first(&mut row)
+                .map(|entry| {
+                    assert_eq!(
+                        entry.exchange.score(&position, entry.mv),
+                        mailbox_static_exchange_eval::<false>(&position, entry.mv)
+                    );
+                    entry.mv
+                })
+                .collect();
+            assert_eq!(actual, reference, "{fen}, TT {tt_move:?}");
+        }
+    }
+}
+
+/// All four promotions share their source and destination. Only the exact
+/// table move should get priority, even for an underpromotion.
+#[test]
+fn table_priority_distinguishes_promotions_and_missing_moves() {
+    let position = Position::from_fen("7k/P7/8/8/8/8/8/K7 w - - 0 1").unwrap();
+    let moves = position.legal_tactical_moves();
+    assert_eq!(moves.len(), 4);
+    let mut search = OnePlySearch::classical(AtomicBool::new(false));
+    let context = search.context();
+    let mut row = Vec::new();
+    let queen = position.parse_uci_move("a7a8q").unwrap();
+    let unrelated = position.parse_uci_move("a1b1").unwrap();
+    for tt_move in [None, Some(unrelated)] {
+        context.order_moves(&position, &moves, tt_move, 1, &mut row);
+        assert_eq!(row[0].mv, queen);
+    }
+    for &mv in &moves {
+        context.order_moves(&position, &moves, Some(mv), 1, &mut row);
+        assert_eq!(row[0].mv, mv);
+        if mv != queen {
+            assert_eq!(row[1].mv, queen);
+        }
+    }
+}
+
+/// A null move must contribute no history. The fourth predecessor affects
+/// ordering but never the two-row score used for reductions.
+#[test]
+fn quiet_ordering_uses_the_right_rows_across_null_moves() {
+    let position = Position::start();
+    let mv = position.parse_uci_move("e2e4").unwrap();
+    let target = continuation_target(&position, mv);
+    let stop = AtomicBool::new(false);
+    let mut evaluator = NeutralEvaluator;
+    let mut table = TableStorage::Local(TranspositionTable::new(16));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let mut context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(1),
+        &stop,
+        &mut history,
+    );
+
+    let last = u16::try_from(history::CONTINUATION_BUCKETS - 1).unwrap();
+    context.path_context[1..=4].copy_from_slice(&[0, NO_CONTINUATION, last, 1]);
+    context.continuation_one.row_mut(0)[usize::from(target)] = 23;
+    context.continuation_two.row_mut(0)[usize::from(target)] = -31;
+    context.continuation_four.row_mut(0)[usize::from(target)] = 87;
+    context.continuation_one.row_mut(last)[usize::from(target)] = -11;
+    context.continuation_two.row_mut(last)[usize::from(target)] = 22;
+    context.history[history_index(mv)] = 9;
+    for (ply, reduction, ordering) in [
+        (0, 0, 9),
+        (1, 23, 32),
+        (2, -31, -22),
+        (3, -11, -2),
+        (4, 22, 118),
+    ] {
+        assert_eq!(context.continuation_score(ply, target), reduction);
+        assert_eq!(context.move_order_score(&position, mv, None, ply), ordering);
+    }
+}
+
+/// A context fixes the mover's color at each lookback distance, even
+/// when a null move lies between the two real moves. Every reachable
+/// pair must own a distinct cell in its table.
+#[test]
+fn continuation_layout_is_bijective_on_alternating_sides() {
+    const SIDE: usize = 6 * 64;
+    let history = OrderingHistory::try_new().unwrap();
+    for (distance, table) in [(1, &history.one), (2, &history.two), (4, &history.four)] {
+        assert_eq!(table.cells().len(), 2 * SIDE * SIDE);
+        let mut used = vec![false; table.cells().len()];
+        for prior in 0..2 * SIDE {
+            let color = (prior / SIDE + distance) % 2;
+            for local in 0..SIDE {
+                let target = color * SIDE + local;
+                let index = continuation_index(
+                    u16::try_from(prior).unwrap(),
+                    u16::try_from(target).unwrap(),
+                );
+                assert!(!used[index]);
+                used[index] = true;
+            }
+        }
+        assert!(used.into_iter().all(|cell| cell));
+    }
+}
+
+/// A stale or caller-supplied table move must never train the opposite
+/// color's history just because the piece type and destination fit.
+#[test]
+fn opponent_move_at_a_table_cutoff_cannot_train_quiet_history() {
+    let board = Position::start();
+    let wrong = "e7e5".parse::<Move>().unwrap();
+    let stop = AtomicBool::new(false);
+    let mut evaluator = NeutralEvaluator;
+    let mut table = TableStorage::Local(TranspositionTable::new(16));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let mut context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(3),
+        &stop,
+        &mut history,
+    );
+    context.path_context[1] = 400;
+    context.update_tt_cutoff_history(&board, wrong, 3, 1);
+    assert_eq!(context.history[history_index(wrong)], 0);
+    assert!(context.continuation_one.cells().iter().all(|&x| x == 0));
+    let right = board.parse_uci_move("e2e4").unwrap();
+    context.update_tt_cutoff_history(&board, right, 3, 1);
+    assert_eq!(
+        context.continuation_score(1, continuation_target(&board, right)),
+        9
+    );
+}
+
+/// Both colors must read the same cells that quiet updates wrote. Check
+/// each distance in the middle of a real line, including a black target.
+#[test]
+fn continuation_updates_reach_ordering_and_reductions_for_both_sides() {
+    let stop = AtomicBool::new(false);
+    let mut evaluator = NeutralEvaluator;
+    let mut table = TableStorage::Local(TranspositionTable::new(16));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let mut context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(6),
+        &stop,
+        &mut history,
+    );
+    let mut board = Position::start();
+    for (ply, text) in ["d2d4", "d7d5", "g1f3", "g8f6", "c2c4", "e7e6"]
+        .into_iter()
+        .enumerate()
+    {
+        let mv = board.parse_uci_move(text).unwrap();
+        let target = continuation_target(&board, mv);
+        if ply >= 4 {
+            let alternative = if ply == 4 { "c2c3" } else { "e7e5" };
+            let other = board.parse_uci_move(alternative).unwrap();
+            let tried = [target, continuation_target(&board, other)];
+            context.update_continuation(ply, Some(target), &tried, 3);
+            // Ordering includes all three rows. Reductions omit the fourth ply.
+            for (candidate, sign) in [(mv, 1), (other, -1)] {
+                let t = continuation_target(&board, candidate);
+                assert_eq!(context.continuation_score(ply, t), sign * 18);
+                assert_eq!(
+                    context.move_order_score(&board, candidate, None, ply),
+                    sign * 27
+                );
+            }
+        }
+        context.path_context[ply + 1] = target;
+        board.make_move(mv).unwrap();
+    }
 }

@@ -4,7 +4,7 @@ members = ["crates/janus-*"]
 default-members = ["crates/janus-core", "crates/janus-engine", "crates/janus-uci", "crates/janus-simd"]
 
 [workspace.package]
-version = "2026.12.18"
+version = "2026.12.24"
 edition = "2021"
 rust-version = "1.75"
 authors = ["LenniAConrad"]

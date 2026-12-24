@@ -88,11 +88,8 @@ impl PolicyValue {
     }
 }
 
-/// Position evaluation contract for MCTS and general position scoring.
-///
-/// Implementations may keep reusable scratch state, hence the mutable
-/// receiver. The trait is `Send` so the search coordinator can own one
-/// evaluator per worker.
+/// Static evaluation shared by both search modes. Each worker may own
+/// mutable scratch space while sharing immutable weights.
 pub trait Evaluator: Send {
     /// Used for scoring a position from the side-to-move perspective.
     ///
@@ -109,7 +106,11 @@ pub trait Evaluator: Send {
     ///
     /// The static score from the side to move, in the evaluator's unit.
     fn evaluate(&mut self, position: &Position) -> i32;
+}
 
+/// Policy, game outcome and path history used by MCTS. Scalar evaluators
+/// can use the defaults to derive a value from the shared static score.
+pub trait MctsEvaluator: Evaluator {
     /// Used for returning an optional move-ordering term consumed by
     /// handcrafted MCTS priors.
     ///
@@ -171,7 +172,7 @@ pub trait Evaluator: Send {
     /// Used for returning a combined value and optional neural policy
     /// prediction.
     ///
-    /// The default passes [`Self::evaluate`] to
+    /// The default passes [`Evaluator::evaluate`] to
     /// [`PolicyValue::from_centipawns`] and supplies no policy logits. It uses
     /// that fixed heuristic conversion even when the evaluator's native unit
     /// is not a centipawn; this is not a model-specific calibration.
@@ -280,12 +281,12 @@ pub enum EvaluationCachePolicy {
 /// Narrow evaluator contract consumed by alpha-beta search.
 ///
 /// Implementations must be position-pure for the duration of a search: calling
-/// [`SearchEvaluator::evaluate`] again for the same complete position must
+/// [`Evaluator::evaluate`] again for the same complete position must
 /// return the same score. The mutable receiver may own scratch buffers or
 /// internal caches, but [`SearchEvaluator::quiet_move_order_prior`] must not
 /// depend on side effects from the most recent evaluation. Alpha-beta relies on
 /// this contract when it reuses exact-key static evaluations.
-pub trait SearchEvaluator: Send {
+pub trait SearchEvaluator: Evaluator {
     /// Used for declaring the identity and lifetime under which static scores may be
     /// reused. The default admits no static cache and no cross-root learned
     /// score reuse; scratch allocation may still survive between searches.
@@ -293,43 +294,6 @@ pub trait SearchEvaluator: Send {
     /// The policy must stay fixed while that search is active.
     fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
         EvaluationCachePolicy::Disabled
-    }
-
-    /// Used for scoring a position from the side-to-move perspective.
-    ///
-    /// The unit is the evaluator's own: the search compares scores only with
-    /// other scores from the same evaluator and never converts them. The
-    /// result must lie strictly inside the static band the search clamps to,
-    /// far below the mate and tablebase bands.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// The static score from the side to move, in the evaluator's unit.
-    fn evaluate(&mut self, position: &Position) -> i32;
-
-    /// Used for scoring a position when the caller can tolerate an
-    /// approximation outside `(alpha, beta)`.
-    ///
-    /// The default returns the exact evaluation, including for Classical.
-    /// A custom implementation may return an approximation outside the
-    /// window. Only exact values are safe to reuse across windows. The
-    /// search calls the exact methods directly.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    /// * `_alpha` - lower bound the caller is searching against
-    /// * `_beta` - upper bound the caller is searching against
-    ///
-    /// # Returns
-    ///
-    /// The score in this evaluator's native unit and whether it is exact.
-    fn evaluate_windowed(&mut self, position: &Position, _alpha: i32, _beta: i32) -> (i32, bool) {
-        (self.evaluate(position), true)
     }
 
     /// Used for initializing optional evaluator-owned state for one root
@@ -444,6 +408,8 @@ pub trait SearchEvaluator: Send {
 /// evaluator.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MaterialEvaluator;
+
+impl MctsEvaluator for MaterialEvaluator {}
 
 impl Evaluator for MaterialEvaluator {
     /// Used for scoring the position as a plain material count in centipawns.

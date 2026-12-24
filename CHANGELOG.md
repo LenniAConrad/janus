@@ -16,6 +16,112 @@ baseline of the time, at the stated time control, quoted from the ledger with
 their 95 % intervals. They are not ratings, and gains measured against
 successive baselines do not add up.
 
+## [2026-12-24]
+
+### Added
+
+- Build a single executable with your own compatible SMALLNNUE network
+  using `make EMBED_NNUE=path/to/network.nnue` (`f4c1b542`). Set
+  `Eval File` to `<embedded>` to restore it after trying another network.
+
+### Changed
+
+- Packages keep the user guides and logo. The old terminal recording,
+  banner and social previews are available in the December 18 release
+  (`aab9953c`).
+- UpstreamNNUE and SF19NNUE share the code that builds their threat
+  tables. Building one table avoids 768 temporary allocations. Both
+  tables matched their previous contents byte for byte (`6dd3dc0c`).
+- Sending a search to the worker thread now takes two fewer heap
+  allocations. On the tested Linux build that saved 512 bytes of
+  allocation requests per alpha-beta search and 488 per MCTS search
+  (`5ec56c5e`).
+- Janus does fewer checks on quiet piece moves and double pawn pushes.
+  Making and undoing moves used 6.5–7.4% less CPU time in isolated
+  tests and 1.8% less when replaying complete games (`b0fa7f74`).
+- Classical evaluation reuses each lone queen's attack map to score
+  pressure from bishops and rooks. In a repeat benchmark the threat
+  calculation used 7.2% less CPU time, with identical scores across
+  207,608 position visits. The full evaluation showed no clear speed
+  change (`c915b72f`).
+- Quiescence search now filters losing captures before sorting. Janus
+  also recognizes some pawn recaptures without simulating the full
+  trade. Preparing tactical moves used 36.8% less CPU time in an
+  isolated benchmark with identical move order (`61a021af`).
+- Classical evaluation now checks the pawn shelter around each king
+  on up to three files at once. It used 2.7% less CPU time in a direct
+  test and returned identical scores in 207,608 position visits (`ba46714f`).
+- Alpha-beta search skips unnecessary capture lookups when ranking
+  moves. Ranking used 9.6% less CPU time in an isolated test. Both
+  builds assigned identical scores to 199,416 replies (`f974a0ae`).
+- Classical evaluation now uses precomputed king distances and bishop
+  paths. Evaluating 4,096 positions took 8.7% less CPU time, with the
+  same scores and tuning coefficients (`beb137d4`).
+- Alpha-beta search reuses capture information from move ordering and
+  the original piece recorded when a move is played. Fixed-node searches
+  returned the same moves and scores across six evaluation setups
+  (`5ca6081c`).
+- UpstreamNNUE and SF19NNUE now use one byte per square. SF19 reuses
+  the same changed squares for both sides (`05ba4b0d`).
+- Rust callers can read raw UpstreamNNUE scores with
+  `UpstreamPrediction::internal_units()` and
+  `UpstreamNnue::evaluate_internal_units()`. The previous names
+  `centipawns()` and `evaluate_centipawns()` are deprecated aliases.
+  The scores and UCI output are unchanged (`fc207c24`).
+- Classical evaluation scores piece placement during the attack scan.
+  Direct evaluations used 5.4% less CPU time on 4,096 test positions
+  with identical scores (`3709e32f`).
+- Janus handles castling separately from ordinary moves. Making and
+  undoing moves used 13.2% less CPU time on 4,096 test positions
+  (`93cd16e1`). The main search also reuses the position key when
+  checking the transposition table (`7bcf88c9`).
+- Janus checks both ends of a quiet move against one attack mask and
+  encodes the table move once per list. Scoring used 3.9% less CPU
+  time on 4,096 test positions with unchanged move order (`e484e6ce`).
+- Janus generates knight and king moves from a precomputed list for
+  the available squares. Bishops, rooks and queens skip the direction
+  scan when only one target remains. Move order is unchanged (`0490647b`).
+- CompactNNUE now evaluates both sides in one pass. Widths through 256
+  need no heap allocation during inference (`0b4c813e`). A successful
+  UCI load reports the file's SHA-256 (`0c66fdf7`).
+- The default static evaluation cache uses 8 MiB per worker, down from
+  16 MiB, and now scales by allocated bytes above 16 threads
+  (`a3f7f7b8`, `2acaff0d`). At 24 threads the caches total 96 MiB.
+  The separate `Hash` option still controls the transposition table.
+- Search workers reuse move lists between turns and use half the space
+  for continuation history (`736bded2`, `cc3ddf92`).
+- SF19 evaluation reuses incremental state across cached positions
+  (`bab2ba8b`).
+- Janus starts the next game faster with multiple threads. When an idle
+  pool owns the shared hash table, it usually invalidates the whole
+  table by changing one counter (`32c80e2f`, `0963b506`).
+- Large single-thread tables also skip most sweeps between games.
+  Bucket counts, key checks and score precision stay unchanged
+  (`ad62f6b3`).
+- Quiescence skips exchange scoring and sorting for captures that already
+  fail the fixed delta test in a null window (`485f6cd7`).
+
+### Fixed
+
+- Model loaders now preserve the operating system's error and distinguish
+  files that changed size during loading from files over the size limit.
+  The training initializer also handles large and negative grid radii
+  without overflow or extra zero weights. Current training presets keep
+  their seeded outputs (`8cd3dba0`).
+- When a GUI requests one candidate with `go searchmoves` and a game
+  clock, Janus gives it the usual search budget. The shorter time
+  target still applies when the board has only one legal reply
+  (`6f15f3c0`).
+- Janus sends a completed move before processing queued commands
+  such as a network change. It can also report the move as soon
+  as the search worker hands back the result (`2c08eb98`).
+- Janus checks for stalemate before pruning and preserves terminal
+  scores at the search depth limit (`a1cef345`).
+- The Rust search API validates a prepared tablebase ranking against
+  the current root before using it (`736bded2`).
+- A cached move for the wrong side can no longer influence move history
+  (`cc3ddf92`).
+
 ## [2026-12-18]
 
 ### Added
@@ -621,6 +727,7 @@ First public release ([2026-08-06 release][2026-08-06]).
   (`x86_64-pc-windows-gnu`), under the GPL-3.0-only licence
   ([2026-08-06 release][2026-08-06]).
 
+[2026-12-24]: https://github.com/LenniAConrad/janus/releases/tag/v2026-12-24
 [2026-12-18]: https://github.com/LenniAConrad/janus/releases/tag/v2026-12-18
 [2026-09-09]: https://github.com/LenniAConrad/janus/releases/tag/v2026-09-09
 [2026-08-06]: https://github.com/LenniAConrad/janus/releases/tag/v2026-08-06

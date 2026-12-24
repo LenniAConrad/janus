@@ -34,7 +34,7 @@ use super::{
     pawn_count_material_adjustment, pawn_count_scaled_score, pawnless_scale_percent,
     promoted_capacity_delta, shuffle_damped_score,
 };
-use crate::evaluator::{EvaluationCachePolicy, SearchEvaluator};
+use crate::evaluator::{EvaluationCachePolicy, Evaluator, SearchEvaluator};
 use janus_core::{Move, Position};
 
 #[cfg(janus_research_tools)]
@@ -70,13 +70,7 @@ impl<F: Fn(&Position) -> i32 + Send> ResearchFlavor<F> {
     }
 }
 
-impl<F: Fn(&Position) -> i32 + Send> SearchEvaluator for ResearchFlavor<F> {
-    /// Used for declaring that the configured board-only terms and quiet ordering are stable
-    /// across roots and ignore clocks and ineffective en-passant targets.
-    fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
-        EvaluationCachePolicy::PersistentPosition
-    }
-
+impl<F: Fn(&Position) -> i32 + Send> Evaluator for ResearchFlavor<F> {
     /// Used for scoring with the flavour's own rule.
     ///
     /// # Arguments
@@ -88,6 +82,14 @@ impl<F: Fn(&Position) -> i32 + Send> SearchEvaluator for ResearchFlavor<F> {
     /// The flavour's calibrated side-to-move score.
     fn evaluate(&mut self, position: &Position) -> i32 {
         (self.score)(position)
+    }
+}
+
+impl<F: Fn(&Position) -> i32 + Send> SearchEvaluator for ResearchFlavor<F> {
+    /// Used for declaring that the configured board-only terms and quiet ordering are stable
+    /// across roots and ignore clocks and ineffective en-passant targets.
+    fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
+        EvaluationCachePolicy::PersistentPosition
     }
 
     /// Used for reusing the release HCE's evaluator-owned quiet ordering prior.
@@ -124,19 +126,7 @@ struct ResearchEvalBatch {
 }
 
 #[cfg(test)]
-impl SearchEvaluator for ResearchEvalBatch {
-    /// Uses the release policy for the control arm. The enabled arm can reuse
-    /// repetition-key scores when its own damper is an identity.
-    fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
-        if !self.enabled {
-            Classical.evaluation_cache_policy()
-        } else if self.shuffle_percent >= 100 {
-            EvaluationCachePolicy::PersistentPosition
-        } else {
-            EvaluationCachePolicy::Disabled
-        }
-    }
-
+impl Evaluator for ResearchEvalBatch {
     /// Used for evaluating with the batch on or off.
     ///
     /// # Arguments
@@ -156,6 +146,21 @@ impl SearchEvaluator for ResearchEvalBatch {
             )
         } else {
             Classical::evaluate_position(position)
+        }
+    }
+}
+
+#[cfg(test)]
+impl SearchEvaluator for ResearchEvalBatch {
+    /// Uses the release policy for the control arm. The enabled arm can reuse
+    /// repetition-key scores when its own damper is an identity.
+    fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
+        if !self.enabled {
+            Classical.evaluation_cache_policy()
+        } else if self.shuffle_percent >= 100 {
+            EvaluationCachePolicy::PersistentPosition
+        } else {
+            EvaluationCachePolicy::Disabled
         }
     }
 
@@ -203,16 +208,19 @@ impl Classical {
         passed_pawn_candidate: bool,
     ) -> ClassicalBreakdown {
         let phase = game_phase(position);
-        let (mut result, file_pawns) =
-            super::breakdown_prefix(position, phase, &Release, &mut NoTrace);
-        let attacks =
-            AttackMaps::build_with_mobility::<CANDIDATE_MOBILITY>(position, rich_attack_state);
+        let (mut result, pawn_files, attacks) = super::breakdown_prefix::<CANDIDATE_MOBILITY, _, _>(
+            position,
+            phase,
+            rich_attack_state,
+            &Release,
+            &mut NoTrace,
+        );
         result.pawns = if passed_pawn_candidate {
             let (released, features) =
-                pawn_structure_and_passed_candidate_features(position, file_pawns, &attacks, phase);
+                pawn_structure_and_passed_candidate_features(position, pawn_files, &attacks, phase);
             released.saturating_add(passed_pawn_fast_candidate_delta(features))
         } else {
-            pawn_structure::<CANDIDATE_PAWN_STRUCTURE, CANDIDATE_PASSED_CURVE>(position, file_pawns)
+            pawn_structure::<CANDIDATE_PAWN_STRUCTURE, CANDIDATE_PASSED_CURVE>(position, pawn_files)
         };
         result.mobility = mobility_term(&attacks, phase);
         if rich_attack_state {

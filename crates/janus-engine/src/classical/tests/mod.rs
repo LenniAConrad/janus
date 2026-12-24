@@ -4,10 +4,10 @@
 //! and quiet-move priors against values captured from the `ChessRTK` Java
 //! implementation, and verify color symmetry throughout.
 
+use super::geometry::relative_rank;
 use super::piece_square::{edge_penalty, folded_placement_index, PLACEMENT_DELTA};
-use super::pieces::{mobility_scores, outpost_mask};
+use super::pieces::mobility_scores;
 use super::*;
-use crate::score::INFINITY;
 use crate::{AlphaBeta, SearchLimits};
 
 /// Passed-pawn, initiative and tapered-term checks of the released evaluator and its candidates.

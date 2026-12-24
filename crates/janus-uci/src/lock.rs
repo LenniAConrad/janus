@@ -1,6 +1,6 @@
 //! The one way this crate locks a `Mutex`.
 //!
-//! The loaded neural network and the search-resource slots are shared between
+//! The loaded policy network is shared between
 //! the coordinator and its search worker. In unwinding builds such as debug
 //! and checked builds, a job can report its panic and let the engine keep
 //! serving commands. [`lock_unpoisoned`] then recovers a poisoned guard.
@@ -19,7 +19,7 @@ use std::sync::{Mutex, MutexGuard};
 ///
 /// # Arguments
 ///
-/// * `mutex` - the shared network or resource slot to lock
+/// * `mutex` - the shared network to lock
 ///
 /// # Returns
 ///

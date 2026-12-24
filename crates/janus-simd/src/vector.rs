@@ -223,6 +223,8 @@ fn wide_array_mut<T>(chunk: &mut [T]) -> &mut [T; I16_LANES] {
 }
 
 impl<B: VectorBackend> Backend for B {
+    const PREFERS_PADDED_INPUT: bool = true;
+
     /// Applies one broadcast activation and handles any partial row elementwise.
     #[inline]
     fn madd_i8_row(accumulation: &mut [i32], row: &[u8], value: i32) {
@@ -604,6 +606,56 @@ impl<B: VectorBackend> Backend for B {
                 i32::from(psq_low_value).wrapping_add(i32::from(threat_low_value)),
                 i32::from(psq_high_value).wrapping_add(i32::from(threat_high_value)),
             ) as u8;
+        }
+    }
+
+    /// Small dense layers have few enough quads to broadcast every input
+    /// group. This also handles a 32-byte input on a 64-byte backend.
+    #[inline]
+    fn dense_quads_into<const N: usize>(output: &mut [i32; N], activations: &[u8], weights: &[u8]) {
+        assert!(matches!(N, 16 | 32));
+        debug_assert_eq!(activations.len() % 4, 0);
+        debug_assert_eq!(weights.len(), activations.len() * N);
+        debug_assert!(activations.iter().all(|&x| x <= 127));
+        // The small network's first layer fits in one AVX-512 register.
+        // Break its chain of 32 dependent dot products into four. Biases
+        // enter once, and wrapping addition permits regrouping the sums.
+        if N == LANES && activations.len() == 128 {
+            let mut partial = [Self::splat_i32(0); 4];
+            partial[0] = Self::load_i32(lane_array(output));
+            for (inputs, rows) in activations
+                .chunks_exact(16)
+                .zip(weights.chunks_exact(16 * N))
+            {
+                for ((sum, quad), row) in partial
+                    .iter_mut()
+                    .zip(inputs.chunks_exact(4))
+                    .zip(rows.chunks_exact(QUAD_LANE_BYTES))
+                {
+                    let packed =
+                        Self::splat_i32(i32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]));
+                    *sum =
+                        Self::dot_u8_i8_quads(*sum, packed, Self::load_u8_quads(quad_array(row)));
+                }
+            }
+            let [a, b, c, d] = partial;
+            let total = Self::add_i32(Self::add_i32(a, b), Self::add_i32(c, d));
+            Self::store_i32(lane_array_mut(output), total);
+            return;
+        }
+        let mut sums = [Self::splat_i32(0); QUAD_OUTPUTS / LANES];
+        let sums = &mut sums[..N / LANES];
+        for (sum, chunk) in sums.iter_mut().zip(output.chunks_exact(LANES)) {
+            *sum = Self::load_i32(lane_array(chunk));
+        }
+        for (quad, block) in activations.chunks_exact(4).zip(weights.chunks_exact(4 * N)) {
+            let packed = Self::splat_i32(i32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]));
+            for (sum, row) in sums.iter_mut().zip(block.chunks_exact(QUAD_LANE_BYTES)) {
+                *sum = Self::dot_u8_i8_quads(*sum, packed, Self::load_u8_quads(quad_array(row)));
+            }
+        }
+        for (sum, chunk) in sums.iter().zip(output.chunks_exact_mut(LANES)) {
+            Self::store_i32(lane_array_mut(chunk), *sum);
         }
     }
 

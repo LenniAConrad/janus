@@ -31,10 +31,12 @@ pub(super) const QUIET_SEE_PRUNE_MARGIN: i32 = 10;
 #[derive(Clone, Copy, Debug)]
 pub(super) struct SearchParams {
     /// Additional soft time per centipawn of root score decline.
+    #[cfg(janus_research_tools)]
     pub(super) falling_eval_percent: i32,
     /// Plies to subtract per consecutive root fail-high retry.
     pub(super) root_fail_high_reduction: i32,
     /// Whether the profiler extends TT reads and writes beyond quiescence entry.
+    #[cfg(janus_research_tools)]
     pub(super) quiescence_tt_all_plies: bool,
     /// Suppresses partial results in the test control after search returns.
     #[cfg(test)]
@@ -45,8 +47,10 @@ impl Default for SearchParams {
     /// Uses the root and quiescence settings shipped in the UCI engine.
     fn default() -> Self {
         Self {
+            #[cfg(janus_research_tools)]
             falling_eval_percent: 0,
             root_fail_high_reduction: DEFAULT_ROOT_FAIL_HIGH_REDUCTION,
+            #[cfg(janus_research_tools)]
             quiescence_tt_all_plies: false,
             #[cfg(test)]
             ignore_partial_root: false,
@@ -64,6 +68,7 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
     /// * `entries` - number of entries in the new local transposition table
     #[doc(hidden)]
     #[must_use]
+    #[cfg(janus_research_tools)]
     pub fn research_quiescence_tt(evaluator: E, entries: usize) -> Self {
         let mut searcher = Self::with_tt_entries(evaluator, entries);
         searcher.params.quiescence_tt_all_plies = true;
@@ -78,6 +83,7 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
     /// # Arguments
     ///
     /// * `percent` - thousandths of the budget per centipawn. Zero disables the extension.
+    #[cfg(janus_research_tools)]
     pub fn set_falling_eval_percent(&mut self, percent: i32) {
         self.params.falling_eval_percent = percent;
     }

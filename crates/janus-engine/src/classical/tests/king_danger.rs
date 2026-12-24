@@ -105,7 +105,12 @@ fn shelter_mask_matches_the_per_pawn_loop() {
     for king_index in 0..64_u8 {
         let king = board_square(king_index);
         for color in [Color::White, Color::Black] {
-            let mask = SHELTER_MASKS[color.index()][usize::from(king_index)];
+            let mask = Square::in_bitboard(u64::MAX)
+                .filter(|&pawn| {
+                    pawn.file().abs_diff(king.file()) <= 1
+                        && plausible_shelter_pawn(color, king, pawn)
+                })
+                .fold(0, |mask, pawn| mask | pawn.bit());
             for round in 0..24 {
                 state ^= state << 13;
                 state ^= state >> 7;
@@ -118,9 +123,7 @@ fn shelter_mask_matches_the_per_pawn_loop() {
                     _ => state & !mask,
                 } & 0x00FF_FFFF_FFFF_FF00;
                 let expected = oracle(pawns, color, king);
-                let actual = i32::from(Square::count_in(u64::from(occupied_pawn_files(
-                    pawns & mask,
-                ))));
+                let actual = sheltered_files(pawns, color, king);
                 assert_eq!(
                     actual, expected,
                     "{color:?} king at {king_index} pawns {pawns:#018x}"

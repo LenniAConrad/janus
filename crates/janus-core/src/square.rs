@@ -136,6 +136,7 @@ impl Square {
     ///
     /// Population count in `0..=64`.
     #[inline]
+    #[allow(clippy::cast_possible_truncation)] // At most 64 occupied squares.
     pub const fn count_in(bits: u64) -> u8 {
         // The population count of a `u64` is at most 64, which fits `u8`.
         bits.count_ones() as u8
@@ -289,6 +290,7 @@ impl Square {
     ///
     /// Table builders and typed squares share the same edge checks. Widening
     /// before addition also permits the full signed delta range.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Both coordinates checked below.
     pub(crate) const fn offset_index(index: u8, file_delta: i8, row_delta: i8) -> Option<u8> {
         let file = (index & 7) as i16 + file_delta as i16;
         let row = (index >> 3) as i16 + row_delta as i16;
@@ -508,7 +510,10 @@ mod tests {
                     let file = i16::from(square.file()) + i16::from(file_delta);
                     let row = i16::from(square.row()) + i16::from(row_delta);
                     let expected = if (0..8).contains(&file) && (0..8).contains(&row) {
-                        Square::from_file_row(file as u8, row as u8)
+                        Square::from_file_row(
+                            u8::try_from(file).unwrap(),
+                            u8::try_from(row).unwrap(),
+                        )
                     } else {
                         None
                     };

@@ -171,51 +171,53 @@ def unbounded_shape(command: str) -> str:
     return " ".join(token for token in command.split() if not re.fullmatch(r"-?[0-9.]+|abc", token))
 
 
-def bounds_itself(command: str) -> bool:
-    """Whether a `go` command must end without a `stop`.
+def bounds_itself(command: str, turn: Optional[str] = None) -> bool:
+    """Whether a generated search must finish unaided within GO_TIMEOUT.
 
-    The engine searches until told otherwise unless the line gives it a limit of
-    its own: a depth, a node count, a `movetime`, or a clock. Either clock alone
-    is enough: the side to move's clock bounds its search, and a line that names
-    only the opponent's clock reads the missing one as spent and answers after
-    the shortest search (`JAN-TM-04`), so `go btime 5000` with White to move
-    must end without a `stop`. Increments and `movestogo` alone are no limit. A `mate`
-    distance is not a limit either: the search ends early once it proves a mate
-    that short, and a position may have none (`JAN-UCI-023`). A depth counts only
-    up to the grammar's well-formed maximum: the engine saturates a longer digit
-    string and clamps it to its depth ceiling, which from most positions no
-    search reaches within `GO_TIMEOUT`, while the other limits refuse an
-    overflowing value and answer at once.
-
-    Knowing this in advance is what makes the session cheap: an unbounded search
-    is stopped after a moment instead of being waited out, and a **bounded**
-    search that still needs a `stop` is a fault rather than a statistic.
-
-    # Arguments
-
-    * `command` - one `go` command
-
-    # Returns
-
-    `True` when the engine must answer on its own.
+    The parser saturates long integers. A huge positive budget is finite
+    but can outlive a session. Zero nodes means no node limit. Movetime
+    overrides the clocks, while either a small depth or a small positive
+    node count still bounds an alpha-beta search. With only one clock the
+    missing side reads zero. Increments and a positive mate distance alone
+    cannot guarantee completion.
     """
     tokens = command.split()
-    if "infinite" in tokens or "ponder" in tokens or "perft" in tokens:
+    if any(flag in tokens for flag in ("infinite", "ponder", "perft")):
         return False
 
-    def valued(keyword: str, ceiling: Optional[int] = None) -> bool:
-        """Whether `keyword` is followed by a non-negative number, at most `ceiling` if given."""
-        return any(
-            token == keyword
-            and index + 1 < len(tokens)
-            and re.fullmatch(r"[0-9]+", tokens[index + 1])
-            and (ceiling is None or int(tokens[index + 1]) <= ceiling)
-            for index, token in enumerate(tokens)
-        )
+    fields = {key: value for key, value in zip(tokens, tokens[1:]) if key in VALID_GO}
 
-    if valued("depth", VALID_GO["depth"][1]) or valued("nodes") or valued("movetime"):
+    def within(key: str, high: int, low: int = 0) -> bool:
+        value = fields.get(key, "")
+        if not re.fullmatch(r"[+-]?[0-9]+", value):
+            return False
+        # Ignore leading zeros without converting arbitrarily long digit strings.
+        if value.startswith("-"):
+            return key in ("movetime", "wtime", "btime")
+        digits = value.lstrip("+0") or "0"
+        return len(digits) <= len(str(high)) and low <= int(digits) <= high
+
+    if within("depth", VALID_GO["depth"][1]) or within("nodes", VALID_GO["nodes"][1], 1):
         return True
-    return valued("wtime") or valued("btime")
+    if "depth" not in fields and within("mate", 0):
+        return True
+    # Leave time for scheduling and the first iteration.
+    clock_limit = int(GO_TIMEOUT * 500)
+    if "movetime" in fields:
+        return within("movetime", clock_limit)
+    clocks = [key for key in ("wtime", "btime") if key in fields]
+    if turn in ("w", "b") and clocks:
+        active = f"{turn}time"
+        return active not in clocks or within(active, clock_limit)
+    return bool(clocks) and all(within(key, clock_limit) for key in clocks)
+
+
+FEN_PREFIX = "info string d fen "
+
+
+def is_fen(line: str) -> bool:
+    """Identify the final line of one Janus board display."""
+    return line.startswith(FEN_PREFIX)
 
 
 class FuzzTransportError(RuntimeError):
@@ -291,6 +293,7 @@ def fuzz(
         print("FAULT:", error, flush=True)
         return 1
 
+
 def fuzz_session(
     engine: Engine,
     oracle: Engine,
@@ -315,7 +318,8 @@ def fuzz_session(
         engine.send(f"setoption name {option}")
     stats: collections.Counter[str] = collections.Counter()
     faults = 0
-    searching = False
+    pending: Optional[tuple[str, str]] = None
+    oracle_failed = False
     game: list[str] = []
     in_game = False
 
@@ -323,6 +327,49 @@ def fuzz_session(
         nonlocal faults
         faults += 1
         print("FAULT:", message, flush=True)
+
+    def check_move(line: str, advance_game: bool) -> None:
+        nonlocal pending, in_game, oracle_failed
+        if pending is None:
+            fault(f"unexpected {line!r} without a search")
+            return
+        request, root = pending
+        pending = None
+        parts = line.split()
+        if len(parts) < 2:
+            fault(f"missing bestmove for {request!r}")
+            return
+        move = parts[1]
+        if move in ("0000", "(none)"):
+            stats["bestmove_refused_or_none"] += 1
+            if advance_game and in_game:
+                game.clear()
+                stats["games_ended"] += 1
+            return
+        oracle.send(f"position fen {root} moves {move}")
+        oracle.send("isready")
+        answer, seen = oracle.wait_for(lambda text: text == "readyok", READY_TIMEOUT)
+        if answer is None:
+            fault(f"legality oracle did not answer for {move} in {root}")
+            oracle_failed = True
+        elif any("invalid position" in text for text in seen):
+            fault(f"illegal bestmove {move} for {root} after {request!r}")
+        else:
+            stats["bestmove_checked"] += 1
+            if advance_game and in_game:
+                game.append(move)
+                stats["game_plies_max"] = max(stats["game_plies_max"], len(game))
+                in_game = False
+
+    def drain_until(predicate: Callable[[str], bool], timeout: float, advance_game: bool = False) -> bool:
+        line, seen = engine.wait_for(predicate, timeout)
+        for text in seen:
+            if text.startswith("bestmove"):
+                check_move(text, advance_game)
+        return line is not None
+
+    def drain_move(timeout: float, advance_game: bool = False) -> bool:
+        return drain_until(lambda text: text.startswith("bestmove"), timeout, advance_game)
 
     for _ in range(commands):
         command = rand_command(rng, model, well_formed, evaluator)
@@ -333,69 +380,73 @@ def fuzz_session(
             in_game = False
         stats["commands"] += 1
         is_go = command.startswith("go") and not command.startswith("go perft")
-        fen = None
-        if is_go and not searching:
+        # An interrupted go still owns a bestmove. Send its successor
+        # before draining that reply to exercise the real queue. A position
+        # change during an infinite search is ordered before its readyok,
+        # so back-to-back searches share the same root.
+        if is_go and pending is None:
             engine.send("d")
-            line, _ = engine.wait_for(lambda text: text.startswith("info string d fen "), READY_TIMEOUT)
-            fen = line[len("info string d fen "):] if line else None
+            line, replies = engine.wait_for(is_fen, READY_TIMEOUT)
+            for reply in replies:
+                if reply.startswith("bestmove"):
+                    check_move(reply, False)
+            if line is None:
+                fault(f"missing root position before {command!r}")
+                break
+            fen = line.removeprefix(FEN_PREFIX)
+            if len(fen.split()) != 6 or fen.split()[1] not in ("w", "b"):
+                fault(f"malformed root position {fen!r}")
+                break
         engine.send(command)
-        if re.fullmatch(r"setoption name UCI_Chess960 value (true|false)", command):
-            oracle.send(command)
         if engine.process.poll() is not None:
             fault(f"process exited ({engine.process.returncode}) after {command[:80]!r}")
             break
-        if command.strip() in ("stop", "ponderhit") and searching:
-            line, _ = engine.wait_for(lambda text: text.startswith("bestmove"), GO_TIMEOUT)
-            if command.strip() == "stop" and line is None:
-                fault("no bestmove after stop")
-            searching = searching and line is None
-        elif is_go and searching:
+        if is_go and pending is not None:
             stats["go_while_searching"] += 1
-        elif is_go and ("infinite" in command.split() or "ponder" in command.split()):
-            searching = True
-        elif is_go:
-            self_bounding = bounds_itself(command)
-            patience = GO_TIMEOUT if self_bounding else unbounded_wait
-            line, _ = engine.wait_for(lambda text: text.startswith("bestmove"), patience)
-            if line is None:
-                engine.send("stop")
-                line, _ = engine.wait_for(lambda text: text.startswith("bestmove"), GO_TIMEOUT)
-                if line is None:
-                    fault(f"no bestmove within {patience} s or after stop for {command!r}")
-                    continue
-                if self_bounding:
-                    fault(f"a bounded search needed a stop: {command!r}")
-                stats["unbounded:" + unbounded_shape(command)] += 1
-            move = line.split()[1] if len(line.split()) > 1 else ""
-            if move in ("0000", "(none)") or fen is None:
-                stats["bestmove_refused_or_none"] += 1
-            else:
-                stats["bestmove_checked"] += 1
-                oracle.send(f"position fen {fen} moves {move}")
-                oracle.send("isready")
-                answer, seen = oracle.wait_for(lambda text: text == "readyok", READY_TIMEOUT)
-                if answer is None:
-                    # A dead or silent oracle checks nothing; counting the move
-                    # as checked would let an illegal bestmove pass.
-                    fault(f"legality oracle did not answer for {move} in {fen}")
-                    break
-                if any("invalid position" in text for text in seen):
-                    fault(f"illegal bestmove {move} for {fen} after {command!r}")
-                elif in_game:
-                    game.append(move)
-                    stats["game_plies_max"] = max(stats["game_plies_max"], len(game))
-                    in_game = False
-            if in_game and move in ("0000", "(none)"):
-                game.clear()
-                stats["games_ended"] += 1
-        engine.send("isready")
-        line, seen = engine.wait_for(lambda text: text == "readyok", READY_TIMEOUT)
-        if any(text.startswith("bestmove") for text in seen):
-            searching = False
-        if line is None:
+            fen = pending[1]
+            if not drain_move(GO_TIMEOUT):
+                fault(f"no bestmove for prior search before {command!r}")
+                break
+        if is_go:
+            pending = (command, fen)
+        if command == "d":
+            # A readyok can precede a deferred display. Never let a random
+            # display's FEN satisfy the next search's root query.
+            if not drain_until(is_fen, READY_TIMEOUT):
+                fault("no position after d")
+                break
+        elif command == "stop" and pending is not None:
+            if not drain_move(GO_TIMEOUT):
+                fault("no bestmove after stop")
+                break
+        elif is_go or (command == "ponderhit" and pending is not None):
+            request, root = pending
+            flags = request.split()
+            if command == "ponderhit" and "ponder" in flags:
+                flags.remove("ponder")
+            if "ponder" not in flags and "infinite" not in flags:
+                self_bounding = bounds_itself(" ".join(flags), root.split()[1])
+                patience = GO_TIMEOUT if self_bounding else unbounded_wait
+                if not drain_move(patience, advance_game=True):
+                    engine.send("stop")
+                    if not drain_move(GO_TIMEOUT, advance_game=True):
+                        fault(f"no bestmove within {patience} s or after stop for {request!r}")
+                        break
+                    if self_bounding:
+                        fault(f"a bounded search needed a stop: {request!r}")
+                    stats["unbounded:" + unbounded_shape(request)] += 1
+        if command != "isready":
+            engine.send("isready")
+        if not drain_until(lambda text: text == "readyok", READY_TIMEOUT):
             fault(f"isready unanswered after {command[:80]!r}")
             break
+        if re.fullmatch(r"setoption name UCI_Chess960 value (true|false)", command):
+            oracle.send(command)
+        if oracle_failed:
+            break
     engine.send("stop")
+    if pending is not None and not faults and not drain_move(GO_TIMEOUT):
+        fault("no bestmove after final stop")
     engine.discard_output()
     engine.send("quit")
     try:

@@ -18,29 +18,27 @@ use super::limits::mcts_limits;
 use super::limits::{
     alpha_beta_limits, is_bounded_only_by_mate, is_unbounded_uci_search, ponder_state,
 };
-use super::lock::lock_unpoisoned;
 use super::parallel::{
-    active_worker_count, is_unsearched_fallback, search_alpha_beta_parallel,
-    search_alpha_beta_parallel_multi, send_alpha_beta_infos, send_final_alpha_beta_infos,
-    HelperThreads, ParallelSearchOutcome,
+    active_worker_count, is_unsearched_fallback, search_alpha_beta_parallel, send_alpha_beta_infos,
+    send_final_alpha_beta_infos, HelperThreads, ParallelSearchOutcome,
 };
 use super::protocol::GoOptions;
 use super::report::write_bestmove;
 use super::state::{ActiveSearch, CoordinatorEvent, EngineState, FinishedSearch, SearchMode};
 use super::win_rate::ScoreScale;
-use super::workers::{ParkedWorker, WorkerTask};
+use super::workers::TaskThread;
 use super::JanusEvaluator;
 #[cfg(feature = "mcts")]
 use super::MCTS_INFO_INTERVAL_MS;
 use janus_core::{Move, Position};
-use janus_engine::{AlphaBeta, SearchClock, SearchRequest, SearchResult};
+use janus_engine::{AlphaBeta, SearchClock, SearchLimits, SearchRequest};
 #[cfg(feature = "mcts")]
 use janus_engine::{Mcts, MctsLimits, MctsResult};
 use std::io::{self, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::AtomicBool;
-use std::sync::mpsc::SyncSender as Sender;
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::SyncSender;
+use std::sync::Arc;
 #[cfg(feature = "mcts")]
 use std::time::Duration;
 use std::time::Instant;
@@ -58,24 +56,32 @@ pub(super) fn prepare_search_threads(state: &mut EngineState) {
 /// Starts the shared leader on first use, before taking any search state.
 fn admit_search_thread(state: &mut EngineState) -> io::Result<()> {
     if state.search_thread.is_none() {
-        state.search_thread = Some(ParkedWorker::spawn("janus-search", |task: WorkerTask| {
-            task();
-        })?);
+        state.search_thread = Some(TaskThread::spawn("janus-search", SearchTask::run)?);
     }
     Ok(())
 }
 
-/// Publishes a search job to the leader. A disconnected mailbox is discarded
-/// so the next accepted command can start a replacement.
-fn submit_search(state: &mut EngineState, task: WorkerTask) -> io::Result<()> {
-    if state
-        .search_thread
-        .as_ref()
-        .is_some_and(|thread| thread.submit(task).is_ok())
-    {
-        return Ok(());
-    }
+/// The one-slot mailbox owns the searchers between the coordinator and
+/// the leader. A failed send gives back the entire job, including the pool.
+fn submit_search(state: &mut EngineState, task: SearchTask) -> io::Result<()> {
+    let rejected = match &state.search_thread {
+        Some(leader) => match leader.submit(task) {
+            Ok(()) => return Ok(()),
+            Err(error) => error.0,
+        },
+        None => task,
+    };
     state.search_thread = None;
+    match rejected {
+        SearchTask::AlphaBeta {
+            workers, helpers, ..
+        } => {
+            state.alpha_beta = workers;
+            state.helper_threads = helpers;
+        }
+        #[cfg(feature = "mcts")]
+        SearchTask::Mcts { searcher, .. } => state.mcts = Some(searcher),
+    }
     Err(io::Error::other("the search thread exited before dispatch"))
 }
 
@@ -111,7 +117,7 @@ pub(super) fn start_search(
     state: &mut EngineState,
     options: &GoOptions,
     root_moves: Option<Vec<Move>>,
-    sender: Sender<CoordinatorEvent>,
+    sender: SyncSender<CoordinatorEvent>,
     search_id: u64,
 ) -> io::Result<ActiveSearch> {
     let mode = state.search_mode;
@@ -163,8 +169,6 @@ pub(super) fn start_search(
         mode,
         root,
         stop,
-        #[cfg(test)]
-        test_handle: None,
         show_wdl: state.show_wdl,
         score_scale: ScoreScale::for_evaluator(state.active_evaluator.kind()),
         #[cfg(feature = "mcts")]
@@ -183,7 +187,7 @@ pub(super) fn start_search(
 /// Owned copies, because the worker outlives the coordinator's borrow of the
 /// engine state. What differs per mode (the `searchmoves` restriction and the
 /// ponder clock) travels beside it.
-struct SearchJob {
+pub(super) struct SearchJob {
     /// Used for naming the root position the search starts from.
     root: Position,
     /// Used for carrying the dense oldest-to-newest reversible suffix preceding, and
@@ -192,43 +196,115 @@ struct SearchJob {
     /// Used for sharing a cancellation token with the coordinator's [`ActiveSearch`].
     stop: Arc<AtomicBool>,
     /// Used for delivering every event of this job to the coordinator channel.
-    sender: Sender<CoordinatorEvent>,
+    sender: SyncSender<CoordinatorEvent>,
     /// Used for the identifier echoed by every event of this job.
     search_id: u64,
 }
 
-/// Used for running one search job's body on its worker thread and reporting
-/// how it ended.
-///
-/// Takes the pool out of `resources` (a pool the coordinator already reclaimed
-/// is reported as a failed search), runs both `search` and result construction
-/// under `catch_unwind`, and sends [`CoordinatorEvent::SearchFinished`] with the
-/// pool handed back, or [`CoordinatorEvent::SearchPanicked`] if either step
-/// unwinds. The pool is lost on a panic: the coordinator rebuilds it.
+/// Owned work delivered to the parked search leader. Each mode carries
+/// exactly the resources it returns in its terminal event.
+pub(super) enum SearchTask {
+    /// Alpha-beta workers and the limits resolved by the coordinator.
+    AlphaBeta {
+        job: SearchJob,
+        workers: Vec<AlphaBeta<JanusEvaluator>>,
+        helpers: HelperThreads,
+        limits: SearchLimits,
+        root_moves: Option<Vec<Move>>,
+        multi_pv: usize,
+    },
+    /// A single MCTS searcher and its reporting policy.
+    #[cfg(feature = "mcts")]
+    Mcts {
+        job: SearchJob,
+        searcher: Mcts<JanusEvaluator>,
+        limits: MctsLimits,
+        report_progress: bool,
+    },
+}
+
+impl SearchTask {
+    /// Consume the job on the leader. Only the terminal event returns ownership.
+    pub(super) fn run(self) {
+        match self {
+            Self::AlphaBeta {
+                job,
+                workers,
+                helpers,
+                limits,
+                root_moves,
+                multi_pv,
+            } => run_search_job(
+                (workers, helpers),
+                &job.sender,
+                job.search_id,
+                SearchMode::AlphaBeta,
+                |(workers, helpers)| {
+                    // A GUI may skip readiness. Admit any missing helpers here
+                    // so the coordinator can process stop and quit during setup.
+                    let count = active_worker_count(workers.len(), &limits);
+                    let refusal = helpers.admit(count);
+                    let request = SearchRequest {
+                        history: &job.history,
+                        root_moves: root_moves.as_deref(),
+                        multi_pv,
+                        ..SearchRequest::new(&job.root, limits, &job.stop)
+                    };
+                    (
+                        run_alpha_beta_job(workers, helpers, &job, &request),
+                        refusal,
+                    )
+                },
+                |(workers, helpers), (outcome, helper_spawn_failure)| FinishedSearch::AlphaBeta {
+                    workers,
+                    helpers,
+                    result: outcome.result,
+                    helper_spawn_failure,
+                    helper_workspace_refusals: outcome.helper_workspace_refusals,
+                },
+            ),
+            #[cfg(feature = "mcts")]
+            Self::Mcts {
+                job,
+                searcher,
+                limits,
+                report_progress,
+            } => run_search_job(
+                searcher,
+                &job.sender,
+                job.search_id,
+                SearchMode::Mcts,
+                |searcher| run_mcts_job(searcher, &job, limits, report_progress),
+                |searcher, (result, elapsed)| FinishedSearch::Mcts {
+                    searcher,
+                    result,
+                    elapsed,
+                },
+            ),
+        }
+    }
+}
+
+/// Run search and result construction inside the same unwind boundary.
+/// A successful terminal event returns the pool. After a panic, the
+/// coordinator rebuilds the lost resources.
 ///
 /// # Arguments
 ///
-/// * `resources` - pool lent to the job, shared with the spawner so it can be
-///   reclaimed when the worker never starts
+/// * `pool` - search resources transferred with the job
 /// * `sender` - coordinator channel receiving the one terminal event
 /// * `search_id` - identifier echoed by that event
 /// * `mode` - search mode named by a failure event
 /// * `search` - the search itself, borrowing the pool and returning its outcome
 /// * `finish` - builds the terminal result from the pool and the outcome
 pub(super) fn run_search_job<R, O>(
-    resources: &Mutex<Option<R>>,
-    sender: &Sender<CoordinatorEvent>,
+    mut pool: R,
+    sender: &SyncSender<CoordinatorEvent>,
     search_id: u64,
     mode: SearchMode,
     search: impl FnOnce(&mut R) -> O,
     finish: impl FnOnce(R, O) -> FinishedSearch,
 ) {
-    let Some(mut pool) = lock_unpoisoned(resources).take() else {
-        // The spawner never runs a task whose pool was reclaimed; report the
-        // impossible case as a failed search.
-        let _ = sender.send(CoordinatorEvent::SearchPanicked { search_id, mode });
-        return;
-    };
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         let outcome = search(&mut pool);
         finish(pool, outcome)
@@ -281,56 +357,22 @@ fn submit_alpha_beta_job(
     } else {
         1
     };
-    let resources = Arc::new(Mutex::new(Some((
-        std::mem::take(&mut state.alpha_beta),
-        std::mem::take(&mut state.helper_threads),
-    ))));
-    let worker_resources = Arc::clone(&resources);
-    let task = Box::new(move || {
-        run_search_job(
-            &worker_resources,
-            &job.sender,
-            job.search_id,
-            SearchMode::AlphaBeta,
-            |(workers, helpers)| {
-                // A GUI may skip readiness. Admit any missing helpers here
-                // so the coordinator can process stop and quit during setup.
-                let count = active_worker_count(workers.len(), &limits);
-                let refusal = helpers.admit(count);
-                let request = SearchRequest {
-                    history: &job.history,
-                    root_moves: root_moves.as_deref(),
-                    multi_pv,
-                    ..SearchRequest::new(&job.root, limits, &job.stop)
-                };
-                (
-                    run_alpha_beta_job(workers, helpers, &job, &request),
-                    refusal,
-                )
-            },
-            |(workers, helpers), (outcome, helper_spawn_failure)| FinishedSearch::AlphaBeta {
-                workers,
-                helpers,
-                result: outcome.result,
-                helper_spawn_failure,
-                helper_workspace_refusals: outcome.helper_workspace_refusals,
-            },
-        );
-    });
-    submit_search(state, task).map_err(|error| {
-        if let Some((workers, helpers)) = lock_unpoisoned(&resources).take() {
-            state.alpha_beta = workers;
-            state.helper_threads = helpers;
-        }
-        error
-    })
+    let task = SearchTask::AlphaBeta {
+        job,
+        workers: std::mem::take(&mut state.alpha_beta),
+        helpers: std::mem::take(&mut state.helper_threads),
+        limits,
+        root_moves,
+        multi_pv,
+    };
+    submit_search(state, task)
 }
 
 /// Used for running the alpha-beta pool on a job's inputs and streaming its
 /// `info` lines to the coordinator.
 ///
-/// One principal variation goes through the single-line search and is wrapped
-/// as a one-element batch, so both paths report through the same sink.
+/// The searcher already returns a batch even for a single principal
+/// variation. Keep that batch through reporting and final delivery.
 ///
 /// # Arguments
 ///
@@ -347,26 +389,11 @@ fn run_alpha_beta_job(
     helpers: &HelperThreads,
     job: &SearchJob,
     request: &SearchRequest<'_>,
-) -> ParallelSearchOutcome<Vec<SearchResult>> {
+) -> ParallelSearchOutcome {
     let mut last_infos = Vec::new();
-    let outcome = if request.multi_pv == 1 {
-        let outcome = search_alpha_beta_parallel(workers, helpers, request, |info| {
-            send_alpha_beta_infos(
-                &job.sender,
-                job.search_id,
-                std::slice::from_ref(info),
-                &mut last_infos,
-            );
-        });
-        ParallelSearchOutcome {
-            result: outcome.result.map(|result| vec![result]),
-            helper_workspace_refusals: outcome.helper_workspace_refusals,
-        }
-    } else {
-        search_alpha_beta_parallel_multi(workers, helpers, request, |infos| {
-            send_alpha_beta_infos(&job.sender, job.search_id, infos, &mut last_infos);
-        })
-    };
+    let outcome = search_alpha_beta_parallel(workers, helpers, request, |infos| {
+        send_alpha_beta_infos(&job.sender, job.search_id, infos, &mut last_infos);
+    });
     if let Ok(lines) = &outcome.result {
         send_final_alpha_beta_infos(&job.sender, job.search_id, lines, &mut last_infos);
     }
@@ -413,26 +440,15 @@ fn submit_mcts_job(
         .mcts
         .take()
         .ok_or_else(|| io::Error::other("the idle UCI state lost its MCTS searcher"))?;
-    let resources = Arc::new(Mutex::new(Some(searcher)));
-    let worker_resources = Arc::clone(&resources);
-    let task = Box::new(move || {
-        run_search_job(
-            &worker_resources,
-            &job.sender,
-            job.search_id,
-            SearchMode::Mcts,
-            |searcher| run_mcts_job(searcher, &job, limits, report_progress),
-            |searcher, (result, elapsed)| FinishedSearch::Mcts {
-                searcher,
-                result,
-                elapsed,
-            },
-        );
-    });
-    submit_search(state, task).map_err(|error| {
-        state.mcts = lock_unpoisoned(&resources).take();
-        error
-    })
+    submit_search(
+        state,
+        SearchTask::Mcts {
+            job,
+            searcher,
+            limits,
+            report_progress,
+        },
+    )
 }
 
 /// Used for running MCTS with resolved limits and periodic reports, returning
@@ -503,11 +519,10 @@ fn run_mcts_job(
 /// Returns an [`io::Error`] when writing to `output` fails.
 pub(super) fn finish_search<W: Write>(
     state: &mut EngineState,
-    mut active: ActiveSearch,
+    active: &ActiveSearch,
     search: FinishedSearch,
     output: &mut W,
 ) -> io::Result<()> {
-    wait_for_search(state, &mut active);
     match search {
         FinishedSearch::AlphaBeta {
             workers,
@@ -613,11 +628,10 @@ pub(super) fn finish_search<W: Write>(
 /// Returns an [`io::Error`] when writing to `output` fails.
 pub(super) fn finish_panicked_search<W: Write>(
     state: &mut EngineState,
-    mut active: ActiveSearch,
+    active: &ActiveSearch,
     mode: SearchMode,
     output: &mut W,
 ) -> io::Result<()> {
-    wait_for_search(state, &mut active);
     debug_assert_eq!(active.mode, mode);
     match mode {
         SearchMode::AlphaBeta => state.rebuild_alpha_beta(output)?,
@@ -626,19 +640,4 @@ pub(super) fn finish_panicked_search<W: Write>(
     }
     writeln!(output, "info string search worker panicked")?;
     writeln!(output, "bestmove 0000")
-}
-
-/// Takes the acknowledgement sent after the terminal UCI event, before
-/// another job can use the mailbox.
-fn wait_for_search(state: &EngineState, active: &mut ActiveSearch) {
-    #[cfg(test)]
-    if let Some(handle) = active.test_handle.take() {
-        let _ = handle.join();
-        return;
-    }
-    #[cfg(not(test))]
-    let _ = active;
-    if let Some(thread) = &state.search_thread {
-        let _ = thread.wait();
-    }
 }

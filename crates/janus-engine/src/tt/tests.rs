@@ -136,7 +136,7 @@ fn shared_maintenance_respects_two_worker_cap() {
     let available = thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let expected_attempts = if available >= 2 { 2 } else { 0 };
     take_scoped_spawn_attempts();
-    let table =
+    let mut table =
         SharedTranspositionTable::try_new_with_workers(PARALLEL_CLEAR_THRESHOLD, 2).unwrap();
     let prefault_attempts = take_scoped_spawn_attempts();
 
@@ -158,6 +158,23 @@ fn shared_maintenance_respects_two_worker_cap() {
         (expected_attempts, expected_attempts, 0),
         "spawn attempts (prefault, dirty clear, known-empty clear)"
     );
+    for key in keys {
+        table.store(key, TtPayload::new(1, 0, Bound::Exact, NO_MOVE), 1);
+    }
+    table.clear_exclusive(2);
+    assert_eq!(take_scoped_spawn_attempts(), 0);
+    assert!(keys.into_iter().all(|key| table.probe(key).is_none()));
+    table.clear_exclusive(2);
+    assert_eq!(take_scoped_spawn_attempts(), 0);
+
+    // Only the epoch wrap needs the bounded parallel sweep.
+    table.epoch = EPOCH_MASK;
+    for key in keys {
+        table.store(key, TtPayload::new(1, 0, Bound::Exact, NO_MOVE), 1);
+    }
+    table.clear_exclusive(2);
+    assert_eq!(take_scoped_spawn_attempts(), expected_attempts);
+    assert!(keys.into_iter().all(|key| table.probe(key).is_none()));
 }
 
 /// Used for verifying that a stored slot decodes to the entry written and
@@ -507,6 +524,93 @@ fn the_line_section_matches_the_sequential_reference_model() {
     }
 }
 
+/// An idle owner can invalidate both sections without acquiring any bucket
+/// lock. The old, deeper entry cannot prevent replacement after a reset.
+#[test]
+fn exclusive_clear_leaves_the_sequence_words_untouched() {
+    let mut table = SharedTranspositionTable::new(1 << 8);
+    let old = TtPayload::new(100, 31, Bound::Exact, NO_MOVE);
+    let new = TtPayload::new(1, -8, Bound::Lower, NO_MOVE);
+    let generation = table.advance_generation();
+    let continuation = [Move::from_raw(0x0100).unwrap()];
+    table.store(7, old, generation);
+    table.store_line(7, old, &continuation, generation);
+    let sequences = |table: &SharedTranspositionTable| {
+        table
+            .entries
+            .iter()
+            .chain(table.lines.iter().map(|line| &line.entry))
+            .map(|entry| entry.sequence.load(Ordering::Acquire))
+            .collect::<Vec<_>>()
+    };
+    let before = sequences(&table);
+    table.clear_exclusive(1);
+    assert_eq!(table.generation(), 0);
+    assert!(table.probe(7).is_none());
+    assert!(table.probe_line(7).is_none());
+    assert_eq!(table.hashfull_per_mille(generation), 0);
+    assert!(sequences(&table).iter().eq(&before));
+    assert_eq!(table.advance_generation(), generation);
+    table.store(7, new, generation);
+    table.store_line(7, new, &[], generation);
+    assert_eq!(table.probe(7).unwrap().payload, new);
+    let line = table.probe_line(7).unwrap();
+    assert_eq!(line.hit.payload, new);
+    assert!(line.continuation.is_empty());
+}
+
+/// Leave the very first slot untouched until the epoch is reused. Cycling
+/// only the other slot must never make that old score or line visible.
+#[test]
+fn exclusive_clear_sweeps_both_sections_before_epoch_reuse() {
+    let mut table = SharedTranspositionTable::new(2);
+    let deep = TtPayload::new(80, 90, Bound::Exact, NO_MOVE).with_pv(true);
+    let shallow = TtPayload::new(1, 0, Bound::Lower, NO_MOVE);
+    let continuation = [Move::from_raw(0x0100).unwrap()];
+    table.store(0, deep, u16::MAX);
+    table.store_line(0, deep, &continuation, u16::MAX);
+    for epoch in 1..=u16::MAX {
+        assert_eq!(table.epoch, u32::from(epoch) * EPOCH_STEP);
+        table.store(1, shallow, 0);
+        table.store_line(1, shallow, &[], 0);
+        assert_eq!(table.hashfull_per_mille(0), 500);
+        assert_eq!(table.probe_line(1).unwrap().hit.generation, 0);
+        table.clear_exclusive(1);
+        assert_eq!(table.hashfull_per_mille(0), 0);
+        assert!(table.probe(0).is_none() && table.probe_line(0).is_none());
+        assert!(table.probe(1).is_none() && table.probe_line(1).is_none());
+    }
+    assert_eq!(table.epoch, EPOCH_STEP);
+    table.store(0, shallow, u16::MAX);
+    table.store_line(0, shallow, &[], u16::MAX);
+    assert_eq!(table.probe(0).unwrap().payload, shallow);
+    assert!(table.probe_line(0).unwrap().continuation.is_empty());
+}
+
+/// A caller retaining a shared handle takes the locked path. Its physical
+/// clear must also work between two exclusive resets.
+#[test]
+fn shared_and_exclusive_clears_interoperate() {
+    let mut table = SharedTranspositionTable::new(2);
+    let payload = TtPayload::new(2, 1, Bound::Exact, NO_MOVE);
+    table.store_line(0, payload, &[], 0);
+    table.clear_exclusive(1);
+    let epoch = table.epoch;
+    assert_ne!(epoch, EPOCH_STEP);
+    table.clear_exclusive(1);
+    assert_eq!(table.epoch, epoch);
+    assert!(table.probe_line(0).is_none());
+    table.store(0, payload, u16::MAX);
+    table.store_line(1, payload, &[], u16::MAX);
+    assert_eq!(table.hashfull_per_mille(u16::MAX), 500);
+    table.clear();
+    assert!(table.probe(0).is_none() && table.probe_line(1).is_none());
+    table.store(0, payload, 0);
+    assert_eq!(table.probe(0).unwrap().generation, 0);
+    table.clear_exclusive(1);
+    assert!(table.probe(0).is_none());
+}
+
 /// Used for verifying that a line store alone makes a clear sweep, and that
 /// the sweep empties the line section. A shallower replacement in the same
 /// generation must carry only its own continuation.
@@ -577,7 +681,7 @@ fn shared_clear_after_racing_stores_leaves_no_entry() {
             table
                 .entries
                 .iter()
-                .all(|entry| entry.metadata.load(Ordering::Acquire) & SHARED_OCCUPIED == 0),
+                .all(|entry| entry.metadata.load(Ordering::Acquire) == 0),
             "round {round}"
         );
     }
@@ -604,7 +708,7 @@ fn shared_pv_publication_requires_an_unlocked_complete_entry() {
         assert!(table.probe(key).is_none());
         entry
             .metadata
-            .store(SHARED_OCCUPIED | u32::from(generation), Ordering::Release);
+            .store(table.epoch | u32::from(generation), Ordering::Release);
         assert!(table.probe(key).is_none());
         entry.unlock(sequence);
         assert_eq!(
@@ -814,4 +918,167 @@ fn concurrent_shared_probes_never_accept_torn_entries() {
             }
         }
     });
+}
+
+/// Every possible metadata value must preserve full-key validation at
+/// the first compact size, including zero and index collisions.
+#[test]
+fn compact_slots_preserve_keys_across_generations_and_collisions() {
+    let mut table = TranspositionTable::try_new_with_workers(1 << 17, 1).unwrap();
+    assert!(matches!(table.entries, LocalSlots::Compact(..)));
+    assert_eq!(table.len(), 1 << 17);
+    assert_eq!(table.probe(0), None);
+    let mut key = 0_u64;
+    for generation in 0..=u16::MAX {
+        let payload = TtPayload::new(
+            generation,
+            i32::from(generation) - 32000,
+            Bound::Upper,
+            generation,
+        )
+        .with_pv(generation & 1 == 1);
+        table.store(key, payload, generation);
+        let hit = table.probe(key).unwrap();
+        assert_eq!(hit.payload, payload);
+        assert_eq!(hit.generation, generation);
+        for diff in [1 << 17, (1 << 32) | 1, (1 << 48) | (1 << 16), u64::MAX] {
+            assert_eq!(table.index(key), table.index(key ^ diff));
+            assert!(table.probe(key ^ diff).is_none());
+        }
+        key = key.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    }
+    table.clear_with_workers(2);
+    assert!(table.probe(0).is_none());
+    assert_eq!(table.hashfull_per_mille(0), 0);
+}
+
+/// Holding the low bits of the mixed index fixed must never make different
+/// keys interchangeable, including the bits reused for the reset epoch.
+#[test]
+fn compact_epochs_reject_collisions_and_sweep_before_reuse() {
+    let deep = TtPayload::new(90, i32::MIN, Bound::Exact, NO_MOVE).with_pv(true);
+    let shallow = TtPayload::new(0, i32::MAX, Bound::Lower, NO_MOVE);
+    for bits in 17..=20 {
+        let mut table = TranspositionTable::try_new_with_workers(1 << bits, 1).unwrap();
+        let last = (1_u64 << (bits - 16)) - 1;
+        // Never overwrite the first bucket during the entire cycle.
+        table.store(0, deep, u16::MAX);
+        for epoch in 1..=last {
+            let LocalSlots::Compact(_, layout) = &table.entries else {
+                panic!("expected compact table");
+            };
+            assert_eq!(layout.epoch, epoch << 16);
+            let key = 0x9876_5432_9876_5433;
+            assert_eq!(table.index(key), 1);
+            table.store(key, deep, 0);
+            assert_eq!(table.entries.read(1).key_xor_data, key ^ deep.raw());
+            assert_eq!(table.probe(key).unwrap().payload, deep);
+            assert_eq!(table.hashfull_per_mille(0), 1);
+            for bit in 0..bits {
+                let collision = key ^ ((1_u64 << 32 | 1) << bit);
+                assert_eq!(table.index(collision), 1);
+                assert!(table.probe(collision).is_none());
+            }
+            table.clear_with_workers(1);
+            table.clear_with_workers(1);
+            assert_eq!(table.hashfull_per_mille(0), 0);
+            assert_eq!(table.hashfull_per_mille(u16::MAX), 0);
+            assert!(table.probe(key).is_none());
+            assert!(table.probe(0).is_none());
+            table.store(key, shallow, 0);
+            assert_eq!(table.probe(key).unwrap().payload, shallow);
+        }
+        table.store(0, shallow, u16::MAX);
+        assert_eq!(table.probe(0).unwrap().payload, shallow);
+    }
+}
+
+/// Check the mask for very large tables without allocating their buckets.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn compact_epochs_keep_the_high_key_word_on_large_tables() {
+    for bits in [32, 33, 40] {
+        let mut layout = CompactLayout::new(1 << bits);
+        assert_eq!(layout.metadata_mask, u64::from(u32::MAX));
+        layout.epoch = u64::from(EPOCH_MASK);
+        assert_eq!(layout.tag(u64::MAX), !u64::from(u16::MAX));
+        assert!(layout.advance_and_check_wrap());
+        assert_eq!(layout.tag(u64::MAX), 0xffff_ffff_0001_0000);
+    }
+}
+
+/// Adjacent table sizes must agree on occupancy, replacement and clearing.
+#[test]
+fn local_slot_sizes_preserve_occupancy_and_replacement() {
+    for bits in [16, 17, 18] {
+        let mut table = TranspositionTable::try_new_with_workers(1 << bits, 1).unwrap();
+        let expected = if bits < 17 { 24 } else { 16 };
+        let allocated = match &table.entries {
+            LocalSlots::Compact(slots, _) => std::mem::size_of_val(&**slots),
+            LocalSlots::Full(slots) => std::mem::size_of_val(&**slots),
+        };
+        assert_eq!(allocated, expected * table.len());
+        assert_eq!(allocated, TranspositionTable::storage_bytes(table.len()));
+        let deep = TtPayload::new(32, i32::MAX, Bound::Exact, NO_MOVE);
+        let shallow = TtPayload::new(0, i32::MIN, Bound::Lower, NO_MOVE);
+        for key in 0..1000 {
+            table.store(key, deep, u16::MAX);
+            table.store(key ^ (1 << 23), shallow, u16::MAX);
+            assert_eq!(table.probe(key).unwrap().payload, deep);
+        }
+        assert_eq!(table.hashfull_per_mille(u16::MAX), 1000);
+        table.store(0, shallow, 0);
+        assert_eq!(table.probe(0).unwrap().payload, shallow);
+        table.clear_with_workers(1);
+        assert_eq!(table.hashfull_per_mille(u16::MAX), 0);
+        assert!(table.probe(0).is_none());
+    }
+}
+
+/// Cover every possible omitted key suffix. Vary payload bits independently,
+/// including invalid raw encodings, so decoding never relies on spare bits.
+#[test]
+fn compact_slots_preserve_arbitrary_payload_bits_for_every_index() {
+    let count = COMPACT_MIN_ENTRIES;
+    let mask = (count - 1) as u64;
+    let mut table = TranspositionTable::try_new_with_workers(count, 1).unwrap();
+    for index in 0..count {
+        let high = (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) & !mask;
+        let key = high | ((index as u64 ^ (high >> 32)) & mask);
+        assert_eq!(bucket_index(key, count - 1), index);
+        for data in [
+            0,
+            u64::MAX,
+            key,
+            !key,
+            key.rotate_left(31),
+            key.rotate_right(19),
+        ] {
+            let entry = Entry {
+                key_xor_data: key ^ data,
+                data,
+                generation: u16::try_from(index & 0xffff).unwrap().wrapping_mul(997),
+                occupied: true,
+            };
+            table.entries.write(index, entry);
+            assert_eq!(table.entries.read(index).to_slot(), entry.to_slot());
+            let expected = TtPayload::from_raw(data).map(|payload| TtHit {
+                payload,
+                generation: entry.generation,
+            });
+            assert_eq!(table.probe(key), expected);
+            // Change the first retained bit. The bucket stays the same.
+            assert_eq!(table.probe(key ^ (1 << 17)), None);
+
+            // Occupancy must reject even a matching key and valid payload.
+            table.entries.write(
+                index,
+                Entry {
+                    occupied: false,
+                    ..entry
+                },
+            );
+            assert_eq!(table.probe(key), None);
+        }
+    }
 }

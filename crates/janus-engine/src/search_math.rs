@@ -148,20 +148,25 @@ fn lmr_unrounded(depth: u8, move_number: u16) -> f64 {
 /// Null-move depth reduction in plies.
 #[must_use]
 pub fn null_move_reduction(depth: u8, static_eval: i32, beta: i32) -> u8 {
-    let margin_reduction = static_eval.saturating_sub(beta) / 200;
-    let margin_reduction = u8::try_from(margin_reduction.clamp(0, 3)).unwrap_or(0);
-    RELEASED_NULL_MOVE_BASE
-        .saturating_add(depth / RELEASED_NULL_MOVE_DEPTH_DIVISOR)
+    let margin_reduction = static_eval.saturating_sub(beta) / NULL_MOVE_MARGIN_STEP;
+    let margin_reduction =
+        u8::try_from(margin_reduction.clamp(0, NULL_MOVE_MARGIN_LIMIT)).unwrap_or(0);
+    NULL_MOVE_BASE
+        .saturating_add(depth / NULL_MOVE_DEPTH_DIVISOR)
         .saturating_add(margin_reduction)
 }
 
 /// Used for the released null-move reduction's constant base in plies.
-pub(crate) const RELEASED_NULL_MOVE_BASE: u8 = 3;
+const NULL_MOVE_BASE: u8 = 3;
 /// Used for the released null-move reduction's depth divisor.
 ///
 /// The reduction grows by one ply for every this-many plies of remaining
 /// depth.
-pub(crate) const RELEASED_NULL_MOVE_DEPTH_DIVISOR: u8 = 4;
+const NULL_MOVE_DEPTH_DIVISOR: u8 = 4;
+/// Static score surplus in centipawns needed for each extra ply.
+const NULL_MOVE_MARGIN_STEP: i32 = 200;
+/// Maximum extra plies from that surplus.
+const NULL_MOVE_MARGIN_LIMIT: i32 = 3;
 
 /// Used for returning the searched-quiet count after which late-move pruning
 /// may begin.
@@ -217,7 +222,8 @@ pub const fn stability_budget_millis(soft_millis: u64, stable_iterations: u8) ->
 ///
 /// Beyond this the position is lost or won outright and more thinking does not
 /// help, so the extension saturates rather than growing without bound.
-pub(crate) const FALLING_EVAL_CAP_CENTIPAWNS: i32 = 200;
+#[cfg(janus_research_tools)]
+const FALLING_EVAL_CAP_CENTIPAWNS: i32 = 200;
 
 /// Used for lengthening the soft budget when the score is falling.
 ///
@@ -248,6 +254,7 @@ pub(crate) const FALLING_EVAL_CAP_CENTIPAWNS: i32 = 200;
 /// Not `const`: the widening conversions it needs are not const-callable on the
 /// minimum supported Rust 1.75, and the function is only ever called at run
 /// time.
+#[cfg(janus_research_tools)]
 pub(crate) fn falling_eval_budget_millis(
     soft_millis: u64,
     dropped_centipawns: i32,

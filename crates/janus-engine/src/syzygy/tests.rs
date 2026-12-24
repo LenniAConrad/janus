@@ -34,6 +34,23 @@ mod real_ci;
 mod search_generation;
 mod table_header;
 
+/// Isolated on-disk fixture that is cleaned up even after a failed assertion.
+pub(super) struct Directory(pub(super) std::path::PathBuf);
+
+impl Directory {
+    pub(super) fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("janus-syzygy-{name}-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// Used for building a shared config over a registry with default gates.
 fn config(tables: Tablebases) -> SyzygyConfig {
     SyzygyConfig {
@@ -740,11 +757,12 @@ fn disk_backed_wdl_reads_compressed_blocks_and_fails_closed_on_short_read() {
     assert!(tables
         .tables
         .storage
-        .range(
+        .with_block(
             &table.file,
             entry.index * 2,
             data.data_offset,
-            data.block_size
+            data.block_size,
+            |_| Ok(())
         )
         .is_err());
     assert_eq!(Prober::new(&tables).probe_wdl(&mut position), None);
@@ -890,7 +908,11 @@ fn root_filter_keeps_only_outcome_preserving_moves() {
     assert_eq!(filter.moves[0].to_string(), "d5d4");
     assert_eq!(filter.search_cardinality, 0);
 
-    // The WDL fallback (no DTZ registered) reaches the same subset.
+    // Rank the capture before hitting the missing DTZ file on a quiet move.
+    // The fallback must discard that partial rank and start from the root.
+    let mut legal = legal;
+    legal.sort_by_key(|&mv| !root.is_capture(mv));
+    assert_eq!(legal[0].to_string(), "d5d4");
     let tables = kqvk_registry(single_value_kqvk_wdl(4, 0), None);
     let mut prober = Prober::new(&config(tables));
     let filter = prober.filter_root_moves(&root, &legal).unwrap();
@@ -928,7 +950,10 @@ fn root_filter_keeps_checkmate_ahead_of_the_fifty_move_draw() {
 
     let tables = kqvk_registry(single_value_kqvk_wdl(4, 0), None);
     let mut prober = Prober::new(&config(tables));
-    let wdl_ranks = prober.rank_with_wdl(&root, &legal, &[]).unwrap();
+    let mut wdl_ranks = Vec::new();
+    prober
+        .rank_with_wdl(&mut root.clone(), &legal, &[], &mut wdl_ranks)
+        .unwrap();
     for (mv, rank) in legal.iter().zip(wdl_ranks) {
         assert_eq!(
             rank,
@@ -944,7 +969,9 @@ fn root_filter_keeps_checkmate_ahead_of_the_fifty_move_draw() {
 fn syzygy_search_avoids_a_third_occurrence_in_a_won_root() {
     struct Pessimistic;
 
-    impl crate::SearchEvaluator for Pessimistic {
+    impl crate::SearchEvaluator for Pessimistic {}
+
+    impl crate::Evaluator for Pessimistic {
         fn evaluate(&mut self, position: &Position) -> i32 {
             if position.side_to_move() == Color::White {
                 -500
@@ -971,14 +998,19 @@ fn syzygy_search_avoids_a_third_occurrence_in_a_won_root() {
     let mut searcher = AlphaBeta::with_tt_entries(Pessimistic, 1 << 12);
     searcher.set_syzygy(Some(&tables));
     let result = searcher
-        .search_root_moves_with_history_and_observer(
-            &root,
-            &history,
-            SearchLimits::depth(1),
-            &[repeats, progresses],
-            &std::sync::atomic::AtomicBool::new(false),
+        .search_request(
+            crate::SearchRequest {
+                history: &history,
+                root_moves: Some(&[repeats, progresses]),
+                ..crate::SearchRequest::new(
+                    &root,
+                    SearchLimits::depth(1),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            },
             |_| {},
         )
+        .map(|mut lines| lines.remove(0))
         .unwrap();
     assert_eq!(result.depth, 1);
     assert!(result.tb_hits > 0);
@@ -1463,7 +1495,9 @@ fn required_root_filter(
     moves: &[Move],
 ) -> super::RootFilter {
     assert!(
-        prober.rank_with_dtz(position, moves, &[]).is_some(),
+        prober
+            .rank_with_dtz(&mut position.clone(), moves, &[], &mut Vec::new())
+            .is_some(),
         "root DTZ probe failed for {}",
         position.to_fen()
     );
@@ -1791,7 +1825,18 @@ fn interior_tablebase_bound_survives_an_open_window() {
             let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 12);
             searcher.set_syzygy(Some(&tables));
             let result = searcher
-                .search_root_moves(&position, SearchLimits::depth(depth), &[capture])
+                .search_request(
+                    crate::SearchRequest {
+                        root_moves: Some(&[capture]),
+                        ..crate::SearchRequest::new(
+                            &position,
+                            SearchLimits::depth(depth),
+                            &std::sync::atomic::AtomicBool::new(false),
+                        )
+                    },
+                    |_| {},
+                )
+                .map(|mut lines| lines.remove(0))
                 .unwrap();
             assert_eq!(result.depth, depth);
             assert!(result.tb_hits > 0);
@@ -1824,7 +1869,18 @@ fn interior_tablebase_bound_yields_to_searched_mate() {
     let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 12);
     searcher.set_syzygy(Some(&tables));
     let result = searcher
-        .search_root_moves(&position, SearchLimits::depth(3), &[capture])
+        .search_request(
+            crate::SearchRequest {
+                root_moves: Some(&[capture]),
+                ..crate::SearchRequest::new(
+                    &position,
+                    SearchLimits::depth(3),
+                    &std::sync::atomic::AtomicBool::new(false),
+                )
+            },
+            |_| {},
+        )
+        .map(|mut lines| lines.remove(0))
         .unwrap();
     assert!(result.tb_hits > 0);
     assert_eq!(result.score, -MATE_SCORE + 2);
@@ -1870,18 +1926,51 @@ fn syzygy_reconfiguration_discards_cached_verdicts() {
         let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 12);
         searcher.set_syzygy(Some(initial));
         let warm = searcher
-            .search_root_moves(&position, SearchLimits::depth(3), &[capture])
+            .search_request(
+                crate::SearchRequest {
+                    root_moves: Some(&[capture]),
+                    ..crate::SearchRequest::new(
+                        &position,
+                        SearchLimits::depth(3),
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                },
+                |_| {},
+            )
+            .map(|mut lines| lines.remove(0))
             .unwrap();
         assert!(warm.tb_hits > 0);
         assert!(warm.score.abs() <= 2);
         searcher.set_syzygy(replacement);
         let actual = searcher
-            .search_root_moves(&position, SearchLimits::depth(3), &[capture])
+            .search_request(
+                crate::SearchRequest {
+                    root_moves: Some(&[capture]),
+                    ..crate::SearchRequest::new(
+                        &position,
+                        SearchLimits::depth(3),
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                },
+                |_| {},
+            )
+            .map(|mut lines| lines.remove(0))
             .unwrap();
         let mut fresh = AlphaBeta::with_tt_entries(Classical, 1 << 12);
         fresh.set_syzygy(replacement);
         let expected = fresh
-            .search_root_moves(&position, SearchLimits::depth(3), &[capture])
+            .search_request(
+                crate::SearchRequest {
+                    root_moves: Some(&[capture]),
+                    ..crate::SearchRequest::new(
+                        &position,
+                        SearchLimits::depth(3),
+                        &std::sync::atomic::AtomicBool::new(false),
+                    )
+                },
+                |_| {},
+            )
+            .map(|mut lines| lines.remove(0))
             .unwrap();
         assert!(expected.score > 500);
         assert_eq!(actual.score, expected.score);
@@ -1938,6 +2027,95 @@ fn mapped_dtz_respects_each_outcome_sequence_length_narrow() {
 #[test]
 fn mapped_dtz_respects_each_outcome_sequence_length_wide() {
     assert_mapped_dtz_sequence_length(true);
+}
+
+/// Never send a move from a different board to `make_move` or the move scorer.
+#[test]
+fn prepared_syzygy_root_rechecks_the_position() {
+    let tables = config(kqvk_registry(single_value_kqvk_wdl(4, 0), None));
+    let first = Position::from_fen("8/8/8/3k4/3Q4/8/8/1K6 b - - 0 1").unwrap();
+    let second = Position::from_fen("8/8/8/4k3/4Q3/8/8/1K6 b - - 0 1").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut searcher = AlphaBeta::with_tt_entries(Classical, 1024);
+    searcher.set_syzygy(Some(&tables));
+    let prepared = searcher
+        .prepare_syzygy_root(&crate::SearchRequest::new(
+            &first,
+            SearchLimits::depth(2),
+            &stop,
+        ))
+        .unwrap()
+        .unwrap();
+    let result = searcher
+        .search_request_with_syzygy_root(
+            crate::SearchRequest::new(&second, SearchLimits::depth(2), &stop),
+            Some(&prepared),
+            |_| {},
+        )
+        .unwrap();
+    assert_eq!(
+        result[0].best_move,
+        Some(second.parse_uci_move("e5e4").unwrap())
+    );
+}
+
+/// A helper can be restricted to a different subset of the same legal moves.
+#[test]
+fn prepared_syzygy_root_respects_worker_whitelist() {
+    let tables = config(kqvk_registry(single_value_kqvk_wdl(4, 0), None));
+    let position = Position::from_fen("8/8/8/3k4/3Q4/8/8/1K6 b - - 0 1").unwrap();
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let mut searcher = AlphaBeta::with_tt_entries(Classical, 1024);
+    searcher.set_syzygy(Some(&tables));
+    let mut request = crate::SearchRequest::new(&position, SearchLimits::depth(3), &stop);
+    let prepared = searcher.prepare_syzygy_root(&request).unwrap().unwrap();
+    let allowed = [position.parse_uci_move("d5e6").unwrap()];
+    request.worker_index = 1;
+    request.root_moves = Some(&allowed);
+    let result = searcher
+        .search_request_with_syzygy_root(request, Some(&prepared), |_| {})
+        .unwrap();
+    assert_eq!(result[0].best_move, Some(allowed[0]));
+}
+
+/// A repetition turns the quiet alternative into a draw. Replacing the
+/// tables can change its outcome even if every input move stays legal.
+#[test]
+fn prepared_syzygy_root_rechecks_history_and_registry() {
+    let tables = config(kqvk_registry(single_value_kqvk_wdl(4, 0), None));
+    let reversed = config(kqvk_registry(single_value_kqvk_wdl(0, 4), None));
+    let position = Position::from_fen("8/8/8/3k4/3Q4/8/8/1K6 b - - 4 3").unwrap();
+    let capture = position.parse_uci_move("d5d4").unwrap();
+    let quiet = position.parse_uci_move("d5e6").unwrap();
+    let mut child = position.clone();
+    child.make_move(quiet).unwrap();
+    let repetition = [child.key(), 0, child.key()];
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let moves = [capture, quiet];
+    let request = |history| crate::SearchRequest {
+        root_moves: Some(&moves),
+        history,
+        ..crate::SearchRequest::new(&position, SearchLimits::depth(3), &stop)
+    };
+    let mut leader = AlphaBeta::with_tt_entries(Classical, 1024);
+    leader.set_syzygy(Some(&tables));
+    let prepared = leader.prepare_syzygy_root(&request(&[])).unwrap().unwrap();
+    for (config, history) in [(&tables, &repetition[..]), (&reversed, &[][..])] {
+        let run = |root| {
+            let mut worker = AlphaBeta::with_tt_entries(Classical, 1024);
+            worker.set_syzygy(Some(config));
+            worker
+                .search_request_with_syzygy_root(request(history), root, |_| {})
+                .unwrap()
+                .remove(0)
+        };
+        let expected = run(None);
+        let actual = run(Some(&prepared));
+        assert_eq!(actual.best_move, expected.best_move);
+        assert_eq!(actual.nodes, expected.nodes);
+        assert_eq!(actual.tb_hits, expected.tb_hits);
+        assert_eq!(actual.principal_variation, expected.principal_variation);
+    }
 }
 
 /// A prepared ranking preserves the leader's result and credits the root

@@ -1,29 +1,11 @@
 //! Once-only diagnostics for failures after a table has loaded.
 
 use super::{
-    config, one_block_kqvk_wdl, pad_table, side_lists_key, single_value_kqvk_wdl, PieceKind,
-    Position, Prober, Tablebases, Wdl, DTZ_MAGIC, FULL_BUFFER_LIMIT,
+    config, one_block_kqvk_wdl, pad_table, side_lists_key, single_value_kqvk_wdl, Directory,
+    PieceKind, Position, Prober, Tablebases, Wdl, DTZ_MAGIC, FULL_BUFFER_LIMIT,
 };
 use crate::syzygy::pairs::{FLAG_MAPPED, FLAG_SINGLE_VALUE};
 use std::fs;
-use std::path::PathBuf;
-
-/// Isolated on-disk fixture that is cleaned up even after a failed assertion.
-struct Directory(PathBuf);
-
-impl Directory {
-    fn new(name: &str) -> Self {
-        let path = std::env::temp_dir().join(format!("janus-syzygy-{name}-{}", std::process::id()));
-        fs::create_dir(&path).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
 
 #[test]
 fn damaged_block_is_reported_once() {

@@ -7,6 +7,9 @@
 #[cfg(janus_search_stats)]
 use super::search_stats;
 use crate::classical::classical_material_value;
+use janus_core::non_sliding_attacks::{
+    king_attacks, knight_attacks, pawn_attack_mask, pawn_origins,
+};
 use janus_core::{Color, Move, Piece, PieceKind, Position, Square};
 
 /// Used for selecting the material scale a static exchange is measured on.
@@ -111,24 +114,47 @@ pub(super) fn captured_piece_with_mover(
 
 /// Exchange information obtained without extra work during move ordering.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum CaptureExchange {
-    /// Ordering skipped SEE (a TT move or a one-move list).
-    Unscored,
-    /// The ordinary losing-capture policy excludes this move.
-    NonLosing,
-    /// The exchange score in conventional material units.
-    Evaluated(i32),
-}
+pub(super) struct CaptureExchange(i16);
 
 impl CaptureExchange {
+    /// Ordering skipped SEE for a table move or a one-move list.
+    pub(super) const UNSCORED: Self = Self(i16::MAX);
+    /// Ordering found no victim, including for a non-capturing promotion.
+    pub(super) const NON_CAPTURE: Self = Self(i16::MAX - 1);
+    /// The ordinary losing-capture policy excludes this capture.
+    const NON_LOSING: Self = Self(i16::MAX - 2);
+    /// The sign is known but a caller needing the exact balance must run SEE.
+    const LOSING: Self = Self(i16::MIN);
+
+    /// Reuse ordering's victim check. Only a table move or a forced reply
+    /// can reach the main loop without an ordering classification.
+    pub(super) fn is_capture(self, position: &Position, mv: Move) -> bool {
+        if self == Self::UNSCORED {
+            position.is_capture(mv)
+        } else {
+            self != Self::NON_CAPTURE
+        }
+    }
+
+    /// SEE cannot gain more than the victim or lose more than the mover
+    /// plus a recapturing promotion (20,800). Keep out-of-range values
+    /// uncached if those material scales ever grow. Only the sign is
+    /// needed for ordering, and `ProbCut` can recompute the full score.
+    fn evaluated(score: i32) -> Self {
+        match i16::try_from(score) {
+            Ok(value) if value < Self::NON_LOSING.0 => Self(value),
+            _ if score < 0 => Self::LOSING,
+            _ => Self::NON_LOSING,
+        }
+    }
+
     /// Classifies the capture with the cheap material gates used by ordering.
-    pub(super) fn classify(position: &Position, mv: Move) -> Self {
+    fn classify(position: &Position, mv: Move) -> Self {
         let Some(moving) = position.piece_at(mv.from()) else {
-            return Self::NonLosing;
+            return Self::NON_CAPTURE;
         };
-        let Some(victim) = position.piece_at(mv.to()) else {
-            // En passant lands on an empty square.
-            return Self::NonLosing;
+        let Some(victim) = captured_piece_with_mover(position, mv, Some(moving)) else {
+            return Self::NON_CAPTURE;
         };
         Self::classify_capture(position, mv, moving, victim)
     }
@@ -145,19 +171,41 @@ impl CaptureExchange {
             || victim.color == moving.color
             || material_value(victim.kind) >= material_value(moving.kind)
         {
-            return Self::NonLosing;
+            return Self::NON_LOSING;
         }
-        Self::Evaluated(static_exchange_eval::<false>(position, mv))
+        // A defending pawn is the first reply in pin-agnostic SEE. Even
+        // taking that pawn back leaves a loss if the opponent stops there.
+        // A promoting reply costs its promotion gain but gives the same
+        // extra value back on recapture. Our own pawn cannot promote on a
+        // square attacked by an enemy pawn.
+        if material_value(moving.kind)
+            > material_value(victim.kind) + material_value(PieceKind::Pawn)
+            && pawn_origins(mv.to(), victim.color)
+                & position.piece_bitboard(Piece::new(victim.color, PieceKind::Pawn))
+                != 0
+        {
+            return Self::LOSING;
+        }
+        // The equal-pawn gate above excludes en passant. The known
+        // victim is on the destination for every remaining capture.
+        Self::evaluated(exchange_after_move::<false, false>(
+            position,
+            mv,
+            moving,
+            material_value(victim.kind),
+            Some(mv.to()),
+            0,
+        ))
     }
 
     /// Reports whether an already classified exchange loses material.
     pub(super) const fn loses_material(self) -> bool {
-        matches!(self, Self::Evaluated(score) if score < 0)
+        self.0 < 0
     }
 
     /// Applies the ordinary losing-capture policy, classifying lazily when needed.
     pub(super) fn is_losing(self, position: &Position, mv: Move) -> bool {
-        let exchange = if self == Self::Unscored {
+        let exchange = if self == Self::UNSCORED {
             Self::classify(position, mv)
         } else {
             self
@@ -168,9 +216,10 @@ impl CaptureExchange {
     /// Returns full SEE for the `ProbCut` threshold, including for moves the
     /// ordinary losing-capture policy excludes.
     pub(super) fn score(self, position: &Position, mv: Move) -> i32 {
-        match self {
-            Self::Evaluated(score) => score,
-            Self::Unscored | Self::NonLosing => static_exchange_eval::<false>(position, mv),
+        if self == Self::LOSING || self.0 >= Self::NON_LOSING.0 {
+            static_exchange_eval::<false>(position, mv)
+        } else {
+            i32::from(self.0)
         }
     }
 }
@@ -178,18 +227,15 @@ impl CaptureExchange {
 /// Applies the production losing-capture policy to a move in a test fixture.
 #[cfg(test)]
 pub(super) fn is_losing_capture(position: &Position, mv: Move) -> bool {
-    CaptureExchange::Unscored.is_losing(position, mv)
+    CaptureExchange::UNSCORED.is_losing(position, mv)
 }
 
 /// Used for computing conventional pin-agnostic static exchange evaluation in
 /// centipawns.
 ///
-/// The exchange is simulated on a mailbox copy of the board with least
-/// valuable attackers recapturing first, including pawn promotions to queens
-/// on the back ranks, and the gain sequence is minimaxed backwards. An
-/// occupancy bitboard is carried alongside the mailbox so each recapture scan
-/// visits only occupied squares that can geometrically reach the contested
-/// square, rather than all sixty-four.
+/// Use the least valuable attacker under the evolving occupancy. Each
+/// player may stop, so the two stopping bounds converge during the
+/// forward pass. Captures always request the full exchange score.
 ///
 /// # Arguments
 ///
@@ -199,16 +245,14 @@ pub(super) fn is_losing_capture(position: &Position, mv: Move) -> bool {
 /// # Returns
 ///
 /// The exchange balance in centipawns from the capturer's view.
-///
-/// # Panics
-///
-/// Panics when an en-passant victim square cannot be reconstructed, which
-/// legal en-passant moves prevent.
 pub(crate) fn static_exchange_eval<const EVALUATOR_UNITS: bool>(
     position: &Position,
     mv: Move,
 ) -> i32 {
-    let Some(victim) = captured_piece(position, mv) else {
+    let Some(moving) = position.piece_at(mv.from()) else {
+        return 0;
+    };
+    let Some(victim) = captured_piece_with_mover(position, mv, Some(moving)) else {
         return 0;
     };
     let capture_square = if position.piece_at(mv.to()).is_some() {
@@ -219,11 +263,13 @@ pub(crate) fn static_exchange_eval<const EVALUATOR_UNITS: bool>(
     let Some(capture_square) = capture_square else {
         return 0;
     };
-    exchange_after_move::<EVALUATOR_UNITS>(
+    exchange_after_move::<EVALUATOR_UNITS, false>(
         position,
         mv,
+        moving,
         see_value::<EVALUATOR_UNITS>(victim.kind),
         Some(capture_square),
+        0,
     )
 }
 
@@ -247,35 +293,100 @@ pub(crate) fn static_exchange_eval<const EVALUATOR_UNITS: bool>(
 /// The exchange balance in centipawns from the mover's view; zero or positive
 /// when the destination cannot be profitably taken, and zero for a capture or
 /// a Chess960 castle.
+#[cfg(test)]
 pub(super) fn quiet_exchange_eval<const EVALUATOR_UNITS: bool>(
     position: &Position,
     mv: Move,
 ) -> i32 {
-    // An occupied destination is a capture or a Chess960 castle onto the
-    // mover's own rook; only en passant captures onto an empty square.
-    if position.piece_at(mv.to()).is_some() || captured_piece(position, mv).is_some() {
-        return 0;
+    quiet_exchange::<EVALUATOR_UNITS, false>(position, mv, 0, false, false)
+}
+
+/// Enemy attacks shared by the quiet moves of one unchanged node.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct QuietThreats {
+    /// All enemy attacks under the current occupancy.
+    all: u64,
+    /// The cheapest recaptures, independent of slider occupancy.
+    pawns: u64,
+}
+
+impl QuietThreats {
+    /// Complete the ordering masks with the enemy king and queens.
+    pub(super) fn new(position: &Position, ordered: Option<LesserThreats>) -> Self {
+        let enemy = position.side_to_move().opposite();
+        let lesser = ordered.unwrap_or_else(|| LesserThreats::new(position, enemy));
+        let [pawns, _, through_rooks] = lesser.tiers;
+        let mut attacks = through_rooks | king_attacks(position.king_square(enemy));
+        let queen = Piece::new(enemy, PieceKind::Queen);
+        for from in Square::in_bitboard(position.piece_bitboard(queen)) {
+            attacks |= position.attacks_for_piece(from, queen);
+        }
+        Self {
+            all: attacks,
+            pawns,
+        }
     }
+
+    /// A quiet can only reveal a new slider if its origin was attacked.
+    /// An existing attack survives a quiet that leaves the target occupied.
+    /// Use the same board and side to move that produced the masks.
+    pub(super) fn below(self, position: &Position, mv: Move, threshold: i32) -> bool {
+        debug_assert!(threshold <= 0);
+        let attacked = self.all & mv.to().bit() != 0;
+        if !attacked && self.all & mv.from().bit() == 0 {
+            return false;
+        }
+        quiet_exchange::<false, true>(
+            position,
+            mv,
+            threshold,
+            attacked,
+            self.pawns & mv.to().bit() != 0,
+        ) < threshold
+    }
+}
+
+/// Evaluate a quiet move exactly or stop when the threshold is decided.
+fn quiet_exchange<const EVALUATOR_UNITS: bool, const BOUNDED: bool>(
+    position: &Position,
+    mv: Move,
+    threshold: i32,
+    attacked: bool,
+    pawn_attacked: bool,
+) -> i32 {
     let Some(moving) = position.piece_at(mv.from()) else {
         return 0;
     };
-    // The simulation's first act is to copy the whole occupancy into a
-    // sixty-four square array, which is by far its cost, and it is wasted
-    // whenever the destination has no enemy attacker at all — the common case
-    // for a quiet move. The test is made against the *post-move* occupancy,
-    // with the mover removed from its origin and placed on the destination,
-    // because a departure can discover a slider onto the square and such an
-    // attacker is real. Under that occupancy an empty attacker set proves the
-    // exchange terminates immediately, and the value the full simulation would
-    // have returned is exactly the promotion gain.
+    // An occupied destination includes Chess960 castling onto a rook.
+    // En passant is the only capture with an empty destination.
+    if position.piece_at(mv.to()).is_some()
+        || captured_piece_with_mover(position, mv, Some(moving)).is_some()
+    {
+        return 0;
+    }
+    // Away from promotion ranks the mover can always stop after losing
+    // this piece. If the first attacker is a pawn, taking it back wins
+    // at most a pawn since the opponent may also stop immediately.
+    if BOUNDED && !matches!(mv.to().row(), 0 | 7) {
+        let loss = -see_value::<EVALUATOR_UNITS>(moving.kind);
+        if threshold <= loss {
+            return threshold;
+        }
+        if pawn_attacked && loss + see_value::<EVALUATOR_UNITS>(PieceKind::Pawn) < threshold {
+            return threshold - 1;
+        }
+    }
+    // A departure can uncover a slider hidden behind the origin.
     let post_move_occupancy =
         (position.occupancy() & !(1_u64 << mv.from().index())) | (1_u64 << mv.to().index());
-    if !position.is_attacked_under(mv.to(), moving.color.opposite(), post_move_occupancy) {
+    if !attacked
+        && !position.is_attacked_under(mv.to(), moving.color.opposite(), post_move_occupancy)
+    {
         return mv.promotion().map_or(0, |kind| {
             see_value::<EVALUATOR_UNITS>(kind) - see_value::<EVALUATOR_UNITS>(PieceKind::Pawn)
         });
     }
-    exchange_after_move::<EVALUATOR_UNITS>(position, mv, 0, None)
+    exchange_after_move::<EVALUATOR_UNITS, BOUNDED>(position, mv, moving, 0, None, threshold)
 }
 
 /// Used for testing whether an enemy piece worth less than `kind` attacks
@@ -313,26 +424,24 @@ pub(super) fn attacked_by_lesser(
         PieceKind::Rook => 2,
         PieceKind::Queen => 3,
     };
-    let (pawns, knights, _) = see_attacker_tables();
-    let index = square.index();
-    let target = usize::from(index);
     let enemy_board = |kind| position.piece_bitboard(Piece::new(enemy, kind));
-    if pawns[see_color_index(enemy)][target] & enemy_board(PieceKind::Pawn) != 0 {
+    if pawn_origins(square, enemy) & enemy_board(PieceKind::Pawn) != 0 {
         return true;
     }
     if tiers < 2 {
         return false;
     }
     let occupied = position.occupancy();
-    if knights[target] & enemy_board(PieceKind::Knight) != 0
-        || janus_core::sliding_attacks::bishop_attacks(index, occupied)
+    if knight_attacks(square) & enemy_board(PieceKind::Knight) != 0
+        || janus_core::sliding_attacks::bishop_attacks(square, occupied)
             & enemy_board(PieceKind::Bishop)
             != 0
     {
         return true;
     }
     tiers == 3
-        && janus_core::sliding_attacks::rook_attacks(index, occupied) & enemy_board(PieceKind::Rook)
+        && janus_core::sliding_attacks::rook_attacks(square, occupied)
+            & enemy_board(PieceKind::Rook)
             != 0
 }
 
@@ -344,18 +453,12 @@ pub(super) fn attacked_by_lesser(
 /// when every quiet asks it twice. These three sets answer the same question
 /// for every square at once: each is a superset of the one before, in the
 /// coarse material order `attacked_by_lesser` uses, and sliders are traced
-/// under the same occupancy, so [`Self::attacks`] equals it everywhere.
+/// under the same occupancy. Each bit in [`Self::mask`] matches the
+/// corresponding square test.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct LesserThreats {
-    /// Used for the squares enemy pawns attack, which threaten a knight or
-    /// bishop.
-    pawns: u64,
-    /// Used for the squares enemy pawns, knights or bishops attack, which
-    /// threaten a rook.
-    minors: u64,
-    /// Used for the squares enemy pawns, minors or rooks attack, which
-    /// threaten a queen.
-    rooks: u64,
+    /// Cumulative attacks through pawns, minor pieces and rooks respectively.
+    tiers: [u64; 3],
 }
 
 impl LesserThreats {
@@ -370,54 +473,35 @@ impl LesserThreats {
     ///
     /// The three nested attack sets.
     pub(super) fn new(position: &Position, enemy: Color) -> Self {
-        let (pawn_origins, knights, _) = see_attacker_tables();
         let enemy_board = |kind| position.piece_bitboard(Piece::new(enemy, kind));
         let occupied = position.occupancy();
-        // A pawn of `enemy` on `from` attacks exactly the squares from which a
-        // pawn of the other colour would attack `from`.
-        let pawn_table = &pawn_origins[see_color_index(enemy.opposite())];
-        let mut pawns = 0;
-        for from in Square::in_bitboard(enemy_board(PieceKind::Pawn)) {
-            pawns |= pawn_table[usize::from(from.index())];
-        }
+        let pawns = pawn_attack_mask(enemy, enemy_board(PieceKind::Pawn));
         let mut minors = pawns;
         for from in Square::in_bitboard(enemy_board(PieceKind::Knight)) {
-            minors |= knights[usize::from(from.index())];
+            minors |= knight_attacks(from);
         }
         for from in Square::in_bitboard(enemy_board(PieceKind::Bishop)) {
-            minors |= janus_core::sliding_attacks::bishop_attacks(from.index(), occupied);
+            minors |= janus_core::sliding_attacks::bishop_attacks(from, occupied);
         }
         let mut rooks = minors;
         for from in Square::in_bitboard(enemy_board(PieceKind::Rook)) {
-            rooks |= janus_core::sliding_attacks::rook_attacks(from.index(), occupied);
+            rooks |= janus_core::sliding_attacks::rook_attacks(from, occupied);
         }
         Self {
-            pawns,
-            minors,
-            rooks,
+            tiers: [pawns, minors, rooks],
         }
     }
 
-    /// Used for testing whether a cheaper enemy piece attacks `square` for a
-    /// piece of `kind`, exactly as `attacked_by_lesser` would.
-    ///
-    /// # Arguments
-    ///
-    /// * `square` - square tested for a cheaper attacker
-    /// * `kind` - kind of the piece standing on, or arriving at, `square`
-    ///
-    /// # Returns
-    ///
-    /// `true` when at least one enemy piece cheaper than `kind` attacks
-    /// `square`; always `false` for a pawn or king.
-    pub(super) const fn attacks(&self, square: Square, kind: PieceKind) -> bool {
-        let set = match kind {
-            PieceKind::Pawn | PieceKind::King => return false,
-            PieceKind::Knight | PieceKind::Bishop => self.pawns,
-            PieceKind::Rook => self.minors,
-            PieceKind::Queen => self.rooks,
+    /// Squares attacked by cheaper enemy pieces for this mover. Pawns and
+    /// kings receive no threat term in move ordering.
+    pub(super) const fn mask(&self, kind: PieceKind) -> u64 {
+        let tier = match kind {
+            PieceKind::Pawn | PieceKind::King => return 0,
+            PieceKind::Knight | PieceKind::Bishop => 0,
+            PieceKind::Rook => 1,
+            PieceKind::Queen => 2,
         };
-        set & (1_u64 << square.index()) != 0
+        self.tiers[tier]
     }
 }
 
@@ -445,18 +529,15 @@ impl LesserThreats {
 #[cfg(test)]
 pub(super) fn gives_direct_check(position: &Position, mv: Move, moving: Piece) -> bool {
     let king = position.king_square(moving.color.opposite());
-    let (pawns, knights, _) = see_attacker_tables();
-    let index = king.index();
-    let target = usize::from(index);
     let occupied = position.occupancy();
     let checking_squares = match moving.kind {
-        PieceKind::Pawn => pawns[see_color_index(moving.color)][target],
-        PieceKind::Knight => knights[target],
-        PieceKind::Bishop => janus_core::sliding_attacks::bishop_attacks(index, occupied),
-        PieceKind::Rook => janus_core::sliding_attacks::rook_attacks(index, occupied),
+        PieceKind::Pawn => pawn_origins(king, moving.color),
+        PieceKind::Knight => knight_attacks(king),
+        PieceKind::Bishop => janus_core::sliding_attacks::bishop_attacks(king, occupied),
+        PieceKind::Rook => janus_core::sliding_attacks::rook_attacks(king, occupied),
         PieceKind::Queen => {
-            janus_core::sliding_attacks::bishop_attacks(index, occupied)
-                | janus_core::sliding_attacks::rook_attacks(index, occupied)
+            janus_core::sliding_attacks::bishop_attacks(king, occupied)
+                | janus_core::sliding_attacks::rook_attacks(king, occupied)
         }
         PieceKind::King => 0,
     };
@@ -496,15 +577,12 @@ impl CheckSquares {
     /// The per-kind checking squares around the opposing king.
     pub(super) fn new(position: &Position, mover: Color) -> Self {
         let king = position.king_square(mover.opposite());
-        let (pawns, knights, _) = see_attacker_tables();
-        let index = king.index();
-        let target = usize::from(index);
         let occupied = position.occupancy();
         Self {
-            pawn: pawns[see_color_index(mover)][target],
-            knight: knights[target],
-            bishop: janus_core::sliding_attacks::bishop_attacks(index, occupied),
-            rook: janus_core::sliding_attacks::rook_attacks(index, occupied),
+            pawn: pawn_origins(king, mover),
+            knight: knight_attacks(king),
+            bishop: janus_core::sliding_attacks::bishop_attacks(king, occupied),
+            rook: janus_core::sliding_attacks::rook_attacks(king, occupied),
         }
     }
 
@@ -533,82 +611,6 @@ impl CheckSquares {
     }
 }
 
-/// Per-target attacker masks for the occupancy-independent piece kinds.
-///
-/// Pawn masks indexed by colour then target square, then the knight and king
-/// masks indexed by target square.
-type SeeAttackerTables = ([[u64; 64]; 2], [u64; 64], [u64; 64]);
-
-/// Used for masking, per target square, the squares a pawn, knight or king
-/// attacks it from.
-///
-/// The three patterns are derived from the very same delta predicates
-/// `piece_attacks` (in `alpha_beta/tests/mod.rs`) applies, so the tables cannot
-/// disagree with the mailbox reference by construction. Slider attackers are
-/// not tabulated: they depend on occupancy and come from the move generator's
-/// magic tables.
-///
-/// # Returns
-///
-/// Pawn attacker masks indexed by colour then target, then the knight and
-/// king attacker masks indexed by target.
-fn see_attacker_tables() -> &'static SeeAttackerTables {
-    static TABLES: std::sync::OnceLock<SeeAttackerTables> = std::sync::OnceLock::new();
-    TABLES.get_or_init(|| {
-        let mut pawns = [[0_u64; 64]; 2];
-        let mut knights = [0_u64; 64];
-        let mut kings = [0_u64; 64];
-        for target_square in Square::in_bitboard(u64::MAX) {
-            let target = usize::from(target_square.index());
-            let file = i16::from(target_square.file());
-            let row = i16::from(target_square.row());
-            for from_square in Square::in_bitboard(u64::MAX) {
-                let from = usize::from(from_square.index());
-                if from == target {
-                    continue;
-                }
-                let from_file = i16::from(from_square.file());
-                let from_row = i16::from(from_square.row());
-                let file_delta = file - from_file;
-                let row_delta = row - from_row;
-                let bit = 1_u64 << from;
-                // Mirrors the test reference `piece_attacks`: a white pawn attacks one row lower
-                // in index order, a black pawn one row higher.
-                if file_delta.abs() == 1 {
-                    if row_delta == -1 {
-                        pawns[0][target] |= bit;
-                    } else if row_delta == 1 {
-                        pawns[1][target] |= bit;
-                    }
-                }
-                if matches!((file_delta.abs(), row_delta.abs()), (1, 2) | (2, 1)) {
-                    knights[target] |= bit;
-                }
-                if file_delta.abs().max(row_delta.abs()) == 1 {
-                    kings[target] |= bit;
-                }
-            }
-        }
-        (pawns, knights, kings)
-    })
-}
-
-/// Used for indexing the exchange's per-colour bitboards.
-///
-/// # Arguments
-///
-/// * `color` - colour whose slot is wanted
-///
-/// # Returns
-///
-/// `0` for white and `1` for black, matching `see_attacker_tables`.
-const fn see_color_index(color: Color) -> usize {
-    match color {
-        Color::White => 0,
-        Color::Black => 1,
-    }
-}
-
 /// Used for collecting every piece geometrically attacking the contested
 /// square under the exchange's current occupancy.
 ///
@@ -624,18 +626,15 @@ const fn see_color_index(color: Color) -> usize {
 /// Bitboard of attackers, never including the contested square itself.
 #[inline]
 fn see_attackers(target: Square, occupied: u64, by_kind: &[u64; 6], by_color: &[u64; 2]) -> u64 {
-    let (pawns, knights, kings) = see_attacker_tables();
-    let index = target.index();
-    let target_index = usize::from(index);
     let bishops_queens = by_kind[PieceKind::Bishop.index()] | by_kind[PieceKind::Queen.index()];
     let rooks_queens = by_kind[PieceKind::Rook.index()] | by_kind[PieceKind::Queen.index()];
     let pawn_board = by_kind[PieceKind::Pawn.index()];
-    let attackers = (pawns[0][target_index] & pawn_board & by_color[0])
-        | (pawns[1][target_index] & pawn_board & by_color[1])
-        | (knights[target_index] & by_kind[PieceKind::Knight.index()])
-        | (kings[target_index] & by_kind[PieceKind::King.index()])
-        | (janus_core::sliding_attacks::bishop_attacks(index, occupied) & bishops_queens)
-        | (janus_core::sliding_attacks::rook_attacks(index, occupied) & rooks_queens);
+    let attackers = (pawn_origins(target, Color::White) & pawn_board & by_color[0])
+        | (pawn_origins(target, Color::Black) & pawn_board & by_color[1])
+        | (knight_attacks(target) & by_kind[PieceKind::Knight.index()])
+        | (king_attacks(target) & by_kind[PieceKind::King.index()])
+        | (janus_core::sliding_attacks::bishop_attacks(target, occupied) & bishops_queens)
+        | (janus_core::sliding_attacks::rook_attacks(target, occupied) & rooks_queens);
     attackers & occupied
 }
 
@@ -694,6 +693,11 @@ fn see_least_valuable(attackers: u64, by_kind: &[u64; 6]) -> Option<(u8, PieceKi
 /// departed attackers and reveals any slider behind them. The occupant's
 /// kind tracks the piece on the contested square separately.
 ///
+/// Either player can stop trading on their turn. In the original mover's
+/// units, a stop by the mover supplies a lower bound and a stop by the
+/// opponent supplies an upper bound. Later choices can only narrow that
+/// interval. The actual material balance can still lie outside it.
+///
 /// `mailbox_exchange_after_move`, in `alpha_beta/tests/mod.rs`, is retained as the
 /// reference that `bitboard_exchange_matches_the_mailbox_reference` compares
 /// against.
@@ -702,21 +706,22 @@ fn see_least_valuable(attackers: u64, by_kind: &[u64; 6]) -> Option<(u8, PieceKi
 ///
 /// * `position` - position the move is played from
 /// * `mv` - move whose destination exchange is simulated
+/// * `moving` - piece on the source square before any promotion
 /// * `initial_victim_value` - material the move itself wins, zero for a quiet
 /// * `capture_square` - square the captured piece vacates, if any
+/// * `threshold` - nonpositive quiet-move cutoff, ignored for exact scores
 ///
 /// # Returns
 ///
-/// The exchange balance in centipawns from the mover's view.
-pub(super) fn exchange_after_move<const EVALUATOR_UNITS: bool>(
+/// The mover's balance, or a score on the same side of the requested cutoff.
+fn exchange_after_move<const EVALUATOR_UNITS: bool, const BOUNDED: bool>(
     position: &Position,
     mv: Move,
+    moving: Piece,
     initial_victim_value: i32,
     capture_square: Option<Square>,
+    threshold: i32,
 ) -> i32 {
-    let Some(moving) = position.piece_at(mv.from()) else {
-        return 0;
-    };
     let target = mv.to();
     let remaining = !(mv.from().bit() | target.bit() | capture_square.map_or(0, Square::bit));
     let by_kind = PieceKind::ALL.map(|kind| {
@@ -728,48 +733,119 @@ pub(super) fn exchange_after_move<const EVALUATOR_UNITS: bool>(
     let mut occupied = position.occupancy() & remaining;
     let placed_kind = mv.promotion().unwrap_or(moving.kind);
 
-    let mut gains = [0_i32; 64];
-    let mut gain_count = 1_usize;
     let promotion_gain = mv.promotion().map_or(0, |kind| {
         see_value::<EVALUATOR_UNITS>(kind) - see_value::<EVALUATOR_UNITS>(PieceKind::Pawn)
     });
-    gains[0] = initial_victim_value + promotion_gain;
+    // The opponent can decline the first recapture. The original mover
+    // has no stopping score until the opponent takes the placed piece.
+    let mut balance = initial_victim_value + promotion_gain;
+    // For a threshold test, a stop on either side of the one-point
+    // window decides the comparison. Captures keep the full interval.
+    let (mut lower, mut upper) = if BOUNDED {
+        (threshold.saturating_sub(1), threshold)
+    } else {
+        (i32::MIN, balance)
+    };
     let mut occupant = placed_kind;
     let mut side = moving.color.opposite();
 
+    let mut attackers = see_attackers(target, occupied, &by_kind, &by_color);
+    let queens = by_kind[PieceKind::Queen.index()];
+    let orthogonal = by_kind[PieceKind::Rook.index()] | queens;
+    let diagonal = by_kind[PieceKind::Bishop.index()] | queens;
     loop {
-        let attackers = see_attackers(target, occupied, &by_kind, &by_color);
         #[cfg(janus_search_stats)]
         search_stats::record_exchange(u64::from(attackers.count_ones()));
-        let side_attackers = attackers & by_color[see_color_index(side)];
+        let side_attackers = attackers & by_color[side.index()];
         let Some((attacker_square, attacker_kind)) = see_least_valuable(side_attackers, &by_kind)
         else {
-            break;
+            return if side == moving.color { lower } else { upper };
         };
-        let next = see_value::<EVALUATOR_UNITS>(occupant) - gains[gain_count - 1];
+        let mut gain = see_value::<EVALUATOR_UNITS>(occupant);
         let promoted = attacker_kind == PieceKind::Pawn
             && ((side == Color::White && target.row() == 0)
                 || (side == Color::Black && target.row() == 7));
-        let next_occupant = if promoted {
+        occupant = if promoted {
+            gain += see_value::<EVALUATOR_UNITS>(PieceKind::Queen)
+                - see_value::<EVALUATOR_UNITS>(PieceKind::Pawn);
             PieceKind::Queen
         } else {
             attacker_kind
         };
-        let next = if promoted {
-            next + see_value::<EVALUATOR_UNITS>(PieceKind::Queen)
-                - see_value::<EVALUATOR_UNITS>(PieceKind::Pawn)
+        if side == moving.color {
+            balance += gain;
+            // The opponent could stop here, so the mover can do no
+            // better than its earlier stopping score if this fails low.
+            if balance <= lower {
+                return lower;
+            }
+            upper = upper.min(balance);
         } else {
-            next
-        };
-        gains[gain_count] = next;
-        gain_count += 1;
+            balance -= gain;
+            if balance >= upper {
+                return upper;
+            }
+            lower = lower.max(balance);
+        }
+        // Removing the attacker cannot block any line. Only the ray
+        // through its origin can reveal more sliders. A knight's origin
+        // is on neither a straight nor a diagonal ray from the target.
         occupied &= !(1_u64 << attacker_square);
-        occupant = next_occupant;
+        if attacker_kind != PieceKind::Knight {
+            let index = target.index();
+            if attacker_square / 8 == index / 8 || attacker_square % 8 == index % 8 {
+                attackers |=
+                    janus_core::sliding_attacks::rook_attacks(target, occupied) & orthogonal;
+            } else {
+                attackers |=
+                    janus_core::sliding_attacks::bishop_attacks(target, occupied) & diagonal;
+            }
+        }
+        attackers &= occupied;
+        #[cfg(test)]
+        assert_eq!(
+            attackers,
+            see_attackers(target, occupied, &by_kind, &by_color)
+        );
         side = side.opposite();
     }
+}
 
-    for index in (1..gain_count).rev() {
-        gains[index - 1] = -(-gains[index - 1]).max(gains[index]);
+/// The first recapture can promote. The new queen still costs a pawn
+/// net of the promotion gain when the other side takes it back.
+#[test]
+fn pawn_reply_proves_a_loss_but_probcut_recovers_the_exact_score(
+) -> Result<(), janus_core::CoreError> {
+    let position = Position::from_fen("7k/8/8/8/8/8/2pQ4/K2rR3 w - - 0 1")?;
+    let capture = position.parse_uci_move("d2d1")?;
+    let exchange = CaptureExchange::classify(&position, capture);
+    assert_eq!(exchange, CaptureExchange::LOSING);
+    assert_eq!(exchange.score(&position, capture), -300);
+    Ok(())
+}
+
+/// The compact cache preserves the full range of conventional exchanges.
+/// Verify sign and full-score recovery across both reserved values too.
+#[test]
+fn cached_exchange_preserves_scores_and_recomputes_uncached_values(
+) -> Result<(), janus_core::CoreError> {
+    let position = Position::from_fen("k7/8/2p5/3p4/4Q3/8/8/4K3 w - - 0 1")?;
+    let mv = position.parse_uci_move("e4d5")?;
+    let actual = static_exchange_eval::<false>(&position, mv);
+    assert!(actual < 0);
+    for score in -20_800..=20_800 {
+        let cached = CaptureExchange::evaluated(score);
+        assert_eq!(cached.loses_material(), score < 0);
+        assert_eq!(cached.score(&position, mv), score);
     }
-    gains[0]
+    for score in [i32::MIN, -32_768, 32_766, 32_767, i32::MAX] {
+        let cached = CaptureExchange::evaluated(score);
+        assert_eq!(cached.loses_material(), score < 0);
+        assert_eq!(cached.score(&position, mv), actual);
+    }
+    assert!(CaptureExchange::UNSCORED.is_losing(&position, mv));
+    assert!(!CaptureExchange::NON_LOSING.is_losing(&position, mv));
+    assert_eq!(CaptureExchange::UNSCORED.score(&position, mv), actual);
+    assert_eq!(CaptureExchange::NON_LOSING.score(&position, mv), actual);
+    Ok(())
 }

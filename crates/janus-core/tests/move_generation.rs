@@ -1,9 +1,166 @@
 //! Differential coverage for move order and the single-move legality query.
 
-use janus_core::{Move, Position};
+use janus_core::{Move, Position, Square};
 
 // All 64 by 64 square pairs with each of the five promotion codes.
 const ENCODINGS: u16 = 0x5000;
+
+/// File and rank distance for the independent three-piece reference.
+fn adjacent(a: Square, b: Square) -> bool {
+    a.file().abs_diff(b.file()).max(a.rank().abs_diff(b.rank())) == 1
+}
+
+/// The defending king has left its old square. Only the attacking king
+/// can block the ray, and landing on the slider captures it.
+fn attacked(target: Square, king: Square, slider: Square, queen: bool) -> bool {
+    if target == king || adjacent(target, king) {
+        return true;
+    }
+    if target == slider {
+        return false;
+    }
+    let dx = i16::from(target.file()) - i16::from(slider.file());
+    let dy = i16::from(target.row()) - i16::from(slider.row());
+    if dx != 0 && dy != 0 && (!queen || dx.abs() != dy.abs()) {
+        return false;
+    }
+    let step = dx.signum() + 8 * dy.signum();
+    let mut at = i16::from(slider.index()) + step;
+    while at != i16::from(target.index()) {
+        if at == i16::from(king.index()) {
+            return false;
+        }
+        at += step;
+    }
+    true
+}
+
+/// Build a board without assuming anything about Janus's attack tables.
+fn ending_fen(from: Square, king: Square, slider: Square, piece: char) -> String {
+    let mut board = ['.'; 64];
+    let white = piece.is_ascii_lowercase();
+    board[usize::from(from.index())] = if white { 'K' } else { 'k' };
+    board[usize::from(king.index())] = if white { 'k' } else { 'K' };
+    board[usize::from(slider.index())] = piece;
+    let mut fen = String::with_capacity(40);
+    for rank in board.chunks_exact(8) {
+        if !fen.is_empty() {
+            fen.push('/');
+        }
+        let mut empty = 0;
+        for &cell in rank {
+            if cell == '.' {
+                empty += 1;
+            } else {
+                if empty > 0 {
+                    fen.push(char::from(b'0' + empty));
+                    empty = 0;
+                }
+                fen.push(cell);
+            }
+        }
+        if empty > 0 {
+            fen.push(char::from(b'0' + empty));
+        }
+    }
+    fen.push_str(if white { " w - - 0 1" } else { " b - - 0 1" });
+    fen
+}
+
+/// Check the existence query directly. Perft can still agree if a separate
+/// mate or stalemate shortcut incorrectly rules out the last legal move.
+fn check_ending(
+    from: Square,
+    king: Square,
+    slider: Square,
+    piece: char,
+    steps: &[Square],
+) -> (bool, bool) {
+    let fen = ending_fen(from, king, slider, piece);
+    let position = Position::from_fen(&fen).unwrap();
+    let unsafe_square = |sq| attacked(sq, king, slider, piece.eq_ignore_ascii_case(&'q'));
+    let mut expected = 0_u64;
+    for &to in steps {
+        let legal = !unsafe_square(to);
+        assert_eq!(
+            position.is_legal(Move::new(from, to, None)),
+            legal,
+            "{fen} {to}"
+        );
+        if legal {
+            expected |= to.bit();
+        }
+    }
+    let check = unsafe_square(from);
+    let mut view = position.check_info();
+    assert_eq!(view.in_check(), check, "{fen}");
+    assert_eq!(view.has_legal_move(), expected != 0, "{fen}");
+    let mut moves = Vec::new();
+    view.legal_moves_into(&mut moves);
+    let mask = |moves: &[Move]| moves.iter().fold(0, |bits, mv| bits | mv.to().bit());
+    assert_eq!(mask(&moves), expected, "{fen}");
+    assert_eq!(moves.len(), expected.count_ones() as usize, "{fen}");
+    view.legal_tactical_moves_into(&mut moves);
+    assert_eq!(mask(&moves), expected & slider.bit(), "{fen}");
+    view.legal_quiet_moves_into(&mut moves);
+    assert_eq!(mask(&moves), expected & !slider.bit(), "{fen}");
+    assert_eq!(view.has_legal_move(), expected != 0, "{fen}");
+    (check, expected == 0)
+}
+
+/// A captured piece cannot defend itself. A ray through the old king square
+/// or a defender beyond the victim can still make the capture illegal.
+#[test]
+fn king_capture_observes_both_slider_directions() {
+    let capture = "d4e4".parse::<Move>().unwrap();
+    for victim in ['p', 'n', 'b', 'r', 'q'] {
+        for (rank, safe) in [
+            (format!("3K{victim}3"), true),
+            (format!("3K{victim}2r"), false),
+            (format!("q2K{victim}3"), false),
+        ] {
+            let fen = format!("k7/8/8/8/{rank}/8/8/8 w - - 0 1");
+            let position = Position::from_fen(&fen).unwrap();
+            assert_eq!(position.is_legal(capture), safe, "{fen}");
+            assert_eq!(
+                position.legal_tactical_moves().contains(&capture),
+                safe,
+                "{fen}"
+            );
+            assert_eq!(position.legal_moves().contains(&capture), safe, "{fen}");
+        }
+    }
+}
+
+/// Both colors, every pair of nonadjacent kings and every remaining slider square.
+#[test]
+#[ignore = "895,776 three-piece positions in the release slow suite"]
+fn lone_king_mobility_matches_independent_rays() {
+    let mut total = 0;
+    let mut mates = 0;
+    let mut stalemates = 0;
+    for from in Square::in_bitboard(u64::MAX) {
+        let steps: Vec<_> = Square::in_bitboard(u64::MAX)
+            .filter(|&to| adjacent(from, to))
+            .collect();
+        for king in Square::in_bitboard(!from.bit()).filter(|&sq| !adjacent(from, sq)) {
+            for slider in Square::in_bitboard(!(from.bit() | king.bit())) {
+                for piece in ['q', 'Q', 'r', 'R'] {
+                    let (check, terminal) = check_ending(from, king, slider, piece, &steps);
+                    total += 1;
+                    if terminal {
+                        if check {
+                            mates += 1;
+                        } else {
+                            stalemates += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!((total, mates, stalemates), (895_776, 1_160, 1_880));
+}
 
 const CASES: [(&str, bool); 12] = [
     (

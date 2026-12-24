@@ -118,6 +118,14 @@ impl CastlingRights {
 }
 
 impl Position {
+    /// Back rank in board coordinates for either castling side.
+    pub(super) const fn home_row(color: Color) -> u8 {
+        match color {
+            Color::White => Square::A1.row(),
+            Color::Black => Square::A8.row(),
+        }
+    }
+
     /// Used for retrieving the active castling-permission mask.
     #[inline]
     pub const fn castling_rights(&self) -> CastlingRights {

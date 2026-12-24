@@ -15,7 +15,7 @@ use super::parallel::HelperThreads;
 use super::perft::{ActivePerft, FinishedPerft};
 use super::protocol::Command;
 use super::win_rate::ScoreScale;
-use super::workers::{alpha_beta_workers, clear_alpha_beta_workers, ParkedWorker, WorkerTask};
+use super::workers::{alpha_beta_workers, clear_alpha_beta_workers, TaskThread};
 use super::{
     HelperSpawnFailure, DEFAULT_HASH_MB, DEFAULT_MOVE_OVERHEAD_MS, DEFAULT_SYZYGY_PROBE_DEPTH,
     MAX_SEARCH_THREADS, MAX_SYZYGY_PROBE_LIMIT,
@@ -30,8 +30,6 @@ use janus_engine::{Mcts, MctsResult, DEFAULT_MCTS_TREE_NODE_LIMIT};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-#[cfg(test)]
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[cfg(janus_uci_tuning)]
@@ -357,9 +355,6 @@ pub(super) struct ActiveSearch {
     pub(super) root: Position,
     /// Used for cancelling the job; token shared with every worker.
     pub(super) stop: Arc<AtomicBool>,
-    /// A simulated one-shot worker used by coordinator teardown tests.
-    #[cfg(test)]
-    pub(super) test_handle: Option<JoinHandle<()>>,
     /// Used for deciding whether UCI info lines include approximate WDL
     /// values.
     pub(super) show_wdl: bool,
@@ -529,7 +524,7 @@ pub(super) struct EngineState {
     /// Idle helper mailboxes, lent to the leader until the job completes.
     pub(super) helper_threads: HelperThreads,
     /// The parked leader shared by the alpha-beta and MCTS job paths.
-    pub(super) search_thread: Option<ParkedWorker<WorkerTask, ()>>,
+    pub(super) search_thread: Option<TaskThread<super::search::SearchTask>>,
     /// Whether the next idle readiness barrier or search must build the pool
     /// from the requested configuration. An empty, admitted pool instead means
     /// allocation failed and must not be retried by every readiness request.

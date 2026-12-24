@@ -314,9 +314,9 @@ pub(super) fn requested_hash_entries(hash_mb: usize) -> usize {
     )
 }
 
-/// Used for the bytes one bucket of the table a pool of `threads` workers
-/// allocates: one thread keeps the compact local table, more share one
-/// atomic table.
+/// Conservative bytes per bucket for memory admission. A single thread
+/// budgets for the wider of the two local layouts, multiple threads
+/// budget for one shared atomic table.
 ///
 /// # Arguments
 ///
@@ -331,6 +331,15 @@ pub(super) fn table_entry_bytes(threads: usize) -> usize {
         TranspositionTable::ENTRY_BYTES
     } else {
         SharedTranspositionTable::ENTRY_BYTES
+    }
+}
+
+/// Size of the admitted main-table storage, excluding shared PV lines.
+pub(super) fn main_table_bytes(threads: usize, entries: usize) -> usize {
+    if threads == 1 {
+        TranspositionTable::storage_bytes(entries)
+    } else {
+        entries.saturating_mul(SharedTranspositionTable::ENTRY_BYTES)
     }
 }
 
@@ -406,8 +415,7 @@ pub(super) fn hash_memory_cap_mb(
 /// Full-size admission is silent. A smaller usable table produces one bounded
 /// summary, while an empty pool reports that alpha-beta search is disabled.
 /// Sizes are nominal `Hash` mebibytes, as the option counts them; a table
-/// capped by available memory also names its real size, which is what the
-/// cap measured.
+/// capped by available memory also names its actual bucket storage.
 /// The allocation helpers themselves perform no process-global I/O.
 ///
 /// # Arguments
@@ -439,13 +447,15 @@ pub(super) fn write_alpha_beta_admission<W: Write>(
     let admitted = first.transposition_entries();
     if admitted < requested {
         if let Some(available) = memory_cap_mb {
-            // `Hash` counts nominal mebibytes; the cap compares real bytes,
-            // so name the table's real size as well.
-            let table_mb =
-                admitted.saturating_mul(table_entry_bytes(workers.len())) / (1024 * 1024);
+            let kib = main_table_bytes(workers.len(), admitted) / 1024;
+            let (storage, unit) = if kib % 1024 == 0 {
+                (kib / 1024, "MiB")
+            } else {
+                (kib, "KiB")
+            };
             writeln!(
                 output,
-                "info string hash of {} MiB exceeds three quarters of the {available} MiB of available memory; using {} MiB (a {table_mb} MiB table)",
+                "info string hash of {} MiB exceeds three quarters of the {available} MiB of available memory; using {} MiB ({storage} {unit} table)",
                 requested / TT_ENTRIES_PER_MB,
                 admitted / TT_ENTRIES_PER_MB
             )?;

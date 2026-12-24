@@ -20,8 +20,10 @@ Janus uses Lazy SMP: no work is split explicitly.
   uses at most the current alpha-beta thread budget and the CPUs available to
   the process. A budget of one keeps the work on the caller.
 - **Same root, different schedules.** `search_alpha_beta_parallel` runs worker 0
-  on the job thread and one scoped helper thread per extra worker; all search
-  the same position from the same game history. Helpers desynchronise by
+  on the leader thread. Each active helper gets a searcher through its own
+  channel. The threads park between jobs and reuse their searchers on later
+  searches. They all start from the same position and game history.
+  Helpers desynchronise by
   skipping iterations: helper *i* skips depth *d* when
   `((d + HELPER_SKIP_PHASE[i-1]) / HELPER_SKIP_SIZE[i-1]) % 2 == 1`
   (`helper_skips_iteration`, tables of 64 entries), so at any moment helpers
@@ -36,18 +38,20 @@ Janus uses Lazy SMP: no work is split explicitly.
   bound, reported nodes never decrease, and the rate a GUI derives counts the
   whole pool (`JAN-UCI-06`). Tablebase hits on those earlier lines are still
   worker 0's alone.
-- **Stopping.** The main worker polls the coordinator's stop flag; helpers poll
-  a separate token that a drop guard (`HelperRelease`) raises when the main
-  search returns, on every path including a panic. Helpers therefore never
-  delay `bestmove` (see the fix below).
+- **Stopping.** The main worker polls the coordinator's stop flag. Helpers
+  poll a separate token that `HelperRelease` sets when the main search
+  returns or unwinds. The leader collects the helper replies in worker
+  order before returning the pool and result. This lets helpers stop
+  without spending the rest of their own time budgets.
 - **Failure to spawn.** If the host refuses a helper thread, the pool searches
   with the helpers it got and reports it; a refused workspace allocation is
   counted the same way. `Threads` is clamped to 1..1024.
 - **Policy/value evaluators.** CNN and BT4 use MCTS with one tree worker.
   `Threads` configures their CPU inference teams.
-- **Per-worker memory.** The evaluation cache is per worker and shrinks as the
-  thread count grows beyond 16 so total memory stays bounded; see
-  `eval_cache_size_for_threads`.
+- **Per-worker memory.** The static evaluation caches share a 128 MiB
+  budget, separate from `Hash`. Each worker gets 8 MiB through 16 threads,
+  4 MiB at 17–32, 2 MiB at 33–64 and 1 MiB thereafter. Above 128 threads
+  the one MiB minimum takes precedence. See `eval_cache_size_for_threads`.
 
 ### The shared table
 

@@ -144,8 +144,8 @@ mod input;
 /// Search limits resolved from `go` options, the clock and the ponder state.
 mod limits;
 
-/// The poison-recovering lock every shared network and resource slot is taken
-/// through.
+/// Poison recovery for shared policy networks in unwinding builds.
+#[cfg(any(feature = "cnn", feature = "bt4"))]
 mod lock;
 
 /// Host memory budget and the translation of a `Hash` request into table

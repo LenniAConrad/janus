@@ -11,10 +11,10 @@ use super::simd::{self, Backend as _};
 use super::HALF_KA_DIMENSIONS;
 use super::{
     color_of, file, find_king, make_piece, rank, try_initialized_vec, type_of, ActiveFeatures,
-    SearchStateError, UpstreamNnue, UpstreamNnueSearchState, BLACK, KING, LAYER_STACKS,
-    MAX_ACTIVE_HALF_KA, TRANSFORMED_DIMENSIONS, WHITE,
+    SearchStateError, StockfishBoard, UpstreamNnue, UpstreamNnueSearchState, BLACK, KING,
+    LAYER_STACKS, MAX_ACTIVE_HALF_KA, TRANSFORMED_DIMENSIONS, WHITE,
 };
-use super::{stockfish_piece, stockfish_square};
+use super::{search_state::PlyLink, stockfish_piece, stockfish_square};
 #[cfg(test)]
 use super::{FeatureTransformer, ALL_PIECES, PAWN};
 use janus_core::{Piece, Square};
@@ -23,7 +23,7 @@ use janus_core::{Piece, Square};
 ///
 /// Holds the bias-seeded piece accumulation and PSQT lanes for both king
 /// perspectives; `FullThreats` contributions live in a separate
-/// [`ThreatSlot`](super::ThreatSlot).
+/// [`ThreatSlot`](super::threats::ThreatSlot).
 pub(super) struct HalfKaSlot {
     /// Used for the bias plus active `HalfKA` rows for the White and Black
     /// king perspectives.
@@ -57,16 +57,15 @@ impl UpstreamNnue {
     pub(super) fn materialize_half_ka_slot(
         &self,
         state: &mut UpstreamNnueSearchState,
-        board: &[usize; 64],
+        board: &StockfishBoard,
         king_squares: [usize; 2],
         slot_index: usize,
     ) {
         for perspective in [WHITE, BLACK] {
             let mut ancestor = slot_index;
             while !state.slots[ancestor].accurate[perspective] {
-                let dependency = &state.threat_slots[ancestor];
-                match (dependency.parent, dependency.step) {
-                    (Some(parent), Some(step))
+                match state.links[ancestor] {
+                    Some(PlyLink { parent, step })
                         if usize::from(step.moved) != make_piece(perspective, KING) =>
                     {
                         ancestor = parent;
@@ -92,12 +91,9 @@ impl UpstreamNnue {
                 if state.active[child] != child {
                     continue;
                 }
-                let dependency = &state.threat_slots[child];
                 #[allow(clippy::expect_used)] // Invariant: replay only crosses recorded real moves.
-                let (parent, step) = dependency
-                    .parent
-                    .zip(dependency.step)
-                    .expect("the ancestor walk only crosses recorded real moves");
+                let PlyLink { parent, step } =
+                    state.links[child].expect("the ancestor walk only crosses recorded real moves");
                 let king_square = king_squares[perspective];
                 let index = |square, piece| {
                     half_ka_index(
@@ -257,7 +253,7 @@ pub(crate) fn half_ka_feature(
     half_ka_index(
         perspective,
         stockfish_square(square),
-        stockfish_piece(piece),
+        usize::from(stockfish_piece(piece)),
         stockfish_square(king_square),
     )
 }
@@ -373,12 +369,12 @@ pub(super) fn apply_half_ka_feature(
 ///
 /// Each returned index addresses the transform and PSQT tensors directly.
 pub(super) fn active_half_ka(
-    board: &[usize; 64],
+    board: &StockfishBoard,
     perspective: usize,
 ) -> ActiveFeatures<MAX_ACTIVE_HALF_KA> {
     let king_square = find_king(board, perspective);
     let mut active = ActiveFeatures::new();
-    for (square, &piece) in board.iter().enumerate() {
+    for (square, piece) in board.pieces().enumerate() {
         if piece != 0 {
             active.push(half_ka_index(perspective, square, piece, king_square));
         }

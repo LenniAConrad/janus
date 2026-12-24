@@ -86,8 +86,8 @@ impl AttackMaps {
     ///
     /// Keeping the table choice const-generic lets the optimizer produce the
     /// same scan and lookup shape for release and STR-297. The public engine
-    /// path reaches this helper only through [`Self::build`] and therefore
-    /// remains locked to the released tables.
+    /// path uses the released tables. Standalone attack queries have no
+    /// piece-placement work to do.
     ///
     /// # Arguments
     ///
@@ -107,33 +107,34 @@ impl AttackMaps {
             rich_attack_state,
             &Release,
             &mut NoTrace,
+            |_, _, _| {},
         )
     }
 
-    /// Collect geometric attacks once using the selected weights and trace.
+    /// Collect geometric attacks and visit each knight, bishop, rook and
+    /// queen for placement, even when it has zero mobility.
     pub(super) fn build_with<const CANDIDATE_MOBILITY: bool, W: Weights, T: Trace>(
         position: &Position,
         rich_attack_state: bool,
         weights: &W,
         trace: &mut T,
+        mut place: impl FnMut(Piece, Square, &mut T),
     ) -> Self {
         let mut maps = Self::default();
 
-        if rich_attack_state {
-            for color in [Color::White, Color::Black] {
-                // The move generator's King arm is exactly this neighbour
-                // set and is occupancy-independent, so the table load replaces
-                // eight bounds-checked offsets with one lookup. `king_ring`
-                // stays: its oracle test still compares the two.
-                let king = position.king_square(color);
-                maps.king_zone[color.index()] = king.bit()
-                    | position.attacks_for_piece(king, Piece::new(color, PieceKind::King));
+        // Save both king attack sets before counting pressure on either
+        // king. Add each set to the attack union last, in normal scan order.
+        let mut king_attacks = [0; 2];
+        for color in [Color::White, Color::Black] {
+            let king = position.king_square(color);
+            let attacks = position.attacks_for_piece(king, Piece::new(color, PieceKind::King));
+            king_attacks[color.index()] = attacks;
+            if rich_attack_state {
+                maps.king_zone[color.index()] = king.bit() | attacks;
             }
         }
 
-        // Both pawn maps must exist before either side's safe-mobility area is
-        // formed. Attacks are added one source at a time so attacked-twice
-        // tracking uses the same scan contract as every other attack union.
+        // Both pawn maps must exist before forming either mobility area.
         for color in [Color::White, Color::Black] {
             // Both diagonals of every pawn in a few shifts, proven identical to
             // the per-piece scan by `bulk_pawn_scan_matches_the_per_pawn_scan`.
@@ -160,13 +161,8 @@ impl AttackMaps {
             let enemy_pawn_attacks = maps.by_kind[enemy.index()][PieceKind::Pawn.index()];
             let mobility_area =
                 !(position.color_occupancy(color) | enemy_king | enemy_pawn_attacks);
-            for kind in [
-                PieceKind::Knight,
-                PieceKind::Bishop,
-                PieceKind::Rook,
-                PieceKind::Queen,
-                PieceKind::King,
-            ] {
+            // Keep each kind constant through attack generation and scoring.
+            let mut scan = |kind| {
                 maps.scan_kind::<CANDIDATE_MOBILITY, _, _>(
                     position,
                     color,
@@ -175,8 +171,19 @@ impl AttackMaps {
                     rich_attack_state,
                     weights,
                     trace,
+                    &mut place,
                 );
-            }
+            };
+            scan(PieceKind::Knight);
+            scan(PieceKind::Bishop);
+            scan(PieceKind::Rook);
+            scan(PieceKind::Queen);
+            maps.add(
+                color,
+                PieceKind::King,
+                king_attacks[color.index()],
+                rich_attack_state,
+            );
         }
         maps
     }
@@ -198,7 +205,13 @@ impl AttackMaps {
     /// * `mobility_area` - squares that count toward safe mobility
     /// * `rich_attack_state` - whether to fill the rich attack-state
     ///   accumulators
-    #[allow(clippy::too_many_arguments)] // The per-kind scan consumes the precomputed mobility area.
+    /// * `place` - placement visitor sharing the current coefficient trace
+    #[allow(clippy::too_many_arguments)]
+    // The per-kind scan consumes the precomputed mobility area.
+    // With plain inline the release compiler kept one shared loop and
+    // dispatched on piece kind for every attack and placement lookup.
+    #[allow(clippy::inline_always)]
+    #[inline(always)]
     fn scan_kind<const CANDIDATE_MOBILITY: bool, W: Weights, T: Trace>(
         &mut self,
         position: &Position,
@@ -208,36 +221,35 @@ impl AttackMaps {
         rich_attack_state: bool,
         weights: &W,
         trace: &mut T,
+        place: &mut impl FnMut(Piece, Square, &mut T),
     ) {
         let piece = Piece::new(color, kind);
         let pieces = position.piece_bitboard(piece);
         for square in Square::in_bitboard(pieces) {
+            place(piece, square, trace);
             let attacks = position.attacks_for_piece(square, piece);
             self.add(color, kind, attacks, rich_attack_state);
-            if !matches!(kind, PieceKind::Pawn | PieceKind::King) {
-                let mobility = usize::from(Square::count_in(attacks & mobility_area));
-                let (middle, ending) = score_mobility::<CANDIDATE_MOBILITY, _, _>(
-                    kind, mobility, weights, trace, color,
+            let mobility = usize::from(Square::count_in(attacks & mobility_area));
+            let (middle, ending) =
+                score_mobility::<CANDIDATE_MOBILITY, _, _>(kind, mobility, weights, trace, color);
+            self.mobility_mg[color.index()] += middle;
+            self.mobility_eg[color.index()] += ending;
+            if rich_attack_state {
+                let (middle_activity, ending_activity) = piece_activity(
+                    position, color, kind, square, mobility, attacks, self, weights, trace,
                 );
-                self.mobility_mg[color.index()] += middle;
-                self.mobility_eg[color.index()] += ending;
-                if rich_attack_state {
-                    let (middle_activity, ending_activity) = piece_activity(
-                        position, color, kind, square, mobility, attacks, self, weights, trace,
-                    );
-                    self.activity_mg[color.index()] += middle_activity;
-                    self.activity_eg[color.index()] += ending_activity;
-                }
-            }
-            if rich_attack_state && kind != PieceKind::King {
+                self.activity_mg[color.index()] += middle_activity;
+                self.activity_eg[color.index()] += ending_activity;
                 let enemy = color.opposite();
                 let king_hits = attacks & self.king_zone[enemy.index()];
-                if king_hits != 0 {
-                    self.king_attackers[color.index()] += 1;
-                    self.king_attacker_weight[color.index()] +=
-                        weights.king_attack_weight()[kind.index()];
+                // Count this piece once and every square it reaches in the ring.
+                let attacker = i32::from(king_hits != 0);
+                self.king_attackers[color.index()] += attacker;
+                self.king_attacker_weight[color.index()] +=
+                    attacker * weights.king_attack_weight()[kind.index()];
+                self.king_ring_hits[color.index()] += bit_count(king_hits);
+                if T::ENABLED && attacker != 0 {
                     trace.king_attack(color, kind, 1);
-                    self.king_ring_hits[color.index()] += bit_count(king_hits);
                 }
             }
         }

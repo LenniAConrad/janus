@@ -28,6 +28,15 @@
 //! `half_ka_feature` and the dense activations are reused rather
 //! than reimplemented, as with the shared pieces in [`crate::sf19_nnue`].
 //!
+//! [`SmallNnue::predict`] computes each score directly. [`SmallNnueEvaluator`]
+//! reuses sums from the last board it saw for each king square and perspective.
+//! Each worker owns 128 entries totalling 48 KiB when the model fits i16
+//! accumulator lanes and i32 PSQT sums. Other models use 84 KiB for
+//! i32 lanes and i64 sums. The two paths share clipping,
+//! material selection, dense propagation and final rounding. FC0 and FC1
+//! use an additional 24 KiB of packed weights per model. Serialization
+//! always uses the original row order, including FC1 padding.
+//!
 //! # Verification
 //!
 //! Every dimension here was read from the Stockfish 17 source, `src/nnue/` in a
@@ -50,10 +59,14 @@
 // unwraps.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+mod cache;
+pub use cache::SmallNnueEvaluator;
+
 use std::fmt;
 use std::path::Path;
 
 use janus_core::{Position, Square};
+use janus_simd::{Active, Backend as _};
 
 use crate::loader_error::{check_buffer_len, read_model_file, read_model_file_with_digest};
 #[cfg(any(test, janus_research_tools))]
@@ -61,8 +74,8 @@ use crate::upstream_nnue::LEB128_MAGIC;
 #[cfg(janus_research_tools)]
 use crate::upstream_nnue::WEIGHT_SCALE_BITS;
 use crate::upstream_nnue::{
-    add_forward_material, bucket, clipped_relu, dense_stack_hash, half_ka_feature,
-    squared_clipped_relu, AffineLayer, Cursor, UpstreamNnueError, UpstreamNnueErrorKind,
+    add_forward_material, bucket, clipped_relu, dense_stack_hash, half_ka_feature, reserve_exact,
+    squared_clipped_relu, AffineLayer, Cursor, NetworkFormat, UpstreamNnueError,
     HALF_KA_DIMENSIONS, HALF_KA_HASH, LAYER_STACKS, MAX_UPSTREAM_MODEL_BYTES, OUTPUT_SCALE,
     UPSTREAM_VERSION,
 };
@@ -90,6 +103,9 @@ const L2: usize = 15;
 
 /// Used for sizing the hidden width of the second dense layer (`L3Small`).
 const L3: usize = 32;
+
+/// FC1 stores two zero-input padding columns beyond the 30 active lanes.
+const FC1_STRIDE: usize = (L2 * 2).div_ceil(32) * 32;
 
 /// Used for sizing FC0's output count, which carries one lane beyond `L2`.
 const FC0_OUTPUT_DIMENSIONS: usize = L2 + 1;
@@ -141,9 +157,34 @@ struct SmallLayerStack {
     fc1: AffineLayer,
     /// Used for the scalar output layer.
     fc2: AffineLayer,
+    /// Derived input-quad-major views. Serialized tensors stay in row order.
+    fc0_quads: [u8; TRANSFORMED_DIMENSIONS * FC0_OUTPUT_DIMENSIONS],
+    fc1_quads: [u8; FC1_STRIDE * L3],
 }
 
 impl SmallLayerStack {
+    fn new(fc0: AffineLayer, fc1: AffineLayer, fc2: AffineLayer) -> Self {
+        fn pack<const N: usize>(layer: &AffineLayer) -> [u8; N] {
+            debug_assert_eq!(layer.weights.len(), N);
+            let mut quads = [0; N];
+            let stride = layer.padded_input_dimensions;
+            for (i, row) in layer.weights.chunks_exact(stride).enumerate() {
+                for (j, group) in row.chunks_exact(4).enumerate() {
+                    let start = (j * layer.output_dimensions + i) * 4;
+                    quads[start..start + 4].copy_from_slice(group);
+                }
+            }
+            quads
+        }
+        Self {
+            fc0_quads: pack(&fc0),
+            fc1_quads: pack(&fc1),
+            fc0,
+            fc1,
+            fc2,
+        }
+    }
+
     /// Used for reading one stack's three affine layers in stream order.
     ///
     /// # Arguments
@@ -166,20 +207,19 @@ impl SmallLayerStack {
                 architecture_hash()
             )));
         }
-        Ok(Self {
-            fc0: AffineLayer::read(cursor, TRANSFORMED_DIMENSIONS, FC0_OUTPUT_DIMENSIONS)?,
-            fc1: AffineLayer::read(cursor, L2 * 2, L3)?,
-            fc2: AffineLayer::read(cursor, L3, 1)?,
-        })
+        Ok(Self::new(
+            AffineLayer::read(cursor, TRANSFORMED_DIMENSIONS, FC0_OUTPUT_DIMENSIONS)?,
+            AffineLayer::read(cursor, L2 * 2, L3)?,
+            AffineLayer::read(cursor, L3, 1)?,
+        ))
     }
 
     /// Used for propagating one transformed vector through the dense tail.
     ///
     /// Mirrors Stockfish's `NetworkArchitecture::propagate`: FC0, then the
     /// squared and ordinary clipped activations concatenated into one `L2 * 2`
-    /// vector, then FC1, its clipped activation, and FC2. Dense activations use
-    /// the same fixed-point kernels as CURRENT/BIG; the small transformer's
-    /// distinct clipping and scaling remain in [`SmallNnue::transform`].
+    /// vector, then FC1, its clipped activation, and FC2. The byte activations
+    /// remain in 0..=127, including the small transformer's clipped products.
     ///
     /// # Arguments
     ///
@@ -189,28 +229,30 @@ impl SmallLayerStack {
     ///
     /// The positional score before output scaling, saturated only if the final
     /// combined affine output and forward-material lane cannot fit in `i32`.
-    fn propagate(&self, transformed: &[i32; TRANSFORMED_DIMENSIONS]) -> i32 {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // Both sets of activations are clipped to 0..=127.
+    fn propagate(&self, transformed: &[u8; TRANSFORMED_DIMENSIONS]) -> i32 {
         let mut fc0 = [0_i32; FC0_OUTPUT_DIMENSIONS];
-        self.fc0.forward_into(transformed, &mut fc0);
+        fc0.copy_from_slice(&self.fc0.biases);
+        Active::dense_quads_into(&mut fc0, transformed, &self.fc0_quads);
 
         // `ac_sqr_0` occupies the low half and `ac_0` the high half, which is
         // the `memcpy` Stockfish performs between the two activations.
-        let mut activations = [0_i32; L2 * 2];
+        // The serialized FC1 rows are padded to 32. Two zero lanes
+        // let vector backends consume the last row block in full.
+        let mut activations = [0_u8; FC1_STRIDE];
         for index in 0..L2 {
-            activations[index] = squared_clipped_relu(fc0[index]);
-            activations[L2 + index] = clipped_relu(fc0[index]);
+            activations[index] = squared_clipped_relu(fc0[index]) as u8;
+            activations[L2 + index] = clipped_relu(fc0[index]) as u8;
         }
 
         let mut fc1 = [0_i32; L3];
-        self.fc1.forward_into(&activations, &mut fc1);
+        fc1.copy_from_slice(&self.fc1.biases);
+        Active::dense_quads_into(&mut fc1, &activations, &self.fc1_quads);
         for lane in &mut fc1 {
             *lane = clipped_relu(*lane);
         }
 
-        let mut fc2 = [0_i32; 1];
-        self.fc2.forward_into(&fc1, &mut fc2);
-
-        add_forward_material(fc2[0], fc0[L2])
+        add_forward_material(self.fc2.forward_single(&fc1), fc0[L2])
     }
 }
 
@@ -358,12 +400,8 @@ impl SmallNnue {
     /// `true` when the version and architecture hash both match.
     #[must_use]
     pub fn has_small_header(bytes: &[u8]) -> bool {
-        let Some(head) = bytes.get(..8) else {
-            return false;
-        };
-        let version = u32::from_le_bytes([head[0], head[1], head[2], head[3]]);
-        let hash = u32::from_le_bytes([head[4], head[5], head[6], head[7]]);
-        version == UPSTREAM_VERSION && hash == NETWORK_HASH
+        bytes.starts_with(&UPSTREAM_VERSION.to_le_bytes())
+            && bytes.get(4..8) == Some(&NETWORK_HASH.to_le_bytes())
     }
 
     /// Used for loading a small network from a file.
@@ -378,8 +416,8 @@ impl SmallNnue {
     ///
     /// # Errors
     ///
-    /// Returns an [`UpstreamNnueErrorKind::Io`] error when the file cannot be
-    /// read, a [`UpstreamNnueErrorKind::ResourceLimit`] error when its length
+    /// Returns an [`crate::upstream_nnue::UpstreamNnueErrorKind::Io`] error when the file cannot be
+    /// read, a [`crate::upstream_nnue::UpstreamNnueErrorKind::ResourceLimit`] error when its length
     /// exceeds [`MAX_UPSTREAM_MODEL_BYTES`] (measured before anything is
     /// allocated, as for every other loader), or the error of any failed
     /// structural check.
@@ -435,33 +473,8 @@ impl SmallNnue {
             "Stockfish small NNUE",
         )?;
         let mut cursor = Cursor::new(bytes);
-        let version = cursor.read_u32("small network version")?;
-        if version != UPSTREAM_VERSION {
-            return Err(UpstreamNnueError::invalid_format(format!(
-                "unsupported stream version 0x{version:08x}"
-            )));
-        }
-        let hash = cursor.read_u32("small network hash")?;
-        if hash != NETWORK_HASH {
-            return Err(UpstreamNnueError::new(
-                UpstreamNnueErrorKind::UnsupportedArchitecture,
-                format!(
-                    "unsupported architecture hash 0x{hash:08x}; expected small 0x{NETWORK_HASH:08x}"
-                ),
-            ));
-        }
-        let description_length = cursor.read_length("small network description length", 1 << 20)?;
-        let description_bytes = cursor.read_slice(description_length, "description")?;
-        let description_text = std::str::from_utf8(description_bytes).map_err(|_| {
-            UpstreamNnueError::invalid_format("small network description is not valid UTF-8")
-        })?;
-        let mut description = String::new();
-        description
-            .try_reserve_exact(description_text.len())
-            .map_err(|_| {
-                UpstreamNnueError::resource_limit("could not reserve small network description")
-            })?;
-        description.push_str(description_text);
+        let description =
+            cursor.read_preamble(NetworkFormat::Small, UPSTREAM_VERSION, NETWORK_HASH)?;
 
         let transformer = cursor.read_u32("small transformer hash")?;
         if transformer != transformer_hash() {
@@ -479,11 +492,7 @@ impl SmallNnue {
             cursor.read_leb_i32_array(BUCKET_COUNT * HALF_KA_DIMENSIONS, "transformer psqt")?;
 
         let mut stacks = Vec::new();
-        stacks.try_reserve_exact(BUCKET_COUNT).map_err(|_| {
-            UpstreamNnueError::invalid_format(
-                "cannot allocate the small network's dense stacks".to_owned(),
-            )
-        })?;
+        reserve_exact(&mut stacks, BUCKET_COUNT, "small network dense stacks")?;
         for _ in 0..BUCKET_COUNT {
             stacks.push(SmallLayerStack::read(&mut cursor)?);
         }
@@ -574,7 +583,7 @@ impl SmallNnue {
         &self,
         features: [impl Iterator<Item = usize>; 2],
         buckets: [usize; N],
-    ) -> ([i32; TRANSFORMED_DIMENSIONS], [i64; N]) {
+    ) -> ([u8; TRANSFORMED_DIMENSIONS], [i64; N]) {
         let mut transformed = [0; TRANSFORMED_DIMENSIONS];
         let mut psqt = [0_i64; N];
         for (half, side) in features.into_iter().enumerate() {
@@ -596,13 +605,25 @@ impl SmallNnue {
                 }
             }
             let offset = HALF_TRANSFORMED_DIMENSIONS * half;
-            for lane in 0..HALF_TRANSFORMED_DIMENSIONS {
-                let low = lanes[lane].clamp(0, TRANSFORM_CLIP);
-                let high = lanes[lane + HALF_TRANSFORMED_DIMENSIONS].clamp(0, TRANSFORM_CLIP);
-                transformed[offset + lane] = (low * high) >> TRANSFORM_SHIFT;
-            }
+            Self::activate(
+                &lanes,
+                &mut transformed[offset..offset + HALF_TRANSFORMED_DIMENSIONS],
+            );
         }
         (transformed, psqt)
+    }
+
+    /// Compute one perspective's clipped pairwise products in file scale.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // 0..=127 squared, then divided by 128.
+    fn activate<L: Copy + Into<i32>>(lanes: &[L; TRANSFORMED_DIMENSIONS], output: &mut [u8]) {
+        debug_assert_eq!(output.len(), HALF_TRANSFORMED_DIMENSIONS);
+        for lane in 0..HALF_TRANSFORMED_DIMENSIONS {
+            let low = lanes[lane].into().clamp(0, TRANSFORM_CLIP);
+            let high = lanes[lane + HALF_TRANSFORMED_DIMENSIONS]
+                .into()
+                .clamp(0, TRANSFORM_CLIP);
+            output[lane] = ((low * high) >> TRANSFORM_SHIFT) as u8;
+        }
     }
 
     /// Used for listing one position's active `HalfKA` features per
@@ -634,10 +655,11 @@ impl SmallNnue {
     /// Panics for invalid row indices, more than 64 pieces or an invalid bucket.
     #[cfg(janus_research_tools)]
     #[must_use]
-    pub fn predict_features(&self, features: &[Vec<u16>; 2], bucket: usize) -> i32 {
-        assert!(features.iter().all(|side| side.len() <= 64));
+    pub fn predict_features(&self, features: &[impl AsRef<[u16]>; 2], bucket: usize) -> i32 {
+        let sides = [features[0].as_ref(), features[1].as_ref()];
+        assert!(sides.iter().all(|side| side.len() <= 64));
         self.predict_selected(
-            [&features[0], &features[1]].map(|side| side.iter().copied().map(usize::from)),
+            sides.map(|side| side.iter().copied().map(usize::from)),
             bucket,
         )
     }
@@ -658,11 +680,20 @@ impl SmallNnue {
 
     fn predict_selected(&self, features: [impl Iterator<Item = usize>; 2], bucket: usize) -> i32 {
         let (transformed, [difference]) = self.transform(features, [bucket]);
+        self.finish(&transformed, difference, bucket)
+    }
+
+    fn finish(
+        &self,
+        transformed: &[u8; TRANSFORMED_DIMENSIONS],
+        difference: i64,
+        bucket: usize,
+    ) -> i32 {
         // Stockfish divides each half by `OutputScale` **separately** and
         // returns the pair; summing first and dividing once is a different
         // number under truncation, so the order is load-bearing.
         let material = difference / 2 / i64::from(OUTPUT_SCALE);
-        let positional = self.stacks[bucket].propagate(&transformed) / OUTPUT_SCALE;
+        let positional = self.stacks[bucket].propagate(transformed) / OUTPUT_SCALE;
         let combined = material + i64::from(positional);
         i32::try_from(combined).unwrap_or(if combined < 0 { i32::MIN } else { i32::MAX })
     }

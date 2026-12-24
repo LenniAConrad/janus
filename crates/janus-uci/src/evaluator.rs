@@ -16,8 +16,9 @@ use janus_engine::CnnModel;
 #[cfg(feature = "bt4")]
 use janus_engine::{Bt4Backend, Bt4Network};
 use janus_engine::{
-    Classical, CompactNnue, Evaluator, PolicyValue, SearchEvaluator, SearchStateError, Sf19Nnue,
-    Sf19NnueEvaluator, SmallNnue, UpstreamNnue, UpstreamNnueEvaluator,
+    Classical, CompactNnue, Evaluator, MctsEvaluator, PolicyValue, SearchEvaluator,
+    SearchStateError, Sf19Nnue, Sf19NnueEvaluator, SmallNnue, SmallNnueEvaluator, UpstreamNnue,
+    UpstreamNnueEvaluator,
 };
 use std::io::{self, Read, Seek, Write};
 use std::sync::Arc;
@@ -187,7 +188,8 @@ pub(super) fn nnue_search_score(raw: i32) -> i32 {
 ///
 /// Clones share immutable weights through [`Arc`]. Upstream NNUE and SF19 NNUE
 /// clones start without an open search path, keeping worker-local state
-/// independent. CNN and BT4 instead serialize mutable inference scratch behind
+/// independent. SMALLNNUE clones start with empty king-square caches.
+/// CNN and BT4 serialize mutable inference scratch behind
 /// a shared [`std::sync::Mutex`]. Loading a model only into the cache needs no clone;
 /// installation and search-worker construction retain their own evaluators.
 #[derive(Clone)]
@@ -206,9 +208,8 @@ pub(super) enum JanusEvaluator {
     /// Worker-local lazy slots maintain `HalfKA` and pawn-pair sums;
     /// `FullThreats` is rebuilt per evaluation. Cloning shares only the model.
     Sf19Nnue(Sf19NnueEvaluator),
-    /// Used for evaluating with Stockfish's small network behind immutable
-    /// shared weights.
-    SmallNnue(Arc<SmallNnue>),
+    /// Small network with shared weights and worker-local king-square sums.
+    SmallNnue(SmallNnueEvaluator),
     /// Used for evaluating with the CNN model serialized behind a mutex for
     /// mutable inference scratch.
     #[cfg(feature = "cnn")]
@@ -235,16 +236,19 @@ impl JanusEvaluator {
     ///
     /// Search score followed by the backend's unscaled score from the same call.
     pub(super) fn evaluate_with_raw(&mut self, position: &Position) -> (i32, i32) {
-        let raw = match self {
-            Self::UpstreamNnue(evaluator) => SearchEvaluator::evaluate(evaluator, position),
-            Self::Sf19Nnue(evaluator) => SearchEvaluator::evaluate(evaluator, position),
-            Self::SmallNnue(network) => network.predict(position),
-            other => {
-                let score = SearchEvaluator::evaluate(other, position);
-                return (score, score);
-            }
+        let scaled = |raw| (nnue_search_score(raw), raw);
+        let score = match self {
+            Self::Classical => classical_evaluate_position(position),
+            Self::CompactNnue(network) => network.evaluate_rounded(position),
+            Self::UpstreamNnue(evaluator) => return scaled(evaluator.evaluate(position)),
+            Self::Sf19Nnue(evaluator) => return scaled(evaluator.evaluate(position)),
+            Self::SmallNnue(evaluator) => return scaled(evaluator.evaluate(position)),
+            #[cfg(feature = "cnn")]
+            Self::Cnn(network) => lock_unpoisoned(network).evaluate(position),
+            #[cfg(feature = "bt4")]
+            Self::Bt4(network) => lock_unpoisoned(network).evaluate(position),
         };
-        (nnue_search_score(raw), raw)
+        (score, score)
     }
 
     /// Used for retrieving the concrete model family represented by this
@@ -271,14 +275,14 @@ impl JanusEvaluator {
     ///
     /// # Arguments
     ///
-    /// * `visit` - closure handed the CNN or BT4 network as an
-    ///   [`Evaluator`]
+    /// * `visit` - closure handed the CNN or BT4 network as a
+    ///   [`MctsEvaluator`]
     ///
     /// # Returns
     ///
     /// The closure's result, or [`None`] for a backend that holds no shared
     /// network.
-    fn with_network<R>(&self, visit: impl FnOnce(&mut dyn Evaluator) -> R) -> Option<R> {
+    fn with_network<R>(&self, visit: impl FnOnce(&mut dyn MctsEvaluator) -> R) -> Option<R> {
         match self {
             #[cfg(feature = "cnn")]
             Self::Cnn(network) => Some(visit(&mut *lock_unpoisoned(network))),
@@ -296,6 +300,12 @@ impl JanusEvaluator {
     }
 }
 
+impl Evaluator for JanusEvaluator {
+    fn evaluate(&mut self, position: &Position) -> i32 {
+        self.evaluate_with_raw(position).0
+    }
+}
+
 impl SearchEvaluator for JanusEvaluator {
     /// Used for restricting persistent static-score reuse to audited board-only
     /// backends. History-aware policy/value networks retain the conservative
@@ -306,42 +316,6 @@ impl SearchEvaluator for JanusEvaluator {
             EvaluationCachePolicy::PersistentPosition
         } else {
             EvaluationCachePolicy::Disabled
-        }
-    }
-    /// Used for evaluating a position with the currently selected backend.
-    ///
-    /// CNN and BT4 lock their shared network, recovering from a poisoned
-    /// mutex by taking the inner value; compact NNUE output is rounded
-    /// through [`compact_score`].
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// Backend evaluation score as an `i32`.
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        match self {
-            Self::Classical => classical_evaluate_position(position),
-            Self::CompactNnue(network) => compact_score(network.evaluate_centipawns(position)),
-            Self::UpstreamNnue(evaluator) => {
-                nnue_search_score(SearchEvaluator::evaluate(evaluator, position))
-            }
-            Self::Sf19Nnue(evaluator) => {
-                nnue_search_score(SearchEvaluator::evaluate(evaluator, position))
-            }
-            Self::SmallNnue(network) => nnue_search_score(network.predict(position)),
-            #[cfg(feature = "cnn")]
-            Self::Cnn(network) => {
-                let mut network = lock_unpoisoned(network);
-                Evaluator::evaluate(&mut *network, position)
-            }
-            #[cfg(feature = "bt4")]
-            Self::Bt4(network) => {
-                let mut network = lock_unpoisoned(network);
-                Evaluator::evaluate(&mut *network, position)
-            }
         }
     }
 
@@ -423,7 +397,7 @@ impl SearchEvaluator for JanusEvaluator {
     /// incremental state.
     ///
     /// Every other backend falls back to the plain
-    /// [`SearchEvaluator::evaluate`] path.
+    /// [`Evaluator::evaluate`] path.
     ///
     /// # Arguments
     ///
@@ -439,7 +413,7 @@ impl SearchEvaluator for JanusEvaluator {
                 nnue_search_score(evaluator.evaluate_at(position, ply))
             }
             Self::Sf19Nnue(evaluator) => nnue_search_score(evaluator.evaluate_at(position, ply)),
-            _ => SearchEvaluator::evaluate(self, position),
+            _ => self.evaluate(position),
         }
     }
 
@@ -464,21 +438,7 @@ impl SearchEvaluator for JanusEvaluator {
     }
 }
 
-impl Evaluator for JanusEvaluator {
-    /// Used for adapting the search evaluator to the generic value-evaluator
-    /// contract.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// Score from [`SearchEvaluator::evaluate`].
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        SearchEvaluator::evaluate(self, position)
-    }
-
+impl MctsEvaluator for JanusEvaluator {
     /// Used for resetting a temporal neural evaluator at the start of one
     /// MCTS path.
     ///
@@ -522,9 +482,7 @@ impl Evaluator for JanusEvaluator {
     /// Policy/value pair for the position.
     fn evaluate_policy_value(&mut self, position: &Position, legal_moves: &[Move]) -> PolicyValue {
         self.with_network(|network| network.evaluate_policy_value(position, legal_moves))
-            .unwrap_or_else(|| {
-                PolicyValue::from_centipawns(SearchEvaluator::evaluate(self, position))
-            })
+            .unwrap_or_else(|| PolicyValue::from_centipawns(self.evaluate(position)))
     }
 
     /// Starts invocation-local diagnostics on the underlying neural evaluator.
@@ -540,11 +498,7 @@ impl Evaluator for JanusEvaluator {
         remaining: &dyn Fn() -> Option<Duration>,
     ) -> Option<PolicyValue> {
         self.with_network(|network| network.evaluate_mcts_leaf(position, legal_moves, remaining))
-            .unwrap_or_else(|| {
-                Some(PolicyValue::from_centipawns(SearchEvaluator::evaluate(
-                    self, position,
-                )))
-            })
+            .unwrap_or_else(|| Some(PolicyValue::from_centipawns(self.evaluate(position))))
     }
 
     /// Used for keeping BT4 inference out of recursive MCTS
@@ -559,11 +513,11 @@ impl Evaluator for JanusEvaluator {
     }
 }
 
-/// A validated model and, for Stockfish formats, the digest of its parsed bytes.
+/// A validated model and, for NNUE, the digest of its parsed bytes.
 pub(super) struct LoadedEvaluator {
     /// Evaluator to cache or install in a search pool.
     pub(super) evaluator: JanusEvaluator,
-    /// SHA-256 computed during loading for the Stockfish formats.
+    /// SHA-256 computed during loading for the NNUE formats.
     pub(super) digest: Option<[u8; 32]>,
 }
 
@@ -575,14 +529,14 @@ pub(super) struct LoadedEvaluator {
 ///
 /// # Arguments
 ///
-/// * `path` - file-system path of the model
+/// * `path` - file-system path or the standalone build's embedded default
 /// * `bt4_backend` - requested BT4 execution backend
 /// * `bt4_device` - requested zero-based BT4 device ordinal
 /// * `threads` - CPU inference team size for BT4 helper admission
 ///
 /// # Returns
 ///
-/// Loaded evaluator matching the header, with a digest for Stockfish formats.
+/// Loaded evaluator matching the header, with a digest for NNUE formats.
 ///
 /// # Errors
 ///
@@ -595,6 +549,17 @@ pub(super) fn load_evaluator(
     #[cfg(feature = "bt4")] bt4_device: usize,
     #[cfg(feature = "bt4")] threads: usize,
 ) -> Result<LoadedEvaluator, String> {
+    #[cfg(janus_embedded_nnue)]
+    if path == super::options::DEFAULT_EVAL_FILE {
+        // Keep the bytes in the executable. Parsing, worker caches and
+        // digest reporting follow the same contract as an external model.
+        let bytes = include_bytes!(env!("JANUS_EMBEDDED_PATH"));
+        let network = SmallNnue::from_bytes(bytes).map_err(|error| error.to_string())?;
+        return Ok(LoadedEvaluator {
+            evaluator: JanusEvaluator::SmallNnue(SmallNnueEvaluator::new(Arc::new(network))),
+            digest: Some(janus_engine::sha256::digest(bytes)),
+        });
+    }
     // A FIFO opened for reading would block the coordinator until a writer
     // appeared, so the path must name a regular file before it is opened.
     let mut file = janus_engine::open_regular_file(std::path::Path::new(path))
@@ -607,12 +572,13 @@ pub(super) fn load_evaluator(
     file.read_exact(&mut header)
         .map_err(|error| format!("{path}: cannot read model header: {error}"))?;
     let magic = &header[..4];
-    // Reuse the open handle for Stockfish loads. Rewinding only the small
+    // Reuse the open handle for NNUE loads. Rewinding only the small
     // header lets the size-capped reader hash the complete serialized model.
     let sf19 = Sf19Nnue::has_sf19_header(&header);
     let small = SmallNnue::has_small_header(&header);
     let upstream = UpstreamNnue::has_upstream_header(&header);
-    if sf19 || small || upstream {
+    let compact = magic == b"NNUE";
+    if sf19 || small || upstream || compact {
         file.rewind()
             .map_err(|error| format!("{path}: cannot rewind model: {error}"))?;
     }
@@ -633,7 +599,7 @@ pub(super) fn load_evaluator(
     if small {
         return SmallNnue::load_with_digest(file)
             .map(|(network, digest)| LoadedEvaluator {
-                evaluator: JanusEvaluator::SmallNnue(Arc::new(network)),
+                evaluator: JanusEvaluator::SmallNnue(SmallNnueEvaluator::new(Arc::new(network))),
                 digest: Some(digest),
             })
             .map_err(|error| error.to_string());
@@ -679,25 +645,25 @@ pub(super) fn load_evaluator(
             });
         }
     }
-    if magic == b"NNUE" {
-        return CompactNnue::load(path)
-            .map(|network| LoadedEvaluator {
+    if compact {
+        return CompactNnue::load_with_digest(file)
+            .map(|(network, digest)| LoadedEvaluator {
                 evaluator: JanusEvaluator::CompactNnue(Arc::new(network)),
-                digest: None,
+                digest: Some(digest),
             })
             .map_err(|error| error.to_string());
     }
     Err(format!("{path}: unsupported model header"))
 }
 
-/// Used for reporting the SHA-256 of a Stockfish-format network that loaded,
+/// Used for reporting the SHA-256 of an NNUE network that loaded,
 /// and whether its file name states the same digest.
 ///
 /// Stockfish names a network `nn-` and the first twelve hexadecimal digits of
 /// its SHA-256, so the line lets a user check the file against its name or a
 /// published digest, and a damaged or renamed download is reported before a
-/// game rather than discovered in one. Only the three Stockfish-format
-/// families are hashed; other families return without accessing the path.
+/// game rather than discovered in one. Families without a digest return
+/// without accessing the path.
 /// Names outside the `nn-<digest>` convention are not compared.
 ///
 /// # Arguments
@@ -749,28 +715,4 @@ pub(super) fn network_name_digest(path: &str) -> Option<&str> {
         .bytes()
         .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         .then_some(digits)
-}
-
-/// Used for converting a compact floating-point NNUE score using the Java
-/// rounding contract.
-///
-/// NaN maps to zero; other values add one half and floor, saturating at the
-/// `i32` bounds through the float-to-int cast.
-///
-/// # Arguments
-///
-/// * `value` - raw floating-point score from the compact network
-///
-/// # Returns
-///
-/// Rounded integer score.
-#[allow(clippy::cast_possible_truncation)]
-pub(super) fn compact_score(value: f32) -> i32 {
-    if value.is_nan() {
-        0
-    } else {
-        // Float-to-int casts saturate at the integer bounds. The explicit
-        // floor preserves the compact Java NNUE rounding contract.
-        (value + 0.5).floor() as i32
-    }
 }

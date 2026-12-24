@@ -9,7 +9,21 @@
     deny(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)
 )]
 
-use super::{UpstreamNnueError, LEB128_MAGIC, MAX_UPSTREAM_MODEL_BYTES};
+use super::{UpstreamNnueError, UpstreamNnueErrorKind, LEB128_MAGIC, MAX_UPSTREAM_MODEL_BYTES};
+
+/// Limit the untrusted UTF-8 description to one MiB in every format.
+const MAX_DESCRIPTION_BYTES: usize = 1 << 20;
+
+/// Select the existing diagnostics for each Stockfish stream.
+#[derive(Clone, Copy)]
+pub(crate) enum NetworkFormat {
+    /// CURRENT/BIG with full threats.
+    CurrentBig,
+    /// Small `HalfKA` network.
+    Small,
+    /// Stockfish 19 with pawn pairs.
+    Sf19,
+}
 
 /// Bounds-checked cursor over the complete upstream NNUE byte sequence.
 ///
@@ -34,6 +48,81 @@ impl<'a> Cursor<'a> {
     /// A cursor positioned at offset zero.
     pub(crate) const fn new(bytes: &'a [u8]) -> Self {
         Self { bytes, offset: 0 }
+    }
+
+    /// Validate both identity words before allocating the description.
+    /// Each family validates its transformer next.
+    ///
+    /// # Arguments
+    ///
+    /// * `format` - family whose field names should appear in errors
+    /// * `version` - accepted format version
+    /// * `network_hash` - accepted architecture hash
+    ///
+    /// # Errors
+    ///
+    /// Rejects unsupported versions or architectures, truncated or malformed
+    /// text, oversized descriptions and allocation failures.
+    pub(crate) fn read_preamble(
+        &mut self,
+        format: NetworkFormat,
+        version: u32,
+        network_hash: u32,
+    ) -> Result<String, UpstreamNnueError> {
+        let (version_label, hash_label, length_label, name) = match format {
+            NetworkFormat::Small => (
+                "small network version",
+                "small network hash",
+                "small network description length",
+                "small network",
+            ),
+            NetworkFormat::CurrentBig => (
+                "version",
+                "network hash",
+                "description length",
+                "Stockfish NNUE",
+            ),
+            NetworkFormat::Sf19 => (
+                "version",
+                "network hash",
+                "description length",
+                "Stockfish 19 NNUE",
+            ),
+        };
+        let found = self.read_u32(version_label)?;
+        if found != version {
+            return Err(invalid(match format {
+                NetworkFormat::CurrentBig => {
+                    format!("unsupported Stockfish NNUE version 0x{found:08x}")
+                }
+                NetworkFormat::Small => format!("unsupported stream version 0x{found:08x}"),
+                NetworkFormat::Sf19 => format!(
+                    "unsupported Stockfish 19 NNUE version 0x{found:08x}; expected 0x{version:08x}"
+                ),
+            }));
+        }
+        let found = self.read_u32(hash_label)?;
+        if found != network_hash {
+            let message = match format {
+                NetworkFormat::CurrentBig => format!("unsupported Stockfish NNUE architecture hash 0x{found:08x}; expected CURRENT/BIG 0x{network_hash:08x}"),
+                NetworkFormat::Small => format!("unsupported architecture hash 0x{found:08x}; expected small 0x{network_hash:08x}"),
+                NetworkFormat::Sf19 => format!("unsupported Stockfish 19 NNUE network hash 0x{found:08x}; expected 0x{network_hash:08x}"),
+            };
+            return Err(UpstreamNnueError::new(
+                UpstreamNnueErrorKind::UnsupportedArchitecture,
+                message,
+            ));
+        }
+        let len = self.read_length(length_label, MAX_DESCRIPTION_BYTES)?;
+        let bytes = self.read_slice(len, "description")?;
+        let text = std::str::from_utf8(bytes)
+            .map_err(|_| invalid(format!("{name} description is not valid UTF-8")))?;
+        let mut description = String::new();
+        description.try_reserve_exact(text.len()).map_err(|_| {
+            UpstreamNnueError::resource_limit(format!("could not reserve {name} description"))
+        })?;
+        description.push_str(text);
+        Ok(description)
     }
 
     /// Used for taking one bounded byte range, advancing only on success.
@@ -188,7 +277,14 @@ impl<'a> Cursor<'a> {
         let mut reader = self.begin_leb_array(count, label)?;
         let mut output = Vec::new();
         reserve_exact(&mut output, count, label)?;
-        for index in 0..count {
+        while output.len() < count {
+            let index = output.len();
+            if count - index >= 8 {
+                if let Some(weights) = reader.try_eight_single_bytes() {
+                    output.extend_from_slice(&weights);
+                    continue;
+                }
+            }
             let value = reader.read_signed(label, index)?;
             output.push(i16::try_from(value).map_err(|_| {
                 invalid(format!(
@@ -332,6 +428,20 @@ impl<'a> LebReader<'a> {
         Self { bytes, offset: 0 }
     }
 
+    /// Decode eight one-byte signed weights, or leave the cursor untouched.
+    ///
+    /// Only the high bits matter for the length test, so byte order is
+    /// immaterial. Flipping bit six and subtracting 64 sign-extends each
+    /// seven-bit payload. Longer encodings still use the checked reader.
+    fn try_eight_single_bytes(&mut self) -> Option<[i16; 8]> {
+        let bytes: [u8; 8] = self.bytes.get(self.offset..)?.get(..8)?.try_into().ok()?;
+        if u64::from_ne_bytes(bytes) & 0x8080_8080_8080_8080 != 0 {
+            return None;
+        }
+        self.offset += 8;
+        Some(bytes.map(|byte| i16::from(byte ^ 0x40) - 64))
+    }
+
     /// Used for decoding one signed 32-bit value using at most five bytes.
     ///
     /// # Arguments
@@ -347,11 +457,31 @@ impl<'a> LebReader<'a> {
     ///
     /// Returns an error for truncation, encodings longer than five bytes,
     /// or values outside the signed 32-bit range.
+    #[inline]
     pub(super) fn read_signed(
         &mut self,
         label: &str,
         index: usize,
     ) -> Result<i32, UpstreamNnueError> {
+        // A two-byte weight breaks the eight-wide fast path. Decode it
+        // and the adjacent short values without entering the general loop.
+        // The last group contributes a signed seven-bit high part.
+        if let Some(&[first, second, ..]) = self.bytes.get(self.offset..) {
+            if first < 0x80 {
+                self.offset += 1;
+                return Ok(i32::from(first ^ 0x40) - 64);
+            }
+            if second < 0x80 {
+                self.offset += 2;
+                let high = i32::from(second ^ 0x40) - 64;
+                return Ok((high << 7) | i32::from(first & 0x7f));
+            }
+        }
+        self.read_signed_slow(label, index)
+    }
+
+    /// Decode long encodings and the final byte, checking range and truncation.
+    fn read_signed_slow(&mut self, label: &str, index: usize) -> Result<i32, UpstreamNnueError> {
         let mut result = 0_i64;
         let mut shift = 0_u32;
         for byte_number in 0..5 {

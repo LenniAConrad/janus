@@ -37,7 +37,7 @@ use janus_engine::MctsResult;
 use janus_engine::SearchInfo;
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::Ordering;
-use std::sync::mpsc::{self, Receiver, SyncSender as Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::time::{Duration, Instant};
 
 /// Used for what handling one event leaves to the loop that read it.
@@ -70,7 +70,7 @@ struct Coordinator<W: Write> {
     /// Input has ended. Drain admitted finite jobs and exit once the queue is empty.
     input_closed: bool,
     /// Used for the channel handed to every job the coordinator starts.
-    sender: Sender<CoordinatorEvent>,
+    sender: SyncSender<CoordinatorEvent>,
     /// Used for the sink receiving every response line.
     output: W,
     /// Returns credit only when bytes are free. The total in outstanding
@@ -93,7 +93,7 @@ where
 }
 
 /// Reports an unwinding reader while the coordinator still owns a sender.
-struct ReportReaderPanic<'a>(&'a Sender<CoordinatorEvent>);
+struct ReportReaderPanic<'a>(&'a SyncSender<CoordinatorEvent>);
 
 impl Drop for ReportReaderPanic<'_> {
     fn drop(&mut self) {
@@ -128,6 +128,20 @@ where
     R: BufRead + Send + 'static,
     W: Write,
 {
+    run_with_default_eval_file(input, output, super::options::DEFAULT_EVAL_FILE)
+}
+
+/// Start with a specific model so protocol fixtures can also request an
+/// unconfigured session when the executable has a built-in default.
+pub(super) fn run_with_default_eval_file<R, W>(
+    input: R,
+    output: W,
+    default_eval_file: &str,
+) -> io::Result<()>
+where
+    R: BufRead + Send + 'static,
+    W: Write,
+{
     let (sender, receiver) = coordinator_channel();
     let input_sender = sender.clone();
     let (refunds, returned) = mpsc::channel();
@@ -141,7 +155,6 @@ where
     })?;
 
     let mut coordinator = Coordinator::new(sender, output);
-    let default_eval_file = super::options::DEFAULT_EVAL_FILE;
     if !default_eval_file.is_empty() {
         coordinator.state.pending_default_eval_file = Some(default_eval_file.to_owned());
     }
@@ -156,7 +169,7 @@ where
 ///
 /// Synchronous sender and matching receiver with exactly
 /// [`COORDINATOR_QUEUE_CAPACITY`] waiting slots.
-pub(super) fn coordinator_channel() -> (Sender<CoordinatorEvent>, Receiver<CoordinatorEvent>) {
+pub(super) fn coordinator_channel() -> (SyncSender<CoordinatorEvent>, Receiver<CoordinatorEvent>) {
     mpsc::sync_channel(COORDINATOR_QUEUE_CAPACITY)
 }
 
@@ -196,7 +209,7 @@ pub(super) fn release_deferred_completion<W: Write>(
     let Some(active_search) = ActiveJob::take_search(active, search_id) else {
         return Ok(false);
     };
-    finish_search(state, *active_search, completion, output)?;
+    finish_search(state, &active_search, completion, output)?;
     Ok(true)
 }
 
@@ -301,9 +314,6 @@ impl<W: Write> Coordinator<W> {
         self.return_credit.take();
         if let Some(job) = self.active.take() {
             let handle = match job {
-                #[cfg(test)]
-                ActiveJob::Search(search) => search.test_handle,
-                #[cfg(not(test))]
                 ActiveJob::Search(_) => None,
                 ActiveJob::Perft(perft) => Some(perft.handle),
                 ActiveJob::Bench(bench) => Some(bench.handle),
@@ -329,7 +339,7 @@ impl<W: Write> Coordinator<W> {
     /// A coordinator with default engine state, no job and an empty queue.
     ///
     /// Table admission diagnostics are written by the readiness or search command.
-    fn new(sender: Sender<CoordinatorEvent>, output: W) -> Self {
+    fn new(sender: SyncSender<CoordinatorEvent>, output: W) -> Self {
         let state = EngineState::new();
         Self {
             state,
@@ -525,6 +535,12 @@ impl<W: Write> Coordinator<W> {
     ///
     /// Returns an [`io::Error`] when writing to the output fails.
     fn start_pending(&mut self) -> io::Result<()> {
+        // The next command can rebuild the pool or load a network. Deliver
+        // the completed job's reply before charging the client for that work.
+        // With no queue, the event loop already flushes before waiting.
+        if !self.pending.is_empty() {
+            self.output.flush()?;
+        }
         while self.active.is_none() {
             let Some((command, diagnostics)) = self.pending.pop_decorated() else {
                 break;
@@ -879,7 +895,7 @@ impl<W: Write> Coordinator<W> {
         };
         let clock_floor = (!active_search.defer_until_stop && !active_search.release_requested)
             .then_some(finished_at);
-        finish_search(&mut self.state, *active_search, search, &mut self.output)?;
+        finish_search(&mut self.state, &active_search, search, &mut self.output)?;
         self.job_finished(clock_floor)
     }
 
@@ -901,7 +917,7 @@ impl<W: Write> Coordinator<W> {
         let Some(active_search) = ActiveJob::take_search(&mut self.active, search_id) else {
             return Ok(Flow::Continue);
         };
-        finish_panicked_search(&mut self.state, *active_search, mode, &mut self.output)?;
+        finish_panicked_search(&mut self.state, &active_search, mode, &mut self.output)?;
         self.job_finished(None)
     }
 

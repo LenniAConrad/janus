@@ -10,7 +10,7 @@
 use super::backend::note_mcts_threading;
 use super::backend::sanitize_uci_text;
 use super::bench;
-use super::memory::table_entry_bytes;
+use super::memory::main_table_bytes;
 use super::options::{apply_default_eval_file, handle_set_option, record_refused_set_option};
 use super::perft;
 use super::protocol::{Command, GoOptions, PerftOptions, PositionSource, PositionSpec};
@@ -25,7 +25,7 @@ use janus_engine::MAX_DEPTH;
 use janus_engine::POLICY_VALUE_HISTORY as HISTORY;
 use std::borrow::Cow;
 use std::io::{self, Write};
-use std::sync::mpsc::SyncSender as Sender;
+use std::sync::mpsc::SyncSender;
 
 /// Used for applying one command while no search owns the engine state.
 ///
@@ -51,7 +51,7 @@ use std::sync::mpsc::SyncSender as Sender;
 pub(super) fn handle_idle_command<W: Write>(
     command: Command,
     state: &mut EngineState,
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     next_search_id: &mut u64,
     output: &mut W,
 ) -> io::Result<Option<ActiveJob>> {
@@ -93,8 +93,8 @@ pub(super) fn handle_idle_command<W: Write>(
             prepare_alpha_beta_workers(&mut state.alpha_beta);
             prepare_search_threads(state);
             if let (true, Some(first)) = (state.debug, state.alpha_beta.first()) {
-                let entry_bytes = table_entry_bytes(state.alpha_beta.len());
-                let table_kib = first.transposition_entries() * entry_bytes / 1024;
+                let table_kib =
+                    main_table_bytes(state.alpha_beta.len(), first.transposition_entries()) / 1024;
                 writeln!(
                     output,
                     "info string hash requested {} MiB, main table {table_kib} KiB",
@@ -151,7 +151,7 @@ pub(super) fn handle_idle_command<W: Write>(
 pub(super) fn handle_idle_command_with_spawner<W: Write>(
     command: Command,
     state: &mut EngineState,
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     next_search_id: &mut u64,
     output: &mut W,
     worker_spawner: WorkerSpawner,
@@ -286,7 +286,7 @@ fn apply_position<W: Write>(
 fn start_go<W: Write>(
     state: &mut EngineState,
     options: &GoOptions,
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     next_search_id: &mut u64,
     output: &mut W,
 ) -> io::Result<Option<ActiveJob>> {
@@ -396,7 +396,7 @@ fn start_go<W: Write>(
 fn start_perft<W: Write>(
     state: &EngineState,
     options: PerftOptions,
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     next_search_id: &mut u64,
     output: &mut W,
 ) -> io::Result<Option<ActiveJob>> {
@@ -456,7 +456,7 @@ fn start_perft<W: Write>(
 /// Returns an [`io::Error`] only when writing protocol output fails.
 fn start_bench<W: Write>(
     state: &EngineState,
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     next_job_id: &mut u64,
     output: &mut W,
 ) -> io::Result<Option<ActiveJob>> {

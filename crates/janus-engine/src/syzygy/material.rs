@@ -435,8 +435,8 @@ impl TableEntry {
 /// Default aggregate budget for table buffers, parsed metadata and cached ranges.
 pub const DEFAULT_CACHE_MIB: usize = 64;
 
-/// Small random index reads usually share a page during the block walk.
-const INDEX_PAGE_BYTES: usize = 4096;
+/// Disk pages are shared by sparse indexes, length entries and compressed blocks.
+const PAGE_BYTES: usize = 4096;
 
 /// Account for the shared allocation, recency slot and lookup index even
 /// when a valid compressed block holds only a few bytes.
@@ -464,6 +464,17 @@ pub(super) struct Storage {
     handles: Arc<HandlePool>,
 }
 
+/// Page offset, byte within the page, and length (short at EOF).
+/// The caller checks the complete requested range before paging.
+fn page_at(file: &BoundedFile, offset: u64) -> Result<(u64, usize, usize), SyzygyError> {
+    let page = offset / PAGE_BYTES as u64 * PAGE_BYTES as u64;
+    let within = usize::try_from(offset - page)
+        .map_err(|_| SyzygyError::new("page offset exceeds address space"))?;
+    let length = usize::try_from((file.byte_len() - page).min(PAGE_BYTES as u64))
+        .map_err(|_| SyzygyError::new("page length exceeds address space"))?;
+    Ok((page, within, length))
+}
+
 impl Storage {
     fn cache(&self) -> MutexGuard<'_, LruCache<CacheKey, Cached>> {
         self.cache.lock().unwrap_or_else(PoisonError::into_inner)
@@ -477,7 +488,7 @@ impl Storage {
         }
     }
 
-    pub(super) fn range(
+    fn fetch_range(
         &self,
         file: &BoundedFile,
         id: u32,
@@ -489,9 +500,6 @@ impl Storage {
             start,
             length,
         };
-        if let Some(Cached::Range(bytes)) = self.cache().get(key) {
-            return Ok(Arc::clone(bytes));
-        }
         let bytes: Arc<[u8]> = file.read_vec_at(start, length)?.into();
         self.cache().insert(
             key,
@@ -501,8 +509,59 @@ impl Storage {
         Ok(bytes)
     }
 
-    /// Copies a short entry, including one that straddles two cache pages.
-    pub(super) fn read_index(
+    /// Lends exactly one compressed block to the decoder without holding a lock.
+    pub(super) fn with_block<T>(
+        &self,
+        file: &BoundedFile,
+        id: u32,
+        start: u64,
+        length: usize,
+        decode: impl FnOnce(&[u8]) -> Result<T, SyzygyError>,
+    ) -> Result<T, SyzygyError> {
+        if let Some(bytes) = file.memory_slice(start, length) {
+            return decode(bytes);
+        }
+        file.check_range(start, length)?;
+        let (page, within, page_len) = page_at(file, start)?;
+        // Large blocks use one exact range. Short blocks that cross a page
+        // boundary need a contiguous buffer for the bit decoder.
+        if length <= PAGE_BYTES && length > page_len - within {
+            let mut bytes = super::file::zeroed_read_buffer(length)?;
+            self.read_paged(file, id, start, &mut bytes)?;
+            return decode(&bytes);
+        }
+        let (offset, skip, size) = if length > PAGE_BYTES {
+            (start, 0, length)
+        } else {
+            (page, within, page_len)
+        };
+        let mut cache = self.cache();
+        if cache.budget() < size + CACHE_ENTRY_BYTES {
+            drop(cache);
+            return decode(&file.read_vec_at(start, length)?);
+        }
+        let key = CacheKey::Range {
+            file: id,
+            start: offset,
+            length: size,
+        };
+        let cached = match cache.get(key) {
+            Some(Cached::Range(bytes)) => Some(Arc::clone(bytes)),
+            _ => None,
+        };
+        drop(cache);
+        let bytes = match cached {
+            Some(bytes) => bytes,
+            None => self.fetch_range(file, id, offset, size)?,
+        };
+        let block = bytes
+            .get(skip..skip + length)
+            .ok_or_else(|| SyzygyError::new("compressed block outside cached range"))?;
+        decode(block)
+    }
+
+    /// Copies an index entry or a block that straddles two cache pages.
+    pub(super) fn read_paged(
         &self,
         file: &BoundedFile,
         id: u32,
@@ -513,18 +572,14 @@ impl Storage {
             dest.copy_from_slice(bytes);
             return Ok(());
         }
+        file.check_range(offset, dest.len())?;
         while !dest.is_empty() {
-            let page_size = INDEX_PAGE_BYTES as u64;
-            let page = offset / page_size * page_size;
-            let length = usize::try_from(file.byte_len().saturating_sub(page))
-                .unwrap_or(usize::MAX)
-                .min(INDEX_PAGE_BYTES);
-            // The difference is bounded by INDEX_PAGE_BYTES on every target.
-            let start = usize::try_from(offset - page)
-                .map_err(|_| SyzygyError::new("index offset exceeds address space"))?;
-            let available = length.saturating_sub(start).min(dest.len());
-            if available == 0 {
-                return Err(SyzygyError::new("index read outside table"));
+            let (page, start, length) = page_at(file, offset)?;
+            let available = (length - start).min(dest.len());
+            let mut cache = self.cache();
+            if cache.budget() < length + CACHE_ENTRY_BYTES {
+                drop(cache);
+                return file.read_exact_at(offset, dest);
             }
             let (chunk, rest) = dest.split_at_mut(available);
             let key = CacheKey::Range {
@@ -535,16 +590,15 @@ impl Storage {
             let copy = |bytes: &[u8], chunk: &mut [u8]| {
                 let source = bytes
                     .get(start..start + available)
-                    .ok_or_else(|| SyzygyError::new("index read outside page"))?;
+                    .ok_or_else(|| SyzygyError::new("table read outside page"))?;
                 chunk.copy_from_slice(source);
                 Ok(())
             };
-            let mut cache = self.cache();
             if let Some(Cached::Range(bytes)) = cache.get(key) {
                 copy(bytes, chunk)?;
             } else {
                 drop(cache);
-                copy(&self.range(file, id, page, length)?, chunk)?;
+                copy(&self.fetch_range(file, id, page, length)?, chunk)?;
             }
             dest = rest;
             offset += available as u64;
@@ -893,6 +947,59 @@ fn find_in(
     Ok(None)
 }
 
+/// Adjacent WDL blocks share the same pages as their index entries.
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)] // Assertions and fixture setup.
+fn disk_blocks_share_pages_with_index_reads() {
+    let directory = super::tests::Directory::new("block-pages");
+    let path: Arc<Path> = directory.0.join("blocks").into();
+    let contents: Vec<_> = (0_u8..130).flat_map(|byte| [byte; 64]).collect();
+    std::fs::write(&path, &contents).unwrap();
+    let tables = Tablebases::empty();
+    let storage = &tables.storage;
+    let file = BoundedFile::open(&path, 1, &storage.handles, 0).unwrap();
+    for block in 1_u8..=64 {
+        storage
+            .with_block(&file, 1, u64::from(block) * 64, 64, |bytes| {
+                assert_eq!(bytes, [block; 64]);
+                Ok(())
+            })
+            .unwrap();
+    }
+    let reads = storage.handles.read_count();
+    let mut index = [0; 6];
+    storage.read_paged(&file, 1, 4094, &mut index).unwrap();
+    assert_eq!(index, [63, 63, 64, 64, 64, 64]);
+    assert_eq!(reads, 2, "64 adjacent blocks spanning two pages");
+    assert_eq!(storage.handles.read_count(), reads);
+    let read = |start: usize, length: usize| {
+        storage.with_block(&file, 1, start as u64, length, |bytes| {
+            assert_eq!(bytes, &contents[start..start + length]);
+            Ok(())
+        })
+    };
+    read(4090, 64).unwrap();
+    assert_eq!(storage.handles.read_count(), reads);
+    read(8192, 128).unwrap();
+    assert_eq!(storage.handles.read_count(), reads + 1);
+    assert!(read(8192, 129).is_err());
+    assert!(storage
+        .with_block(&file, 1, u64::MAX, 2, |_| Ok(()))
+        .is_err());
+    assert_eq!(storage.handles.read_count(), reads + 1);
+    read(32, 8192).unwrap();
+    read(32, 8192).unwrap();
+    assert_eq!(storage.handles.read_count(), reads + 2);
+
+    tables.set_cache_bytes(0);
+    read(64, 64).unwrap();
+    read(64, 64).unwrap();
+    storage.read_paged(&file, 1, 4094, &mut index).unwrap();
+    assert_eq!(storage.handles.read_count(), reads + 5);
+    assert_eq!(storage.cache().used_bytes(), 0);
+}
+
 /// Exercises disk reads beyond the pool limit while a parsed table and page
 /// compete for capacity in the same cache.
 #[cfg(test)]
@@ -923,7 +1030,7 @@ fn storage_evicts_tables_and_pages_and_limits_open_files() {
     tables.register(&[PieceKind::Queen], &[], TableSource::Memory(wdl), None);
     let entry = &tables.entries[0];
     let table = entry.wdl_table(&tables).unwrap();
-    let budget = INDEX_PAGE_BYTES + CACHE_ENTRY_BYTES;
+    let budget = PAGE_BYTES + CACHE_ENTRY_BYTES;
     tables.set_cache_bytes(budget);
 
     let first: Arc<Path> = names[0].clone().into();
@@ -931,7 +1038,7 @@ fn storage_evicts_tables_and_pages_and_limits_open_files() {
     let mut bytes = [u8::MAX; 6];
     tables
         .storage
-        .read_index(&first_file, 1, INDEX_PAGE_BYTES as u64 - 2, &mut bytes)
+        .read_paged(&first_file, 1, PAGE_BYTES as u64 - 2, &mut bytes)
         .unwrap();
     assert_eq!(bytes, [0; 6]);
     assert!(tables.storage.table(0).is_none());

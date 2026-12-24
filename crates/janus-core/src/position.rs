@@ -240,7 +240,8 @@ pub struct Position {
     board: [u8; 64],
     /// Used for the incrementally maintained piece-placement hash.
     ///
-    /// [`Position::put`] and [`Position::take`] update this key by XOR.
+    /// [`Position::put`], [`Position::take`] and [`Position::relocate`]
+    /// update this key by XOR.
     ///
     /// This covers piece placement only; side to move, castling and en passant
     /// are still folded in by `key`, because they are a handful of cheap words
@@ -611,11 +612,45 @@ impl Position {
         if piece.kind == PieceKind::Pawn {
             self.pawn_key ^= piece_square_key(piece, square);
         }
-        self.board[square.index() as usize] = piece.index() as u8;
+        #[allow(clippy::cast_possible_truncation)] // Piece indices are 0..12.
+        let code = piece.index() as u8;
+        self.board[square.index() as usize] = code;
         self.pieces[piece.index()] |= square.bit();
         self.occupancy[piece.color.index()] |= square.bit();
         if piece.kind == PieceKind::King {
             self.kings[piece.color.index()] = square;
+        }
+    }
+
+    /// Move an unchanged piece between distinct squares after removing
+    /// any victim. Both endpoints affect the same bitboards and keys.
+    /// The caller maintains structure keys at the transition boundary.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the source does not contain the expected piece. In
+    /// debug builds, also checks that the destination is empty.
+    #[inline]
+    fn relocate(&mut self, piece: Piece, from: Square, to: Square) {
+        let index = piece.index();
+        assert_eq!(
+            usize::from(self.board[from.index() as usize]),
+            index,
+            "expected piece on relocation source"
+        );
+        debug_assert_eq!(self.board[to.index() as usize], EMPTY);
+        let changed = from.bit() | to.bit();
+        self.pieces[index] ^= changed;
+        self.occupancy[piece.color.index()] ^= changed;
+        self.board[to.index() as usize] = self.board[from.index() as usize];
+        self.board[from.index() as usize] = EMPTY;
+        let delta = piece_square_key(piece, from) ^ piece_square_key(piece, to);
+        self.piece_key ^= delta;
+        if piece.kind == PieceKind::Pawn {
+            self.pawn_key ^= delta;
+        }
+        if piece.kind == PieceKind::King {
+            self.kings[piece.color.index()] = to;
         }
     }
 
@@ -996,8 +1031,9 @@ impl Position {
     /// # Panics
     ///
     /// Panics in any build when incompatible or out-of-order undo data
-    /// leaves a recorded square unexpectedly empty; debug builds can
-    /// additionally trip the synchronized-board assertions.
+    /// leaves a recorded square empty or an ordinary move's destination
+    /// occupied by a different piece. Debug builds also check the board
+    /// indexes during restoration.
     pub fn unmake_move(&mut self, mv: Move, undo: Undo) {
         transition::unmake_move(self, mv, undo);
     }
@@ -1037,49 +1073,6 @@ impl Position {
     /// * `undo` - record returned by the matching [`Self::make_null`] call
     pub fn unmake_null(&mut self, undo: NullUndo) {
         transition::unmake_null(self, undo);
-    }
-
-    /// Used for deriving the next en-passant target after a pawn double
-    /// push.
-    ///
-    /// Internally generated positions retain the target only when an
-    /// opposing pawn attacks it. This supplies historical evidence before
-    /// the king-safety test decides the legal capture right.
-    ///
-    /// # Arguments
-    ///
-    /// * `moving` - piece that just moved
-    /// * `from` - move source square
-    /// * `to` - move destination square
-    ///
-    /// # Returns
-    ///
-    /// The skipped square when a pawn double push is geometrically
-    /// capturable by an enemy pawn, otherwise `None`.
-    fn double_push_hint(&self, moving: Piece, from: Square, to: Square) -> Option<Square> {
-        if moving.kind != PieceKind::Pawn || from.row().abs_diff(to.row()) != 2 {
-            return None;
-        }
-        let target = Square::from_file_row(from.file(), (from.row() + to.row()) / 2)?;
-        if self.pawn_attackers(target, moving.color.opposite()) != 0 {
-            Some(target)
-        } else {
-            None
-        }
-    }
-
-    /// Used for retrieving `color` pawns that attack `target` geometrically.
-    ///
-    /// # Arguments
-    ///
-    /// * `target` - square being attacked
-    /// * `color` - side owning the attacking pawns
-    ///
-    /// # Returns
-    ///
-    /// Bitboard of pawns of `color` attacking `target`.
-    fn pawn_attackers(&self, target: Square, color: Color) -> u64 {
-        movegen::pawn_attackers(self, target, color)
     }
 }
 

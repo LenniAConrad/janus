@@ -14,7 +14,8 @@ use std::sync::mpsc::{self, Receiver, SendError, SyncSender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-/// One owned task for the parked search leader or an injected test spawner.
+/// Owned closure supplied to an injected test spawner.
+#[cfg(test)]
 pub(super) type WorkerTask = Box<dyn FnOnce() + Send + 'static>;
 
 /// A test-supplied replacement for the spawn call on the current thread.
@@ -67,7 +68,7 @@ pub(super) fn spawn_named_worker(
     if let Some(spawner) = TEST_SPAWNER.get() {
         return spawner(name, Box::new(task));
     }
-    search_thread_builder().name(name.to_owned()).spawn(task)
+    worker_thread_builder().name(name.to_owned()).spawn(task)
 }
 
 /// Used for the stack each engine worker thread reserves.
@@ -75,49 +76,39 @@ pub(super) fn spawn_named_worker(
 /// Set explicitly so that neither a platform's default nor a caller's
 /// `RUST_MIN_STACK` decides it. The reserve allows for deep extensions,
 /// unoptimized builds and larger evaluators.
-const SEARCH_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
+const WORKER_THREAD_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Used for every engine worker thread: the input reader, perft, the
 /// alpha-beta and MCTS searches, and the alpha-beta helpers.
 ///
 /// # Returns
 ///
-/// A builder whose stack is [`SEARCH_THREAD_STACK_BYTES`].
-pub(super) fn search_thread_builder() -> thread::Builder {
-    thread::Builder::new().stack_size(SEARCH_THREAD_STACK_BYTES)
+/// A builder whose stack is [`WORKER_THREAD_STACK_BYTES`].
+pub(super) fn worker_thread_builder() -> thread::Builder {
+    thread::Builder::new().stack_size(WORKER_THREAD_STACK_BYTES)
 }
 
-/// A reusable OS thread with one bounded mailbox in each direction.
-///
-/// Its owner sends at most one job before taking the reply. The reply slot
-/// also lets a cancelled job finish while its owner is tearing the pool down.
-pub(super) struct ParkedWorker<T, R> {
+/// A reusable thread with a single task slot. The search leader returns the
+/// pool in its terminal event, so the next task can queue as soon as the
+/// coordinator receives that event, even before the leader parks again.
+pub(super) struct TaskThread<T> {
     /// Dropped before joining to wake an idle worker.
     tasks: Option<SyncSender<T>>,
-    /// Receives the result after the worker has finished touching job state.
-    replies: Receiver<R>,
     /// Present until the thread is shut down.
     handle: Option<JoinHandle<()>>,
 }
 
-impl<T: Send + 'static, R: Send + 'static> ParkedWorker<T, R> {
+impl<T: Send + 'static> TaskThread<T> {
     /// Spawns a named thread that parks until its next job.
-    pub(super) fn spawn(
-        name: &str,
-        mut run: impl FnMut(T) -> R + Send + 'static,
-    ) -> io::Result<Self> {
+    pub(super) fn spawn(name: &str, mut run: impl FnMut(T) + Send + 'static) -> io::Result<Self> {
         let (tasks, inbox) = mpsc::sync_channel(1);
-        let (outbox, replies) = mpsc::sync_channel(1);
         let handle = spawn_named_worker(name, move || {
             while let Ok(task) = inbox.recv() {
-                if outbox.send(run(task)).is_err() {
-                    break;
-                }
+                run(task);
             }
         })?;
         Ok(Self {
             tasks: Some(tasks),
-            replies,
             handle: Some(handle),
         })
     }
@@ -129,19 +120,46 @@ impl<T: Send + 'static, R: Send + 'static> ParkedWorker<T, R> {
             None => Err(SendError(task)),
         }
     }
-
-    /// Waits for the submitted job to finish or the thread to exit.
-    pub(super) fn wait(&self) -> Result<R, mpsc::RecvError> {
-        self.replies.recv()
-    }
 }
 
-impl<T, R> Drop for ParkedWorker<T, R> {
+impl<T> Drop for TaskThread<T> {
     fn drop(&mut self) {
         self.tasks.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+}
+
+/// Helpers return searchers to the leader through a dedicated reply slot.
+/// The thread joins before the receiver drops, and the slot can hold the
+/// one outstanding result during cancellation.
+pub(super) struct ParkedWorker<T, R> {
+    thread: TaskThread<T>,
+    replies: Receiver<R>,
+}
+
+impl<T: Send + 'static, R: Send + 'static> ParkedWorker<T, R> {
+    /// Spawns a worker whose owner takes each reply before the next submission.
+    pub(super) fn spawn(
+        name: &str,
+        mut run: impl FnMut(T) -> R + Send + 'static,
+    ) -> io::Result<Self> {
+        let (outbox, replies) = mpsc::sync_channel(1);
+        let thread = TaskThread::spawn(name, move |task| {
+            let _ = outbox.send(run(task));
+        })?;
+        Ok(Self { thread, replies })
+    }
+
+    /// Submits a job, returning ownership if the helper has exited.
+    pub(super) fn submit(&self, task: T) -> Result<(), SendError<T>> {
+        self.thread.submit(task)
+    }
+
+    /// Waits for the submitted job to finish or the helper to exit.
+    pub(super) fn wait(&self) -> Result<R, mpsc::RecvError> {
+        self.replies.recv()
     }
 }
 
@@ -280,8 +298,8 @@ where
 /// Used for clearing an alpha-beta pool exactly once per physical table
 /// allocation.
 ///
-/// With a shared table only the first worker clears it; local tables are
-/// cleared per worker. Every worker also clears its private learned state.
+/// A shared table is cleared once while all handles are idle. Every
+/// worker also clears its private learned state.
 ///
 /// # Arguments
 ///
@@ -291,18 +309,7 @@ pub(super) fn clear_alpha_beta_workers(
     workers: &mut [AlphaBeta<JanusEvaluator>],
     maintenance_workers: usize,
 ) {
-    let Some((first, rest)) = workers.split_first_mut() else {
-        return;
-    };
-    let shared = first.uses_shared_transposition_table();
-    first.clear_with_workers(maintenance_workers);
-    for worker in rest {
-        if shared {
-            worker.clear_worker_state();
-        } else {
-            worker.clear_with_workers(maintenance_workers);
-        }
-    }
+    AlphaBeta::clear_pool(workers, maintenance_workers);
 }
 
 /// Used for attempting to admit an idle pool's persistent search memory before

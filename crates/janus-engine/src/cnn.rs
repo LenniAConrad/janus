@@ -17,7 +17,7 @@
 //! requires exact EOF before constructing reusable inference buffers.
 //!
 //! This file holds the public surface: the error and metadata types, the
-//! prediction result, the [`CnnModel`] handle and its `Evaluator`
+//! prediction result, the [`CnnModel`] handle and its `MctsEvaluator`
 //! implementation. The container grammar and its size limits are in `parse`,
 //! the layer parameters, workspace and per-layer arithmetic in `layers`, and
 //! the encoding, trunk and head passes and output conversion in `inference`.
@@ -29,7 +29,7 @@ mod parse;
 pub use inference::{encode_position, raw_policy_index};
 
 use crate::bt4_encoding::{self, HISTORY};
-use crate::evaluator::{Evaluator, PolicyValue};
+use crate::evaluator::{Evaluator, MctsEvaluator, PolicyValue};
 use crate::history_window::HistoryWindow;
 use crate::loader_error::{check_buffer_len, loader_error, read_model_file};
 use inference::{
@@ -466,7 +466,9 @@ impl Evaluator for CnnModel {
     fn evaluate(&mut self, position: &Position) -> i32 {
         wdl_to_centipawns(self.evaluate_value(position))
     }
+}
 
+impl MctsEvaluator for CnnModel {
     /// Used for returning a normalized value plus logits for representable
     /// legal moves.
     ///

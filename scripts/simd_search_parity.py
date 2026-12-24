@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Require identical fixed-node upstream-NNUE search output across builds.
+"""Require identical fixed-node NNUE search output across builds.
 
 Runs the portable (pure scalar) Janus binary and one vector-backend binary
 (AVX2 via x86-64-v3, or AVX-512 via the explicit
@@ -17,8 +17,9 @@ difference in depth, nodes, score, principal variation, or best move fails
 the gate.
 
 Automatic discovery may skip (exit 0) when no CURRENT/BIG model is available.
-An explicit CLI or environment model path is binding: a missing file fails
-instead of substituting another model or skipping verification.
+An explicit CLI or environment model path is binding. SMALLNNUE requires
+an explicit path. Both engines must report the selected evaluator and the
+digest of the same network before their search lines can count.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import sys
 from typing import Optional
 
 from janus_tools import uci as uci_engine
+from janus_tools.artifact import sha256_file
 
 # Bench corpus shared with crates/janus-engine/examples/upstream_nnue_bench.rs.
 POSITION_FENS = (
@@ -85,13 +87,12 @@ def reported_backend(handshake: "list[str]", name: str) -> str:
             say which backend it compiled cannot be a party to a backend
             comparison, so this is refused rather than defaulted.
     """
-    for line in handshake:
-        if line.startswith(BACKEND_PREFIX):
-            return line[len(BACKEND_PREFIX) :].strip()
-    raise ParityError(
-        f"{name}: handshake names no NNUE backend, so it cannot be compared "
-        f"against another backend; tail={handshake[-6:]}"
-    )
+    names = [line.removeprefix(BACKEND_PREFIX).strip() for line in handshake if line.startswith(BACKEND_PREFIX)]
+    if not names:
+        raise ParityError(f"{name}: handshake names no NNUE backend, tail={handshake[-6:]}")
+    if len(names) != 1 or names[0] not in {"scalar", "avx2", "avx512", "avx512-vnni"}:
+        raise ParityError(f"{name}: expected one known NNUE backend, got {names!r}")
+    return names[0]
 
 
 def normalize_search_transcript(transcript: list[str]) -> list[str]:
@@ -115,7 +116,8 @@ def normalize_search_transcript(transcript: list[str]) -> list[str]:
 
 
 def search_signature(
-    executable: pathlib.Path, model: pathlib.Path, nodes: int, timeout: float
+    executable: pathlib.Path, model: pathlib.Path, nodes: int, timeout: float,
+    *, evaluator: str, expected_digest: str,
 ) -> "tuple[str, list[str]]":
     """Return one binary's reported backend and its fixed-node transcript.
 
@@ -127,19 +129,29 @@ def search_signature(
         engine.send("uci")
         handshake = engine.collect_until("uciok", timeout)
         backend = reported_backend(handshake, engine.name)
-        engine.send("setoption name Eval value UpstreamNNUE")
-        engine.send(f"setoption name Eval File value {model}")
+        try:
+            options = uci_engine.evaluator_options(evaluator, str(model.resolve()))
+        except SystemExit as error:
+            raise ParityError(str(error)) from error
+        for option in options:
+            engine.send(f"setoption name {option}")
+        engine.send("position startpos")
+        engine.send("eval")
         engine.send("isready")
         readiness = engine.collect_until("readyok", timeout)
-        errors = [line for line in readiness if "error" in line.lower()]
+        errors = [line for line in readiness if line.lower().startswith(
+            ("info string error", "info string invalid", "info string failed")
+        )]
         if errors:
             raise ParityError(f"{engine.name}: model load failed: {errors}")
-        if not any("loaded evaluator" in line for line in readiness):
-            raise ParityError(
-                f"{engine.name}: upstream NNUE evaluator did not report a "
-                f"successful load; tail={readiness[-6:]}"
-            )
-        signature: list[str] = []
+        prefix = "info string Eval File sha256 "
+        digests = {line.removeprefix(prefix) for line in readiness if line.startswith(prefix)}
+        if digests != {expected_digest}:
+            raise ParityError(f"{engine.name}: expected model SHA-256 {expected_digest}, got {sorted(digests)}")
+        scores = [line for line in readiness if line.startswith("info string eval ")]
+        if len(scores) != 1 or not re.fullmatch(rf"info string eval -?[0-9]+ raw -?[0-9]+ evaluator {evaluator}", scores[0]):
+            raise ParityError(f"{engine.name}: expected an evaluation from {evaluator}, got {scores!r}")
+        signature = scores
         for name, fen in POSITION_FENS:
             engine.send("ucinewgame")
             engine.send("isready")
@@ -222,7 +234,7 @@ def main() -> int:
         "--model",
         type=pathlib.Path,
         default=None,
-        help="CURRENT/BIG model path (default: $JANUS_NNUE_MODEL or models/)",
+        help="model path (CURRENT/BIG defaults to $JANUS_NNUE_MODEL or models/)",
     )
     parser.add_argument(
         "--nodes", type=int, default=50_000, help="fixed node budget per position"
@@ -233,7 +245,13 @@ def main() -> int:
         default=120.0,
         help="seconds allowed per protocol step and per search",
     )
+    parser.add_argument("--eval", choices=("UpstreamNNUE", "SMALLNNUE"), default="UpstreamNNUE",
+                        help="network family to verify (SMALLNNUE requires --model)")
     arguments = parser.parse_args()
+    if not 1 <= arguments.nodes < 2**64:
+        parser.error("--nodes must be a positive 64-bit node budget")
+    if arguments.eval == "SMALLNNUE" and arguments.model is None:
+        parser.error("SMALLNNUE requires an explicit --model")
     try:
         uci_engine.validate_timeout(arguments.timeout)
     except ValueError as error:
@@ -244,13 +262,16 @@ def main() -> int:
         if model is None:
             print("simd_search_parity: skipped (no CURRENT/BIG model available)")
             return 0
+        fingerprint = sha256_file(model)
         portable_backend, portable = search_signature(
-            arguments.portable, model, arguments.nodes, arguments.timeout
+            arguments.portable, model, arguments.nodes, arguments.timeout,
+            evaluator=arguments.eval, expected_digest=fingerprint,
         )
         vector_backend, vector = search_signature(
-            arguments.vector, model, arguments.nodes, arguments.timeout
+            arguments.vector, model, arguments.nodes, arguments.timeout,
+            evaluator=arguments.eval, expected_digest=fingerprint,
         )
-    except ParityError as error:
+    except (OSError, ParityError) as error:
         print(f"simd_search_parity: FAIL: {error}")
         return 1
     # The gate's claim is that a vector backend reproduces the scalar
@@ -286,7 +307,7 @@ def main() -> int:
         return 1
     print(
         f"simd_search_parity: OK ({len(POSITION_FENS)} positions, "
-        f"{arguments.nodes} nodes each, model {model.name}, "
+        f"{arguments.nodes} nodes each, {arguments.eval} model {model.name}, SHA-256 {fingerprint}, "
         f"{portable_backend} vs {vector_backend})"
     )
     return 0

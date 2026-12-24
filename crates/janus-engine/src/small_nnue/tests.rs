@@ -7,6 +7,7 @@
 
 use super::*;
 use crate::loader_error::mutation::{sweep, Shape};
+use crate::upstream_nnue::UpstreamNnueErrorKind;
 
 /// Used for locating the repository's small network.
 ///
@@ -305,7 +306,7 @@ fn forward_material_handles_full_range_serialized_biases() {
 /// Used for loading a complete byte image with caller-selected PSQT rows and a
 /// constant positional output, without requiring the repository model or float
 /// trainer.
-fn psqt_fixture(weights: &[i32], output: i32) -> SmallNnue {
+pub(super) fn psqt_fixture(weights: &[i32], output: i32) -> SmallNnue {
     SmallNnue::from_bytes(&psqt_model_bytes(weights, output))
         .expect("full-range PSQT weights are admitted")
 }
@@ -535,12 +536,93 @@ fn occupied_square_features_preserve_the_board_scan_order() {
         for (side, color) in sides.iter().zip([us, 1 - us]) {
             let king = find_king(&board, color);
             let expected: Vec<_> = board
-                .iter()
+                .pieces()
                 .enumerate()
-                .filter(|(_, piece)| **piece != 0)
-                .map(|(square, &piece)| half_ka_index(color, square, piece, king))
+                .filter(|(_, piece)| *piece != 0)
+                .map(|(square, piece)| half_ka_index(color, square, piece, king))
                 .collect();
             assert_eq!(side, &expected);
+        }
+    }
+}
+
+#[test]
+#[ignore = "loads the repository small network; run explicitly in release mode"]
+fn fixture_nnue_refresh_matches_full_inference_across_games_and_undos() {
+    use crate::evaluator::Evaluator;
+    use std::sync::Arc;
+
+    let Some(path) = small_model_or_skip() else {
+        return;
+    };
+    let network = Arc::new(SmallNnue::load(path).unwrap());
+    let mut evaluator = SmallNnueEvaluator::new(Arc::clone(&network));
+    let mut seed = 0x34cf_daaa_u32;
+    for _ in 0..24 {
+        let mut board = Position::start();
+        let mut history = Vec::new();
+        for _ in 0..160 {
+            let moves = board.legal_moves();
+            if moves.is_empty() {
+                break;
+            }
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let mv = moves[seed as usize % moves.len()];
+            let undo = board.make_move(mv).unwrap();
+            history.push((mv, undo));
+            assert_eq!(evaluator.evaluate(&board), network.predict(&board));
+        }
+        while let Some((mv, undo)) = history.pop() {
+            board.unmake_move(mv, undo);
+            assert_eq!(evaluator.evaluate(&board), network.predict(&board));
+        }
+    }
+}
+
+/// Check the two dense layers against file-order dot products. The final
+/// padding columns carry nonzero bytes and must contribute exactly zero.
+#[test]
+#[allow(clippy::cast_possible_truncation)]
+fn packed_stacks_match_file_order_with_extreme_biases_and_padding() {
+    let mut seed = 0x9032_15c5_u32;
+    let mut next = || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 24) as u8
+    };
+    for trial in 0..16 {
+        let mut bytes = architecture_hash().to_le_bytes().to_vec();
+        for (columns, rows) in [
+            (TRANSFORMED_DIMENSIONS, FC0_OUTPUT_DIMENSIONS),
+            (32, L3),
+            (L3, 1),
+        ] {
+            for i in 0..rows {
+                let bias = match (trial + i) % 8 {
+                    0 => i32::MIN,
+                    1 => i32::MAX,
+                    _ => i32::from(next()) * 37 - 4900,
+                };
+                bytes.extend_from_slice(&bias.to_le_bytes());
+            }
+            bytes.extend((0..columns * rows).map(|_| next()));
+        }
+        let stack = SmallLayerStack::read(&mut Cursor::new(&bytes)).unwrap();
+        for _ in 0..32 {
+            let input = std::array::from_fn(|_| next() & 127);
+            let mut first = [0; FC0_OUTPUT_DIMENSIONS];
+            stack.fc0.forward_into(&input.map(i32::from), &mut first);
+            let mut hidden = [0; L2 * 2];
+            for i in 0..L2 {
+                hidden[i] = squared_clipped_relu(first[i]);
+                hidden[i + L2] = clipped_relu(first[i]);
+            }
+            let mut second = [0; L3];
+            stack.fc1.forward_into(&hidden, &mut second);
+            let output = stack.fc2.forward_single(&second.map(clipped_relu));
+            assert_eq!(
+                stack.propagate(&input),
+                add_forward_material(output, first[L2])
+            );
         }
     }
 }

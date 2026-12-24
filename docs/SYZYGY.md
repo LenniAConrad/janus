@@ -153,14 +153,23 @@ summed over the search threads.
 
 All workers share the `SyzygyCache` budget. Janus buffers small tables
 (up to 256 KiB, also capped at one sixteenth of the budget) and reads larger
-tables by offset. Parsed headers, whole-file buffers, and cached disk ranges
-compete in the same least-recently-used cache. The disk path fetches sparse
-index and block length entries as needed. The registry keeps at most 16
-tablebase files open for these reads. Active probes can finish using entries
-evicted from the cache.
+tables by offset. When parsing a disk-backed table, Janus reads up to
+64 KiB once and fetches any remaining header fields as needed. The temporary
+buffer is released after parsing.
+
+Parsed headers, whole-file buffers and disk ranges compete in the same
+least-recently-used cache. Sparse indexes, block lengths and compressed
+blocks share 4 KiB pages. Blocks larger than a page use their own range.
+With a zero budget, probes read the requested data without retaining it.
+The registry keeps at most 16 tablebase files open. Active probes can
+finish using entries evicted from the cache. Each worker reuses its own
+move lists while resolving captures and pawn moves.
 
 The first access to a table can still perform I/O during search. Keep the
 installed files immutable while the engine is using them and reconfigure
 `SyzygyPath` after replacing a set. Alpha-beta ranks an eligible single-line
 root once and shares the ranking with helpers. The leader counts those
-probes in `tbhits`. With `Threads=1`, the search remains deterministic.
+probes in `tbhits`. Before using the ranking, a worker checks the board
+and clocks, reversible history, allowed moves, line count, table registry
+and probe settings. On a mismatch it searches its own legal subset and
+probes it if eligible. With `Threads=1`, the search remains deterministic.

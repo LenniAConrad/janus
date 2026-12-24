@@ -34,6 +34,14 @@ pub struct RootFilter {
 }
 
 impl Prober {
+    /// Root ranking only depends on the reversible suffix of the game.
+    pub(crate) fn root_history<'a>(root: &Position, history: &'a [u64]) -> &'a [u64] {
+        let start = history
+            .len()
+            .saturating_sub(usize::from(root.halfmove_clock()));
+        &history[start..]
+    }
+
     /// Used for ranking and filtering the root moves of an in-table
     /// position.
     ///
@@ -72,14 +80,17 @@ impl Prober {
             return None;
         }
 
-        let start = history
-            .len()
-            .saturating_sub(usize::from(root.halfmove_clock()));
-        let history = &history[start..];
-        let (ranks, dtz_available) = match self.rank_with_dtz(root, legal, history) {
-            Some(ranks) => (ranks, true),
-            None => (self.rank_with_wdl(root, legal, history)?, false),
-        };
+        let history = Self::root_history(root, history);
+        let mut position = root.clone();
+        let mut ranks = Vec::with_capacity(legal.len());
+        let dtz_available = self
+            .rank_with_dtz(&mut position, legal, history, &mut ranks)
+            .is_some();
+        if !dtz_available {
+            // Every attempted move has been undone, including the failing one.
+            ranks.clear();
+            self.rank_with_wdl(&mut position, legal, history, &mut ranks)?;
+        }
 
         let best = ranks.iter().copied().max()?;
         let moves: Vec<Move> = legal
@@ -105,33 +116,33 @@ impl Prober {
     ///
     /// # Arguments
     ///
-    /// * `root` - root position
+    /// * `position` - root position, restored on return
     /// * `legal` - legal root moves to rank
     /// * `history` - reversible pre-root keys, oldest first
+    /// * `ranks` - receives ranks in move order, possibly incomplete on failure
     ///
     /// # Returns
     ///
-    /// One rank per move, or `None` when any probe failed.
+    /// `None` when any probe failed.
     pub(super) fn rank_with_dtz(
         &mut self,
-        root: &Position,
+        position: &mut Position,
         legal: &[Move],
         history: &[u64],
-    ) -> Option<Vec<i32>> {
-        let cnt50 = i32::from(root.halfmove_clock());
+        ranks: &mut Vec<i32>,
+    ) -> Option<()> {
+        let cnt50 = i32::from(position.halfmove_clock());
         // At higher clocks the distance already distinguishes positive ranks.
         // This bounds the history scan to the active fifty-move window.
-        let repeated = cnt50 < 99 && has_repeated(history, root.key());
-        let mut position = root.clone();
-        let mut ranks = Vec::with_capacity(legal.len());
+        let repeated = cnt50 < 99 && has_repeated(history, position.key());
         for mv in legal {
             let undo = position.make_move(*mv).ok()?;
-            let dtz = self.move_dtz(&mut position, history);
+            let dtz = self.move_dtz(position, history);
             position.unmake_move(*mv, undo);
             let dtz = dtz?;
             ranks.push(rank_from_dtz(dtz, cnt50, repeated));
         }
-        Some(ranks)
+        Some(())
     }
 
     /// Used for computing one root move's DTZ from the root's viewpoint.
@@ -169,34 +180,34 @@ impl Prober {
     ///
     /// # Arguments
     ///
-    /// * `root` - root position
+    /// * `position` - root position, restored on return
     /// * `legal` - legal root moves to rank
     /// * `history` - reversible pre-root keys, oldest first
+    /// * `ranks` - receives ranks in move order, possibly incomplete on failure
     ///
     /// # Returns
     ///
-    /// One rank per move, or `None` when any probe failed.
+    /// `None` when any probe failed.
     pub(super) fn rank_with_wdl(
         &mut self,
-        root: &Position,
+        position: &mut Position,
         legal: &[Move],
         history: &[u64],
-    ) -> Option<Vec<i32>> {
-        let mut position = root.clone();
-        let mut ranks = Vec::with_capacity(legal.len());
+        ranks: &mut Vec<i32>,
+    ) -> Option<()> {
         for mv in legal {
             let undo = position.make_move(*mv).ok()?;
-            let wdl = if let Some(outcome) = rule_boundary_outcome(&position, history) {
+            let wdl = if let Some(outcome) = rule_boundary_outcome(position, history) {
                 Some(outcome.negate())
             } else {
-                self.wdl_search(&mut position, false)
+                self.wdl_search(position, false)
                     .ok()
                     .map(|(wdl, _)| wdl.negate())
             };
             position.unmake_move(*mv, undo);
             ranks.push(rank_from_wdl(wdl?));
         }
-        Some(ranks)
+        Some(())
     }
 }
 

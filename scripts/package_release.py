@@ -77,23 +77,11 @@ GUIDES = (
     "docs/SYZYGY.md",
     "docs/UCI_QUICKSTART.md",
     "docs/USER_GUIDE.md",
-    "docs/screenshots/README.md",
 )
-#: Recorded illustration and editable source linked by the shipped documentation.
-DOC_ASSETS = (
-    "docs/screenshots/janus-terminal.png",
-    "docs/screenshots/janus-terminal.svg",
-    "docs/screenshots/janus-terminal.txt",
-)
-#: Editable identity assets required by the README.
-BRAND_ASSETS = (
-    "assets/janus-banner.svg",
-    "assets/janus-official-logo.svg",
-    "assets/janus-social-preview.png",
-    "assets/janus-social-preview.svg",
-)
+#: The only image linked from the current README.
+BRAND_ASSETS = ("assets/janus-official-logo.svg",)
 #: Complete current package layout; DOCUMENTS remains the historical layout.
-PACKAGE_DOCUMENTS = (*DOCUMENTS, *GUIDES, *DOC_ASSETS, *BRAND_ASSETS, "scripts/build/README.md")
+PACKAGE_DOCUMENTS = (*DOCUMENTS, *GUIDES, *BRAND_ASSETS, "scripts/build/README.md")
 MAGIC = {
     "linux": (b"\x7fELF",),
     "macos": (b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe"),
@@ -106,7 +94,7 @@ ELF_MACHINES = {62: "x86_64", 183: "aarch64"}
 PE_MACHINES = {0x8664: "x86_64", 0xAA64: "aarch64"}
 MACH_O_CPU_TYPES = {0x01000007: "x86_64", 0x0100000C: "aarch64"}
 # The README template's sentence naming the snapshot's release date.
-README_DATE = re.compile(r"This source snapshot is release `(\d{4}-\d{2}-\d{2})`")
+README_DATE = re.compile(r"(?:Source for|This source snapshot is) release `(\d{4}-\d{2}-\d{2})`")
 # A release date as archive names spell it: four-digit year, two-digit month and
 # day. `strptime` alone also takes `2026-1-4`, which would name the archives
 # `janus-2026-1-4-*` while the README says `2026-01-04`.

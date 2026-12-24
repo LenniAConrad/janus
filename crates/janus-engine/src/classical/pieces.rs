@@ -12,10 +12,11 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use super::geometry::{
-    bit_count, center_squares, diagonal_attacks, file_mask, king_distance, knight_attacks,
-    lone_square, orthogonal_attacks, pawn_attack_mask, pawn_push_mask, rank_mask, relative_rank,
-    same_flank, square_offset,
+    bit_count, file_mask, king_distance, knight_attacks, lone_square, pawn_attack_mask,
+    pawn_push_mask, rank_mask, relative_rank, same_flank,
 };
+#[cfg(test)]
+use super::geometry::{diagonal_attacks, orthogonal_attacks};
 use super::trace::Trace;
 use super::weights::{slot, Weights};
 #[cfg(test)]
@@ -144,36 +145,28 @@ fn space_area() -> &'static [u64; 2] {
 /// # Arguments
 ///
 /// * `position` - position holding the rooks
-/// * `file_pawns` - per-file pawn counts indexed by [`Color::index`]
+/// * `pawn_files` - occupied pawn files indexed by [`Color::index`]
 ///
 /// # Returns
 ///
 /// White-relative rook-file score.
 pub(super) fn rook_files(
     position: &Position,
-    file_pawns: [[u8; 8]; 2],
+    pawn_files: [u8; 2],
     weights: &impl Weights,
     trace: &mut impl Trace,
 ) -> i32 {
     let mut score = 0;
     for color in [Color::White, Color::Black] {
         let sign = color_sign(color);
-        let own = color.index();
-        let enemy = color.opposite().index();
-        let rooks = position.piece_bitboard(Piece::new(color, PieceKind::Rook));
-        for square in Square::in_bitboard(rooks) {
-            let file = usize::from(square.file());
-            if file_pawns[own][file] == 0 {
-                score += sign
-                    * if file_pawns[enemy][file] == 0 {
-                        trace.flat(slot::ROOK_OPEN_FILE, f64::from(sign));
-                        *weights.rook_open_file()
-                    } else {
-                        trace.flat(slot::ROOK_SEMI_OPEN_FILE, f64::from(sign));
-                        *weights.rook_semi_open_file()
-                    };
-            }
-        }
+        let own = u64::from_ne_bytes([pawn_files[color.index()]; 8]);
+        let enemy = u64::from_ne_bytes([pawn_files[color.opposite().index()]; 8]);
+        let rooks = position.piece_bitboard(Piece::new(color, PieceKind::Rook)) & !own;
+        let open = sign * bit_count(rooks & !enemy);
+        let semi_open = sign * bit_count(rooks & enemy);
+        trace.flat(slot::ROOK_OPEN_FILE, f64::from(open));
+        trace.flat(slot::ROOK_SEMI_OPEN_FILE, f64::from(semi_open));
+        score += open * *weights.rook_open_file() + semi_open * *weights.rook_semi_open_file();
     }
     score
 }
@@ -397,13 +390,12 @@ pub(super) fn piece_activity(
     let own = position.color_occupancy(color);
     let own_pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
     let enemy_pawns = position.piece_bitboard(Piece::new(enemy, PieceKind::Pawn));
-    let own_pawn_attacks = maps.by_kind[side][PieceKind::Pawn.index()];
     let enemy_pawn_attacks = maps.by_kind[enemy.index()][PieceKind::Pawn.index()];
     let mut middle = 0;
     let mut ending = 0;
 
     if matches!(kind, PieceKind::Knight | PieceKind::Bishop) {
-        if is_outpost(color, square, own_pawn_attacks, enemy_pawn_attacks) {
+        if maps.outposts[side] & square.bit() != 0 {
             let bonus = if kind == PieceKind::Knight {
                 trace.add(slot::KNIGHT_OUTPOST_MG, sign, 0.0);
                 trace.add(slot::KNIGHT_OUTPOST_EG, 0.0, sign);
@@ -434,7 +426,7 @@ pub(super) fn piece_activity(
             middle += bonus.0;
             ending += bonus.1;
         }
-        if minor_behind_pawn(position, color, square) {
+        if pawn_push_blockers(color, own_pawns) & square.bit() != 0 {
             trace.add(slot::MINOR_BEHIND_PAWN_MG, sign, 0.0);
             middle += *weights.minor_behind_pawn_mg();
             trace.add(slot::MINOR_BEHIND_PAWN_EG, 0.0, sign);
@@ -468,7 +460,7 @@ pub(super) fn piece_activity(
             middle -= penalty;
             ending -= penalty / 2;
             let pawn_occupancy = own_pawns | enemy_pawns;
-            if bit_count(diagonal_attacks(square, pawn_occupancy) & center_squares()) >= 2 {
+            if controls_both_center_squares(square, pawn_occupancy) {
                 trace.add(slot::BISHOP_LONG_DIAGONAL_MG, sign, 0.0);
                 middle += *weights.bishop_long_diagonal_mg();
                 trace.add(slot::BISHOP_LONG_DIAGONAL_EG, 0.0, sign);
@@ -580,6 +572,14 @@ pub(super) fn side_threats<const CANDIDATE_THREATS: bool>(
     score_side_threats::<CANDIDATE_THREATS, _, _>(position, attacks, color, &Release, &mut NoTrace)
 }
 
+/// Split a single queen's existing attacks into diagonal and straight rays.
+/// With promoted queens the per-kind map can mix sources, so callers must
+/// first check that the defending side has exactly one queen.
+fn queen_slider_rays(queen: Square, attacks: u64) -> (u64, u64) {
+    let cross = file_mask(queen.file()) | rank_mask(queen.rank());
+    (attacks & !cross, attacks & cross)
+}
+
 /// Used for computing the middlegame/endgame threat pair earned by one
 /// attacker color.
 ///
@@ -587,7 +587,7 @@ pub(super) fn side_threats<const CANDIDATE_THREATS: bool>(
 /// non-pawn enemies, typed rook attacks on weak enemies, hanging and
 /// restricted squares, safe pawn attacks, threats created by safe pawn
 /// pushes, and safe knight or doubly supported slider pressure against the
-/// first enemy queen. An enemy is strongly protected when guarded by a pawn
+/// sole enemy queen. An enemy is strongly protected when guarded by a pawn
 /// or defended at least twice while not attacked at least twice.
 ///
 /// # Arguments
@@ -725,11 +725,10 @@ fn score_side_threats<const CANDIDATE_THREATS: bool, W: Weights, T: Trace>(
         middle += bit_count(safe_knight_pressure) * queen_knight_weight.0;
         ending += bit_count(safe_knight_pressure) * queen_knight_weight.1;
 
-        let occupancy = position.occupancy();
-        let slider_pressure = (attacks.by_kind[side][PieceKind::Bishop.index()]
-            & diagonal_attacks(queen, occupancy)
-            | attacks.by_kind[side][PieceKind::Rook.index()]
-                & orthogonal_attacks(queen, occupancy))
+        let (diagonal, straight) =
+            queen_slider_rays(queen, attacks.by_kind[enemy_side][PieceKind::Queen.index()]);
+        let slider_pressure = (attacks.by_kind[side][PieceKind::Bishop.index()] & diagonal
+            | attacks.by_kind[side][PieceKind::Rook.index()] & straight)
             & attacks.attacked_twice[side]
             & safe;
         let queen_slider_weight = if CANDIDATE_THREATS {
@@ -886,31 +885,6 @@ fn rook_threat<const CANDIDATE_THREATS: bool, W: Weights, T: Trace>(
     }
 }
 
-/// Used for testing whether a minor occupies a pawn-backed square immune to
-/// enemy pawns.
-///
-/// # Arguments
-///
-/// * `color` - color owning the minor
-/// * `square` - minor's square
-/// * `own_pawn_attacks` - squares defended by the color's pawns
-/// * `enemy_pawn_attacks` - squares attacked by enemy pawns
-///
-/// # Returns
-///
-/// `true` when the square is pawn-defended, not pawn-attacked, and on the
-/// color-relative fourth through sixth ranks.
-pub(super) fn is_outpost(
-    color: Color,
-    square: Square,
-    own_pawn_attacks: u64,
-    enemy_pawn_attacks: u64,
-) -> bool {
-    square.bit() & own_pawn_attacks != 0
-        && square.bit() & enemy_pawn_attacks == 0
-        && (3..=5).contains(&relative_rank(color, square))
-}
-
 /// Used for building every pawn-backed outpost square on the color-relative
 /// fourth through sixth ranks.
 ///
@@ -931,22 +905,32 @@ pub(super) fn outpost_mask(color: Color, own_pawn_attacks: u64, enemy_pawn_attac
     ranks & own_pawn_attacks & !enemy_pawn_attacks
 }
 
-/// Used for testing whether a minor is directly behind one of its own pawns.
-///
-/// # Arguments
-///
-/// * `position` - position holding the pawns
-/// * `color` - color owning the minor
-/// * `square` - minor's square
-///
-/// # Returns
-///
-/// `true` when an own pawn stands on the square directly in front.
-pub(super) fn minor_behind_pawn(position: &Position, color: Color, square: Square) -> bool {
-    let row_delta = if color == Color::White { -1 } else { 1 };
-    square_offset(square, 0, row_delta).is_some_and(|pawn_square| {
-        position.piece_at(pawn_square) == Some(Piece::new(color, PieceKind::Pawn))
-    })
+/// Only bishops outside the center on a long diagonal can attack two
+/// central squares. Walk from each near center square toward its corner.
+/// A pawn on the near square blocks the second hit. A pawn on the far
+/// square is itself attacked, so it never belongs in the blocker mask.
+static CENTER_BLOCKERS: [u64; 64] = {
+    let mut masks = [0; 64];
+    let mut step = 1;
+    while step <= 3 {
+        // From d5, e5, d4 and e4 respectively, with a8 at index zero.
+        let nw = 27 - 9 * step;
+        let ne = 28 - 7 * step;
+        let sw = 35 + 7 * step;
+        let se = 36 + 9 * step;
+        masks[nw] = masks[nw + 9] | (1 << (nw + 9));
+        masks[ne] = masks[ne + 7] | (1 << (ne + 7));
+        masks[sw] = masks[sw - 7] | (1 << (sw - 7));
+        masks[se] = masks[se - 9] | (1 << (se - 9));
+        step += 1;
+    }
+    masks
+};
+
+/// The activity term considers only pawns as diagonal blockers.
+fn controls_both_center_squares(bishop: Square, pawns: u64) -> bool {
+    let blockers = CENTER_BLOCKERS[usize::from(bishop.index())];
+    blockers != 0 && blockers & pawns == 0
 }
 
 /// Used for penalizing a low-mobility bishop obstructed by same-color
@@ -1106,10 +1090,105 @@ pub(super) fn bishop_pawn_term(position: &Position, phase: i32, scale_percent: i
 /// # Returns
 ///
 /// `squares` shifted one rank against `color`'s advance.
-#[cfg(test)]
 const fn pawn_push_blockers(color: Color, squares: u64) -> u64 {
     match color {
         Color::White => squares << 8,
         Color::Black => squares >> 8,
+    }
+}
+
+/// Sweep blockers on each ray family independently, with mixed blockers
+/// on the other family. A queen's map includes the first blocker on each ray.
+#[test]
+fn queen_ray_split_matches_slider_attacks() {
+    for queen in Square::in_bitboard(u64::MAX) {
+        let diagonal = diagonal_attacks(queen, 0);
+        let straight = orthogonal_attacks(queen, 0);
+        for rays in [diagonal, straight] {
+            let fixed = (diagonal | straight) & !rays & 0x5a3c_9669_3ca5_69c3;
+            let mut subset = 0_u64;
+            loop {
+                let occupied = fixed | subset;
+                let bishop = diagonal_attacks(queen, occupied);
+                let rook = orthogonal_attacks(queen, occupied);
+                assert_eq!(
+                    queen_slider_rays(queen, bishop | rook),
+                    (bishop, rook),
+                    "{queen:?}, blockers {occupied:#018x}"
+                );
+                subset = subset.wrapping_sub(rays) & rays;
+                if subset == 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// The c2 bishop and e1 rook both reach e4, on the c6 queen's diagonal.
+/// A second black queen must disable this bonus in both weight tables.
+#[test]
+fn slider_pressure_requires_one_defending_queen() -> Result<(), janus_core::CoreError> {
+    for (fen, release, candidate) in [
+        ("7k/8/8/8/8/8/2B5/K3R3 w - - 0 1", 0, 0),
+        ("7k/8/2q5/8/8/8/2B5/K3R3 w - - 0 1", 5, 2),
+        ("q6k/8/2q5/8/8/8/2B5/K3R3 w - - 0 1", 0, 0),
+    ] {
+        let position = Position::from_fen(fen)?;
+        let maps = AttackMaps::build(&position);
+        // Restricted squares affect only the middlegame score.
+        assert_eq!(
+            side_threats::<false>(&position, &maps, Color::White).1,
+            release
+        );
+        assert_eq!(
+            side_threats::<true>(&position, &maps, Color::White).1,
+            candidate
+        );
+    }
+    Ok(())
+}
+
+/// Check every subset of the diagonals, including a blocker on either
+/// center square and bishops that already stand in the center.
+#[test]
+fn bishop_center_coverage_matches_diagonal_attacks() {
+    use super::geometry::center_squares;
+
+    for bishop in Square::in_bitboard(u64::MAX) {
+        let rays = diagonal_attacks(bishop, 0);
+        let mut pawns = 0_u64;
+        loop {
+            let hits = diagonal_attacks(bishop, pawns) & center_squares();
+            assert_eq!(
+                controls_both_center_squares(bishop, pawns),
+                hits.count_ones() >= 2,
+                "{bishop:?}, pawns {pawns:#018x}"
+            );
+            pawns = pawns.wrapping_sub(rays) & rays;
+            if pawns == 0 {
+                break;
+            }
+        }
+    }
+}
+
+/// Compare both minor-piece geometry lookups with board coordinates.
+#[test]
+fn minor_geometry_matches_coordinates_on_every_square_pair() {
+    use super::geometry::square_offset;
+
+    for square in Square::in_bitboard(u64::MAX) {
+        for other in Square::in_bitboard(u64::MAX) {
+            let files = square.file().abs_diff(other.file());
+            let rows = square.row().abs_diff(other.row());
+            assert_eq!(king_distance(square, other), i32::from(files.max(rows)));
+            for (color, step) in [(Color::White, -1), (Color::Black, 1)] {
+                assert_eq!(
+                    pawn_push_blockers(color, other.bit()) & square.bit() != 0,
+                    square_offset(square, 0, step) == Some(other)
+                );
+            }
+        }
     }
 }

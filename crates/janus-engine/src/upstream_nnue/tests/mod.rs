@@ -4,24 +4,77 @@
 //! Model-backed cases are `#[ignore]`d because they load the large
 //! repository Stockfish network; run them explicitly in release mode.
 
-use super::half_ka::{
-    king_bucket, write_half_ka_accumulator_delta, write_half_ka_psqt_delta,
-    HALF_KA_REFRESH_CACHE_ENTRIES,
-};
-use super::network::{
-    add_i8_features, apply_i8_feature_delta, write_combined_perspective_features,
-    write_perspective_features,
-};
-use super::reader::LebReader;
-use super::threat_tables::threat_row_support;
-use super::threats::{
+use super::accumulation::{add_i8_features, apply_feature_delta};
+use super::contacts::{
     active_threat_instances, append_threats_from, contact_targets, project_threat_instances,
-    stockfish_occupancy_of, visit_threat_contacts_from, Placement, StepDelta, ThreatInstance,
+    stockfish_occupancy_of, visit_threat_contacts_from, Placement, ThreatInstance,
     DIRECTION_TOWARD_HIGHER, KNIGHT_ATTACKS, MAX_ACTIVE_THREATS, PAWN_ATTACKS, RAY_MASKS,
 };
+use super::half_ka::{
+    king_bucket, write_half_ka_accumulator_delta, write_half_ka_psqt_delta, HalfKaRefreshCache,
+    HalfKaSlot, HALF_KA_REFRESH_CACHE_ENTRIES,
+};
+use super::network::{write_combined_perspective_features, write_perspective_features};
+use super::reader::LebReader;
+use super::threat_delta::StepDelta;
+use super::threat_tables::threat_row_support;
+use super::threats::ThreatSlot;
 use super::*;
 #[cfg(janus_research_tools)]
 use std::time::Instant;
+
+/// Pin the external encoding independently of the feature and move helpers.
+#[test]
+fn stockfish_board_packs_piece_codes_in_a1_order() {
+    let position = Position::start();
+    let board = stockfish_board(&position);
+    assert_eq!(std::mem::size_of::<StockfishBoard>(), 64);
+    assert_eq!(&board.codes[..8], &[4, 2, 3, 5, 6, 3, 2, 4]);
+    assert_eq!(&board.codes[8..16], &[1; 8]);
+    assert_eq!(&board.codes[16..48], &[0; 32]);
+    assert_eq!(&board.codes[48..56], &[9; 8]);
+    assert_eq!(&board.codes[56..], &[12, 10, 11, 13, 14, 11, 10, 12]);
+    for (square, code) in board.pieces().enumerate() {
+        assert_eq!(board.piece(square), code);
+    }
+}
+
+/// A wrong identity must fail before an untrusted description can be read.
+/// At the exact size limit the next field must remain available.
+#[test]
+fn shared_preamble_preserves_error_categories_and_cursor_boundaries() {
+    use UpstreamNnueErrorKind::{InvalidFormat, ResourceLimit, UnsupportedArchitecture};
+
+    for format in [
+        NetworkFormat::CurrentBig,
+        NetworkFormat::Small,
+        NetworkFormat::Sf19,
+    ] {
+        let mut bytes = Vec::new();
+        let read = |input: &[u8]| Cursor::new(input).read_preamble(format, 7, 11);
+        bytes.extend_from_slice(&7_u32.to_le_bytes());
+        bytes.extend_from_slice(&11_u32.to_le_bytes());
+        bytes.extend_from_slice(&1_048_577_i32.to_le_bytes());
+        bytes[0] = 8;
+        assert_eq!(read(&bytes).unwrap_err().kind(), InvalidFormat);
+        bytes[0] = 7;
+        bytes[4] = 12;
+        assert_eq!(read(&bytes).unwrap_err().kind(), UnsupportedArchitecture);
+        bytes[4] = 11;
+        assert_eq!(read(&bytes).unwrap_err().kind(), ResourceLimit);
+
+        bytes[8..].copy_from_slice(&1_048_576_i32.to_le_bytes());
+        bytes.resize(12 + 1_048_576, b'x');
+        bytes.extend_from_slice(&13_u32.to_le_bytes());
+        let mut cursor = Cursor::new(&bytes);
+        let text = cursor.read_preamble(format, 7, 11).unwrap();
+        assert_eq!(text.len(), 1_048_576);
+        assert_eq!(cursor.read_u32("transformer").unwrap(), 13);
+        assert!(cursor.is_at_end());
+        bytes[12] = 0xff;
+        assert_eq!(read(&bytes).unwrap_err().kind(), InvalidFormat);
+    }
+}
 
 /// HalfKA refresh caches, header detection, sparse and direct first-layer propagation checks.
 mod half_ka_sparse;
@@ -182,7 +235,7 @@ fn assert_threat_enumeration_matches_scalar(
 ///
 /// The features in the format's deterministic order.
 fn active_threats_scalar_scan(
-    board: &[usize; 64],
+    board: &StockfishBoard,
     perspective: usize,
     tables: &ThreatTables,
 ) -> ActiveFeatures<MAX_ACTIVE_THREATS> {
@@ -193,7 +246,7 @@ fn active_threats_scalar_scan(
         for piece_type in PAWN..KING {
             let attacker = make_piece(color, piece_type);
             for from in 0..64 {
-                if board[from] == attacker {
+                if board.piece(from) == attacker {
                     append_threats_from(
                         Placement::of(board),
                         perspective,
@@ -245,7 +298,7 @@ fn assert_lazy_special_transition(network: &Arc<UpstreamNnue>, fen: &str, move_t
     let mut evaluator = evaluator_with_forced_incremental_state(network, &position, 4);
     assert_eq!(
         evaluator.evaluate_at(&position, 0),
-        network.evaluate_centipawns(&position),
+        network.evaluate_internal_units(&position),
         "root {fen}"
     );
     let root_state = evaluator.search.first().unwrap();
@@ -279,7 +332,7 @@ fn assert_lazy_special_transition(network: &Arc<UpstreamNnue>, fen: &str, move_t
 
     assert_eq!(
         evaluator.evaluate_at(&position, 1),
-        network.evaluate_centipawns(&position),
+        network.evaluate_internal_units(&position),
         "child {fen} {move_text}"
     );
     let materialized = evaluator.search.first().unwrap();
@@ -310,7 +363,7 @@ fn assert_lazy_special_transition(network: &Arc<UpstreamNnue>, fen: &str, move_t
 
     assert_eq!(
         evaluator.evaluate_at(&position, 1),
-        network.evaluate_centipawns(&position),
+        network.evaluate_internal_units(&position),
         "repeated child {fen} {move_text}"
     );
     let repeated = evaluator.search.first().unwrap();
@@ -340,7 +393,7 @@ fn assert_incremental_seeded_walk(network: &Arc<UpstreamNnue>, fen: &str, mut ra
     assert!(evaluator.uses_incremental_search_state(), "root {fen}");
     assert_eq!(
         evaluator.evaluate_at(&position, 0),
-        network.evaluate_centipawns(&position)
+        network.evaluate_internal_units(&position)
     );
     for ply in 1..64 {
         let legal = position.legal_moves();
@@ -355,7 +408,7 @@ fn assert_incremental_seeded_walk(network: &Arc<UpstreamNnue>, fen: &str, mut ra
         evaluator.move_played(&position, mv, undo, ply);
         assert_eq!(
             evaluator.evaluate_at(&position, ply),
-            network.evaluate_centipawns(&position),
+            network.evaluate_internal_units(&position),
             "seeded walk {fen}, ply {ply}, move {mv}"
         );
     }

@@ -304,11 +304,15 @@ fn hoisted_outpost_sets_match_the_recomputed_mask() {
         let position = Position::from_fen(fen).unwrap();
         let maps = AttackMaps::build(&position);
         for color in [Color::White, Color::Black] {
-            let expected = outpost_mask(
-                color,
-                maps.by_kind[color.index()][PieceKind::Pawn.index()],
-                maps.by_kind[color.opposite().index()][PieceKind::Pawn.index()],
-            );
+            let own = maps.by_kind[color.index()][PieceKind::Pawn.index()];
+            let enemy = maps.by_kind[color.opposite().index()][PieceKind::Pawn.index()];
+            // Keep the original per-square test independent of the rank masks.
+            let mut expected = 0;
+            for square in Square::in_bitboard(own & !enemy) {
+                if (3..=5).contains(&relative_rank(color, square)) {
+                    expected |= square.bit();
+                }
+            }
             assert_eq!(
                 maps.outposts[color.index()],
                 expected,
@@ -697,4 +701,18 @@ fn safe_checks_respect_source_and_destination_occupancy() {
         fixture_safe_checks(defender_occupied, Color::White),
         [2, 0, 0, 0]
     );
+}
+
+/// Recompute the nearest file with the former outward scan.
+#[test]
+fn king_to_pawn_distance_matches_every_file_mask() {
+    for files in 0..=u8::MAX {
+        for file in 0..8 {
+            let king = 1_u8 << file;
+            let expected = (0..8)
+                .find(|distance| files & ((king << distance) | (king >> distance)) != 0)
+                .unwrap_or(7);
+            assert_eq!(nearest_occupied_file_distance(files, file), expected);
+        }
+    }
 }

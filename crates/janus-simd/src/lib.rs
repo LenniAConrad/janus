@@ -162,6 +162,9 @@ use vector::VectorBackend;
 /// Implementations must agree bit for bit for the documented input shapes
 /// and value domains. Callers provide matching slices even in release builds.
 pub trait Backend {
+    /// Whether a padded dense input can avoid a scalar tail in this kernel.
+    const PREFERS_PADDED_INPUT: bool = false;
+
     /// Adds `weight * value` for one sign-extended `i8` row into an
     /// accumulator.
     ///
@@ -245,6 +248,19 @@ pub trait Backend {
     /// bytes, or when an activation exceeds 127.
     fn fc0_quads_into(output: &mut [i32; QUAD_OUTPUTS], activations: &[u8], weights: &[u8]);
 
+    /// Accumulate a dense 16 or 32 output layer into its initial biases.
+    ///
+    /// Each four adjacent unsigned activations in 0..=127 multiply four
+    /// signed bytes per output lane. The weights have the same ordering
+    /// as [`Self::fc0_quads_into`], with `N` outputs per input quad. Each
+    /// dot product adds to the corresponding output with wrapping arithmetic.
+    ///
+    /// # Panics
+    ///
+    /// Panics unless N is 16 or 32. Debug builds also check activation
+    /// bounds, complete input quads and the weight count.
+    fn dense_quads_into<const N: usize>(output: &mut [i32; N], activations: &[u8], weights: &[u8]);
+
     /// Adds one sign-extended `i8` weight row into an `i16` accumulator.
     ///
     /// Both full rebuilds and incremental slots use wrapping lanes.
@@ -324,10 +340,11 @@ pub trait Backend {
     ///
     /// For every index `output[i] = clipped(psq_low[i] + threat_low[i],
     /// psq_high[i] + threat_high[i])`, the [`Backend::clipped_products_into`]
-    /// product of the `HalfKA` and `FullThreats` lanes. Each lane is
-    /// sign-extended to `i32` before the wrapping sum, so the halves are
-    /// added in 32 bits although each is stored in 16. Every clipped product
-    /// is at most `255 * 255 >> 9 = 127`, so the narrowing is lossless and the
+    /// product of the `HalfKA` and `FullThreats` lanes. Clipping must match
+    /// addition in `i32`. Signed saturating addition in `i16` also preserves
+    /// that result because the clip interval is inside the signed range.
+    /// The maximum product after the shift is `255 * 255 >> 9 = 127`, so
+    /// narrowing is lossless. The
     /// output is the byte-activation input of [`Backend::fc0_quads_into`].
     ///
     /// # Panics

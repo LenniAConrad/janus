@@ -25,8 +25,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 use super::{
-    Sf19LayerStack, BUCKET_COUNT, FC0_OUTPUTS, FC0_PADDED_INPUT_DIMENSIONS, FC1_INPUT_DIMENSIONS,
-    FC1_OUTPUTS, FC1_PADDED_INPUT_DIMENSIONS, FC2_PADDED_INPUT_DIMENSIONS, L2, L3,
+    Sf19LayerStack, FC0_OUTPUTS, FC1_INPUT_DIMENSIONS, FC1_OUTPUTS, FC2_INPUT_DIMENSIONS, L2, L3,
     TRANSFORMED_DIMENSIONS,
 };
 use crate::upstream_nnue::{OUTPUT_SCALE, WEIGHT_SCALE_BITS};
@@ -98,21 +97,6 @@ pub(super) fn add_i16_row(lanes: &mut [i32; TRANSFORMED_DIMENSIONS], weights: &[
     }
 }
 
-/// Used for adding one row's eight material-bucket PSQT terms into a
-/// perspective's PSQT lanes.
-///
-/// # Arguments
-///
-/// * `psqt` - wide destination lanes; retain exact sums until output scaling
-/// * `weights` - row-major `[rows][8]` PSQT table
-/// * `row` - active row index
-pub(super) fn add_psqt_row(psqt: &mut [i64; BUCKET_COUNT], weights: &[i32], row: usize) {
-    let base = row * BUCKET_COUNT;
-    for (lane, &weight) in psqt.iter_mut().zip(&weights[base..base + BUCKET_COUNT]) {
-        *lane += i64::from(weight);
-    }
-}
-
 /// Used for subtracting one `i16` weight row from an accumulator.
 ///
 /// The exact inverse of [`add_i16_row`], so applying both to one row
@@ -130,20 +114,6 @@ pub(super) fn sub_i16_row(lanes: &mut [i32; TRANSFORMED_DIMENSIONS], weights: &[
         .zip(&weights[base..base + TRANSFORMED_DIMENSIONS])
     {
         *lane -= i32::from(weight);
-    }
-}
-
-/// Used for subtracting one row's PSQT lanes from an accumulator.
-///
-/// # Arguments
-///
-/// * `psqt` - wide destination lanes; subtraction exactly reverses addition
-/// * `weights` - row-major PSQT weight table
-/// * `row` - row index to subtract
-pub(super) fn sub_psqt_row(psqt: &mut [i64; BUCKET_COUNT], weights: &[i32], row: usize) {
-    let base = row * BUCKET_COUNT;
-    for (lane, &weight) in psqt.iter_mut().zip(&weights[base..base + BUCKET_COUNT]) {
-        *lane -= i64::from(weight);
     }
 }
 
@@ -263,16 +233,16 @@ pub(super) fn sf19_propagate(
 ) -> i64 {
     let mut fc0 = [0_i64; FC0_OUTPUTS];
     for (output, fc0_value) in fc0.iter_mut().enumerate() {
-        let base = output * FC0_PADDED_INPUT_DIMENSIONS;
-        let row = &stack.fc0_weights[base..base + TRANSFORMED_DIMENSIONS];
-        let mut sum = i64::from(stack.fc0_biases[output]);
+        let base = output * stack.fc0.padded_input_dimensions;
+        let row = &stack.fc0.weights[base..base + TRANSFORMED_DIMENSIONS];
+        let mut sum = i64::from(stack.fc0.biases[output]);
         for (&weight, &input) in row.iter().zip(transformed.iter()) {
             sum += i64::from(weight as i8) * i64::from(input);
         }
         *fc0_value = sum;
     }
 
-    let mut fc1_input = [0_i32; FC1_PADDED_INPUT_DIMENSIONS];
+    let mut fc1_input = [0_i32; FC1_INPUT_DIMENSIONS];
     for index in 0..L2 {
         fc1_input[index] = squared_clipped(fc0[index], LEVEL0_SQUARED_SHIFT);
         fc1_input[L2 + index] = clipped(fc0[index], LEVEL0_CLIP_SHIFT);
@@ -280,9 +250,9 @@ pub(super) fn sf19_propagate(
 
     let mut fc1 = [0_i64; FC1_OUTPUTS];
     for (output, fc1_value) in fc1.iter_mut().enumerate() {
-        let base = output * FC1_PADDED_INPUT_DIMENSIONS;
-        let row = &stack.fc1_weights[base..base + FC1_PADDED_INPUT_DIMENSIONS];
-        let mut sum = i64::from(stack.fc1_biases[output]);
+        let base = output * stack.fc1.padded_input_dimensions;
+        let row = &stack.fc1.weights[base..base + FC1_INPUT_DIMENSIONS];
+        let mut sum = i64::from(stack.fc1.biases[output]);
         for (&weight, &input) in row.iter().zip(fc1_input.iter()) {
             sum += i64::from(weight as i8) * i64::from(input);
         }
@@ -291,15 +261,15 @@ pub(super) fn sf19_propagate(
 
     // Trap 1: fc_2 reads all four 32-lane blocks -- including the two
     // already written for fc_1's input -- from one shared buffer.
-    let mut fc2_input = [0_i32; FC2_PADDED_INPUT_DIMENSIONS];
+    let mut fc2_input = [0_i32; FC2_INPUT_DIMENSIONS];
     fc2_input[..FC1_INPUT_DIMENSIONS].copy_from_slice(&fc1_input[..FC1_INPUT_DIMENSIONS]);
     for index in 0..L3 {
         fc2_input[FC1_INPUT_DIMENSIONS + index] = squared_clipped(fc1[index], LEVEL1_SQUARED_SHIFT);
         fc2_input[FC1_INPUT_DIMENSIONS + L3 + index] = clipped(fc1[index], LEVEL1_CLIP_SHIFT);
     }
 
-    let mut fc2_sum = i64::from(stack.fc2_biases[0]);
-    for (&weight, &input) in stack.fc2_weights.iter().zip(fc2_input.iter()) {
+    let mut fc2_sum = i64::from(stack.fc2.biases[0]);
+    for (&weight, &input) in stack.fc2.weights.iter().zip(fc2_input.iter()) {
         fc2_sum += i64::from(weight as i8) * i64::from(input);
     }
 

@@ -177,6 +177,16 @@ pub struct SearchRequest<'a> {
 }
 
 impl<'a> SearchRequest<'a> {
+    fn validate(&self) -> Result<(), SearchError> {
+        if self.multi_pv == 0 {
+            return Err(SearchError::InvalidMultiPv);
+        }
+        if !self.limits.is_valid() {
+            return Err(SearchError::InvalidLimits);
+        }
+        Ok(())
+    }
+
     /// Starts an unrestricted single-line request for the main worker,
     /// without prior repetition history.
     pub fn new(position: &'a Position, limits: SearchLimits, stop: &'a AtomicBool) -> Self {
@@ -194,8 +204,46 @@ impl<'a> SearchRequest<'a> {
 
 /// A shared Syzygy search boundary and any single-line ranking computed by the leader.
 pub struct PreparedSyzygyRoot {
+    registry: std::sync::Weak<crate::syzygy::Tablebases>,
+    ranking: Option<PreparedRanking>,
+}
+
+/// Keep the exact inputs only for roots where the leader attempted ranking.
+/// A board key alone omits the halfmove clock and prior repetitions.
+struct PreparedRanking {
+    position: Position,
+    history: Box<[u64]>,
+    legal: Vec<Move>,
+    cardinality: usize,
+    rule50: bool,
+    probe_depth: i32,
     filter: Option<crate::syzygy::RootFilter>,
     hits: u64,
+}
+
+impl PreparedSyzygyRoot {
+    fn matches(
+        &self,
+        prober: &Prober,
+        position: &Position,
+        history: &[u64],
+        legal: &[Move],
+        single_line: bool,
+    ) -> bool {
+        if !self.registry.ptr_eq(&prober.registry()) {
+            return false;
+        }
+        let Some(ranking) = &self.ranking else {
+            return !single_line || !prober.can_probe(position);
+        };
+        single_line
+            && ranking.cardinality == prober.cardinality()
+            && ranking.rule50 == prober.rule50()
+            && ranking.probe_depth == prober.probe_depth()
+            && ranking.position == *position
+            && ranking.legal == legal
+            && ranking.history.as_ref() == Prober::root_history(position, history)
+    }
 }
 
 /// Used for one ranked root line as the drivers carry it between iterations:
@@ -792,7 +840,6 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
             .eval_cache
             .as_mut()
             .expect("prepare_search_memory installed the cache");
-        self.ordering_history.prepare()?;
         SearchContext::try_new(
             &mut self.evaluator,
             &mut self.table,
@@ -820,34 +867,44 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
     ///
     /// # Errors
     ///
-    /// Returns an error when the root move whitelist is empty or illegal.
+    /// Returns an error for invalid limits, line count or move whitelist.
     pub fn prepare_syzygy_root(
         &mut self,
         request: &SearchRequest<'_>,
     ) -> Result<Option<PreparedSyzygyRoot>, SearchError> {
+        request.validate()?;
         let Some(prober) = self.syzygy.as_mut() else {
             return Ok(None);
         };
-        let legal = if request.multi_pv == 1 && prober.can_probe(request.position) {
-            Some(select_root_moves(
-                request.position.legal_moves(),
-                request.root_moves,
-            )?)
-        } else {
-            None
-        };
+        let rank = request.multi_pv == 1 && prober.can_probe(request.position);
+        let legal = (rank || request.root_moves.is_some())
+            .then(|| select_root_moves(request.position.legal_moves(), request.root_moves))
+            .transpose()?;
         prober.begin_search_generation();
-        let mut prepared = PreparedSyzygyRoot {
-            filter: None,
-            hits: 0,
-        };
-        if let Some(legal) = legal.filter(|moves| !moves.is_empty()) {
-            prober.reset_hits();
-            prepared.filter =
-                prober.filter_root_moves_with_history(request.position, &legal, request.history);
-            prepared.hits = prober.hits();
-        }
-        Ok(Some(prepared))
+        let ranking = legal
+            .filter(|moves| rank && !moves.is_empty())
+            .map(|legal| {
+                prober.reset_hits();
+                let filter = prober.filter_root_moves_with_history(
+                    request.position,
+                    &legal,
+                    request.history,
+                );
+                PreparedRanking {
+                    position: request.position.clone(),
+                    history: Prober::root_history(request.position, request.history).into(),
+                    legal,
+                    cardinality: prober.cardinality(),
+                    rule50: prober.rule50(),
+                    probe_depth: prober.probe_depth(),
+                    filter,
+                    hits: prober.hits(),
+                }
+            });
+        Ok(Some(PreparedSyzygyRoot {
+            registry: prober.registry(),
+            ranking,
+        }))
     }
 
     /// Runs one worker's iterative-deepening search. Every completed ranked
@@ -873,8 +930,9 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
     ///
     /// The preparation must come from [`Self::prepare_syzygy_root`] for this
     /// search. Only worker zero includes the leader's root probes in its hit
-    /// count. Without preparation, worker zero advances the shared retry
-    /// generation before probing.
+    /// count. A worker with different ranking inputs probes its own validated
+    /// moves. Without matching preparation, worker zero advances the shared
+    /// retry generation before probing.
     ///
     /// # Errors
     ///
@@ -885,6 +943,7 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
         prepared: Option<&PreparedSyzygyRoot>,
         mut observer: impl FnMut(&[SearchInfo]),
     ) -> Result<Vec<SearchResult>, SearchError> {
+        request.validate()?;
         let SearchRequest {
             position,
             history,
@@ -894,15 +953,18 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
             root_moves,
             multi_pv,
         } = request;
-        if multi_pv == 0 {
-            return Err(SearchError::InvalidMultiPv);
-        }
-        if !limits.is_valid() {
-            return Err(SearchError::InvalidLimits);
-        }
-        self.begin_search_generation();
         let started = limits.started_at();
-        let mut legal_moves = select_root_moves(position.legal_moves(), root_moves)?;
+        let legal_moves = position.legal_moves();
+        // Only the board can force a reply. Neither a GUI searchmoves
+        // request nor tablebase filtering should shorten the soft clock.
+        let single_reply_root = legal_moves.len() == 1;
+        let mut legal_moves = select_root_moves(legal_moves, root_moves)?;
+        self.begin_search_generation();
+        let prepared = prepared.filter(|root| {
+            self.syzygy.as_ref().is_some_and(|prober| {
+                root.matches(prober, position, history, &legal_moves, multi_pv == 1)
+            })
+        });
         if worker_index == 0 && prepared.is_none() {
             if let Some(prober) = self.syzygy.as_ref() {
                 prober.begin_search_generation();
@@ -913,21 +975,20 @@ impl<E: SearchEvaluator> AlphaBeta<E> {
         }
 
         let ranked = multi_pv > 1;
-        // Time management uses the reply count before tablebase filtering.
-        let single_reply_root = legal_moves.len() == 1;
         let mut tb_cardinality = 0;
         let mut restrict_root = root_moves.is_some();
         if !ranked {
             tb_cardinality = self.begin_tablebase_search();
             let filter = match (prepared, self.syzygy.as_mut()) {
-                (Some(root), Some(prober)) => {
+                (Some(root), Some(prober)) => root.ranking.as_ref().and_then(|ranking| {
                     if worker_index == 0 {
-                        prober.record_root_hits(root.hits);
+                        prober.record_root_hits(ranking.hits);
                     }
-                    root.filter
+                    ranking
+                        .filter
                         .as_ref()
                         .map(|filter| (filter.moves.clone(), filter.search_cardinality))
-                }
+                }),
                 (None, Some(prober)) => prober
                     .filter_root_moves_with_history(position, &legal_moves, history)
                     .map(|filter| (filter.moves, filter.search_cardinality)),

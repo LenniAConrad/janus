@@ -44,82 +44,31 @@ sources Janus learned from.
 
 ## Measured playing strength
 
-### Classical without a network
+### Classical against the previous release
 
-On 19 December 2026, the Linux x86-64 scalar build of
-[`7dd598c7`](https://github.com/LenniAConrad/janus/commit/7dd598c7fc08a9d85aadae6d009d13b4cdc73fb8)
-played 500 games with `Search=AlphaBeta` and `Eval=Classical`. Each engine
-had 3 seconds plus 0.03 seconds per move, one thread, 64 MiB of hash
-and pondering off. Stockfish played at skill level 20.
+On 23 December 2026, the development build played 1,000 games against
+[Janus 2026-12-18](https://github.com/LenniAConrad/janus/releases/tag/v2026-12-18).
+Both sides used Classical alpha-beta, one thread, 64 MiB of hash and no
+pondering. Each side started with one second and gained 10 ms per move.
+Move overhead was 10 ms and the match runner allowed a 100 ms margin.
 
-| Opponent | Janus W/D/L | Score | Relative Elo (95% interval) |
-| --- | ---: | ---: | ---: |
-| Stockfish 4 | 13/34/53 | 30% | −147 (−205 to −96) |
-| Stockfish 6 | 6/27/167 | 9.75% | −387 (−456 to −330) |
-| Stockfish 8 | 0/18/182 | 4.5% | −531 (−636 to −449) |
+| Wins | Draws | Losses | Score | Relative Elo (95% interval) |
+| ---: | ---: | ---: | ---: | ---: |
+| 380 | 474 | 146 | 61.70% | +82.8 (+67.5 to +98.8) |
 
-Each row compares Janus with that opponent at this time control. The
-score is wins plus half the draws, divided by games. For a score fraction
-`s`, the Elo difference is `400 × log10(s / (1 − s))`. The experiment
-does not establish an absolute, FIDE or CCRL rating.
+The engines played both colours from 500 distinct positions in Stockfish's
+8moves v3 book. The number of pairs scoring 0, ½, 1, 1½ and 2 points was
+12, 73, 153, 193 and 69 respectively. All games ended normally. The
+interval uses 20,000 bootstrap samples of complete pairs (seed 2026122373).
 
-Cute Chess CLI 1.5.1 ran the matches. Janus played both colours from
-the first 100 openings of
-Stockfish's [8moves_v3 book](https://github.com/official-stockfish/books/blob/65815ccdbc7727cd4f6aee252ba8f67fb740e92f/8moves_v3.pgn.zip)
-against Stockfish 6 and 8. Against Stockfish 4 it played the first 50.
-Both engines restarted before each game. Janus and Stockfish 6 and 8
-used 10 ms move overhead. Stockfish 4 used its own time management.
-The runner allowed no extra time. All 500 games finished without time
-forfeits, crashes or illegal moves.
+Both builds ran on a shared Linux i9-11900K with AVX-512 VNNI. Up to five
+games ran at once, each pinned to a different physical core. Other work
+could still affect the clocks. This comparison measures the combined
+changes in the Classical engine at this time control.
 
-The table below counts how often Janus earned each total across the
-two games from one opening. Each row sums to the number of openings.
-
-| Opponent | 0 | ½ | 1 | 1½ | 2 |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Stockfish 4 | 12 | 21 | 13 | 3 | 1 |
-| Stockfish 6 | 69 | 23 | 8 | 0 | 0 |
-| Stockfish 8 | 85 | 12 | 3 | 0 | 0 |
-
-The 95% intervals use 20,000 bootstrap samples of whole opening pairs
-per opponent (seed `20261219`). This was a short comparison with up to
-six simultaneous games on separate physical cores of an i9-11900K.
-The intervals capture variation across openings. They exclude the effects
-of machine load and time control. The project uses a separate
-[one-game-at-a-time test](STRENGTH_TESTING.md) to judge engine changes.
-
-### Earlier test with an optional network
-
-This experiment used a different build, evaluator and time control.
-The difference between the two tables cannot be attributed to the network alone.
-
-On **2026-10-30**, development revision
-`54f5f18baef1ddd52e37d4c9b7cba675bc6981cd` played a predeclared 400-game
-tournament at **10+0.10**, one concurrent game, **Threads=1 for Janus and
-every Stockfish opponent**, equal 64 MiB hash and 10 ms move overhead.
-Janus used AlphaBeta / `UpstreamNNUE`, optimized AVX-512 VNNI, and the
-`SFNNv13 CURRENT/BIG` network `nn-fcf986aea78a.nnue` (SHA-256
-`fcf986aea78a22de420ec0f0d1f4cf5b2b8497896aa678ff1e1bee5922fab113`).
-This describes the tested development build; a dated public release may differ.
-
-| Opponent, full strength | Janus W/D/L | Score | Relative Elo [paired 95% interval] |
-|---|---|---:|---|
-| Stockfish 8 HCE | 51/46/3 | 74.0% | +181.7 [+139.0, +225.0] |
-| Stockfish 10 HCE | 46/49/5 | 70.5% | +151.3 [+103.7, +205.0] |
-| Stockfish 11 HCE | 36/54/10 | 63.0% | +92.5 [+56.1, +131.0] |
-| Stockfish 12 NNUE | 10/66/24 | 43.0% | −49.0 [−85.0, −13.9] |
-
-Each opponent played 100 distinct games, 50 reversed-color pairs, using the
-same 50 distinct openings from Stockfish's CC0 `8moves_v3` book. SF12 used
-its enabled `nn-82215d0fd0df` NNUE network; SF11 is explicitly pre-NNUE HCE.
-All games ended naturally, with no time forfeits, crashes or illegal moves;
-actual options and evaluator/network probes were checked. Pair-bootstrap
-intervals use 20,000 resamples, seed 20261030, separately per opponent.
-The i9-11900K host had intermittent SMT sibling contention (5.47% overall,
-12.15% during SF11); intervals do not include scheduling/systematic error.
-The tested network build scored above 50% against SF11 HCE and below 50%
-against SF12 NNUE. The measurement ID is `DIAG-20261030-1294`.
-See [testing strength](STRENGTH_TESTING.md) and [network provenance](NETWORKS.md).
+See the [test method](STRENGTH_TESTING.md) and the
+[earlier Stockfish and NNUE tests](https://github.com/LenniAConrad/janus/blob/v2026-12-18/docs/USER_GUIDE.md#measured-playing-strength)
+for results on older versions with different settings.
 
 ## Quick start
 
@@ -131,9 +80,9 @@ names below and provide a `SHA256SUMS.txt` file for verification. See the
 
 Each tiered archive holds one
 directory with the `janus` binary (`janus.exe` on Windows), `LICENSE.txt`,
-`README.md`, `CHANGELOG.md` and `ACKNOWLEDGEMENTS.md`. New packages also carry
-the reader guides, Janus logo and recorded terminal illustration; older
-packages carry the four root documents only. In the names below,
+`README.md`, `CHANGELOG.md` and `ACKNOWLEDGEMENTS.md`. Current packages also include
+the reader guides and Janus logo. The December 18 archives included extra
+images and a terminal recording. In the names below,
 `<date>` is the release date.
 
 | Archive | For |
@@ -278,9 +227,21 @@ readiness or scoring with `Eval=Auto` or a neural selection. Relative paths
 resolve against the engine's working directory. The build needs only the path
 string and embeds no model bytes. Supply the model on the match worker. A load
 failure refuses scoring until you replace or clear `Eval File`, or select
-`Eval=Classical`. An empty or omitted `EVALFILE` starts on Classical and
-accepts networks through UCI. The command-line `janus bench` always uses its
-fixed Classical workload.
+`Eval=Classical`.
+
+For a single executable, use `make EXE=dist/janus EMBED_NNUE='models/match net.nnue'`.
+Supply a SMALLNNUE file at build time. Relative paths start at the workspace
+root. The model travels inside the binary, so check that you have permission
+to distribute it. Choose only one of `EMBED_NNUE` and `EVALFILE`. On a host
+that can run the native build, make checks that the embedded model evaluates
+a position before copying the executable. Check cross builds on the target.
+
+The embedded default appears in UCI as `<embedded>`. Set `Eval File` to a
+path to load a different network, `<empty>` to clear it or `<embedded>` to
+restore the built-in network. Choose `Eval=Auto` to use the loaded network.
+With neither build option, Auto starts on Classical. The command-line
+`janus bench` always uses its fixed Classical workload.
+
 The build honours `CARGO_TARGET_DIR` and `RUSTFLAGS`; `TARGET` (or
 `CARGO_BUILD_TARGET`) selects an already installed Rust target and linker.
 On Windows, run make in a compatible shell; OpenBench's client, which passes
@@ -416,7 +377,7 @@ Windows or macOS.
 | Option | Default | Meaning |
 |---|---|---|
 | `Search` | `AlphaBeta` | `AlphaBeta`, or `MCTS` for policy/value networks |
-| `Eval` | `Auto` | `Auto` selects the loaded file’s family, otherwise Classical. Other choices: `Classical`, `UpstreamNNUE`, `SF19NNUE`, `SMALLNNUE`, or `CompactNNUE`; optional builds add `CNN` and `BT4`. `SF19NNUE` and `CompactNNUE` use unoptimised scalar implementations. An explicit Classical choice stays active after loading a file |
+| `Eval` | `Auto` | `Auto` selects the loaded file’s family, otherwise Classical. Other choices: `Classical`, `UpstreamNNUE`, `SF19NNUE`, `SMALLNNUE`, or `CompactNNUE`; optional builds add `CNN` and `BT4`. `SF19NNUE` uses scalar arithmetic and reuses feature sums during alpha-beta search. `CompactNNUE` uses scalar floating point. An explicit Classical choice stays active after loading a file |
 | `Eval File` | empty | network file; its header identifies the family |
 | `Threads` | 1 | `1..1024` alpha-beta workers sharing one transposition table; neural implementations may clamp to their documented worker limits |
 | `Hash` | 32 | transposition-table budget in MiB, `1..1048576`; on Linux a table that three quarters of the available memory (or of a container's remaining cgroup limit) cannot hold is halved until it fits, and an `info string` says so |
@@ -513,10 +474,14 @@ Standard builds use the values below.
 
 Send `debug on` followed by `isready` between searches to see the requested
 `Hash` and the admitted alpha-beta table size in KiB. The entry count rounds
-down to a power of two. The default request of 32 MiB gives a 24 MiB main
-table on one thread and a 32 MiB main table with multiple threads, before
-any reduction for available memory. The shared table's principal-variation
-storage has a separate budget of up to 3 MiB.
+down to a power of two. With enough memory, the default 32 MiB request
+gives 1,048,576 entries. These occupy 16 MiB on one thread and 32 MiB
+with multiple threads. The shared table's principal-variation storage
+has a separate budget of up to 3 MiB.
+
+Single-threaded tables below 131,072 entries use 24 bytes per entry.
+Larger tables store the same information in 16 bytes. Janus budgets for
+the larger entry size when checking available memory.
 
 `Threads=1` is the deterministic reference. The same binary, model, options,
 position transcript, and depth or node budget reproduce the same nodes, score,

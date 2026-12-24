@@ -4,11 +4,11 @@ version = 3
 
 [[package]]
 name = "janus-core"
-version = "2026.12.18"
+version = "2026.12.24"
 
 [[package]]
 name = "janus-engine"
-version = "2026.12.18"
+version = "2026.12.24"
 dependencies = [
  "janus-core",
  "janus-simd",
@@ -16,11 +16,11 @@ dependencies = [
 
 [[package]]
 name = "janus-simd"
-version = "2026.12.18"
+version = "2026.12.24"
 
 [[package]]
 name = "janus-tools"
-version = "2026.12.18"
+version = "2026.12.24"
 dependencies = [
  "janus-core",
  "janus-engine",
@@ -28,7 +28,7 @@ dependencies = [
 
 [[package]]
 name = "janus-uci"
-version = "2026.12.18"
+version = "2026.12.24"
 dependencies = [
  "janus-core",
  "janus-engine",

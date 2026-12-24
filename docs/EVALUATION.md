@@ -1,11 +1,9 @@
 # Classical evaluation
 
-The hand-crafted evaluator (`Eval=Classical`, the default when no network is
-loaded). It needs no file and is dependency-free. This page lists every term
-group in [`classical.rs`](../crates/janus-engine/src/classical.rs) and its
-child modules `classical/{geometry,pawns,king,pieces}.rs`, how the terms are
-combined, and where the numbers came from. The trait it implements is
-described in [ARCHITECTURE.md](ARCHITECTURE.md).
+Janus uses `Eval=Classical` by default when no network is loaded. It needs no
+external files. This page describes how [`classical.rs`](../crates/janus-engine/src/classical.rs)
+combines its terms and where their weights came from. See
+[ARCHITECTURE.md](ARCHITECTURE.md) for the evaluator interface.
 
 All values are centipawns before the final scale below. A pair `(mg, eg)` is
 tapered by game phase. Values are quoted as written in the source; the source
@@ -16,19 +14,19 @@ is the authority if they ever disagree with this page.
 `Classical::breakdown` builds a `ClassicalBreakdown` of eleven White-relative
 groups (`material`, `piece_square`, `pawns`, `bishops`, `rooks`, `kings`,
 `mobility`, `activity`, `threats`, `king_pressure`, `tempo`), and
-`evaluate_position` turns it into a side-to-move score:
+`evaluate_position` turns it into a side-to-move score.
 
-1. `breakdown_lazily` scans the position once: material and piece-square,
-   bishop pair, rook files, king shelter, tempo, attack maps, pawn structure,
-   mobility, activity, threats, king pressure.
-2. `finalize_classical_white_score` applies the draw scalings and
-   `side_to_move_score` negates for Black, multiplies by
-   `SEARCH_SCORE_SCALE_PERCENT` (105) and clamps to ±100,000.
-
-The released path always uses the rich attack state
-(`RELEASE_RICH_ATTACK_STATE`), the king-danger pressure term, and two small
-promoted deltas added after the scan (connected pawns into `pawns`, king to
-pawn file into `kings`). A pawn is 99 internally and about 104 in search units.
+1. `breakdown_prefix` counts material, builds the attack maps and scores
+   placement, bishop pairs, rook files, king shelter and tempo. It returns
+   the maps and both pawn-file masks alongside those scores.
+2. `evaluate_terms` reuses the maps and masks to score pawn structure,
+   mobility, activity, threats and king pressure. The released evaluator adds
+   the connected-pawn bonus to `pawns` and king proximity to pawn files to
+   `kings`.
+3. `finalize_classical_white_score` applies opposite-coloured bishop scaling,
+   negates for Black to move, multiplies by `SEARCH_SCORE_SCALE_PERCENT` (105)
+   divided by 100 and clamps to ±100,000. A pawn is 99 internally and about
+   104 in search units.
 
 ## Tapering
 
@@ -42,33 +40,45 @@ round half away from zero, and the king shelter terms truncate.
 
 ### Material and placement
 
+The [attack scan](../crates/janus-engine/src/classical/attack_maps.rs)
+scores [placement](../crates/janus-engine/src/classical/piece_square.rs)
+once for each knight, bishop, rook and queen, including trapped pieces
+with no moves. Janus reads each king's cached square directly. Pawns have
+a separate placement loop because the attack scan handles their attacks
+as a group. These rules also apply when extracting tuning coefficients.
+
 - **Material** (`MATERIAL`): pawn 99, knight 359, bishop 388, rook 608, queen
   1221. Not tapered.
-- **Piece-square** (`piece_square_pair`, `PIECE_SQUARE`): a compile-time table
-  of 2 × 6 × 64 `(mg, eg)` values built from a centrality/advancement formula
-  per piece kind plus a fitted delta (`PLACEMENT_DELTA`, 6 kinds × 32 folded
-  squares × 2 phases = 384 integers; files e to h mirror onto a to d). Knights
-  lose 24 on a corner and 10 on an edge in the middlegame.
+- **Piece-square** (`piece_square_pair`, `PIECE_SQUARE`) uses a compile-time
+  table of 25 material phases × 6 piece kinds × 64 squares. Each score includes
+  the fitted delta (6 kinds × 32 folded squares × 2 endpoints)
+  before truncation. Black uses the same table with ranks reversed. The delta
+  mirrors files e to h onto a to d. Knights lose 24 on a corner and 10 on an
+  edge in the middlegame.
 - **Bishop pair** (`pair_bonus`): +41 for two or more bishops.
 - **Rooks on files** (`rook_files`): +22 on an open file (no pawns of either
   colour), +11 on a semi-open file (no own pawn, an enemy pawn present).
 
-### Pawn structure (`pawn_structure_with_observer`)
+### Pawn structure (`score_pawns`)
 
-- Doubled pawns −12 per extra pawn (`DOUBLED_PAWN_PENALTY`); isolated −12 per
-  pawn.
+- Doubled pawns cost 12 per extra pawn (`DOUBLED_PAWN_PENALTY`). Subtracting
+  occupied files from the pawn count gives the number of extra pawns. Every
+  pawn without a friendly pawn on either neighbouring file costs another 12.
+  Rook scoring shares the same occupied-file masks.
 - Passed pawns `6 + 5 * advance^2` (`PASSED_PAWN_QUADRATIC`), halved if the
   front square is occupied.
 - Passed-pawn realization (`passed_pawn_realization`), from the fourth rank on:
   own king nearer the front square is rewarded and the enemy king's distance
   penalised, scaled by how far advanced the pawn is, plus a small outside-file
   term.
-- Connected pawns (`connected_pawn_term`, `CONNECTED_PAWN_BONUS`): phalanx or
-  supported pawns by relative rank, from (6, 3) on the second to (65, 62) on
-  the seventh.
-- King-to-pawn-file proximity (`king_pawn_file_proximity_term`): the difference
-  in each king's file distance to the nearest pawn file, weighted (7, 2) and
-  clamped to ±96.
+- Connected pawns (`connected_pawn_term`, `CONNECTED_PAWN_BONUS`) earn a
+  bonus for standing abreast or having pawn support. It ranges from (6, 3)
+  on the second rank to (65, 62) on the seventh. Each relative rank uses
+  the difference in pawn counts times the rounded bonus for one pawn.
+- King-to-pawn-file proximity (`king_pawn_file_proximity_term`) measures
+  each king's distance to the nearest file with a pawn of either colour.
+  A table covers all 256 file masks and eight king files. The difference
+  is weighted (7, 2) and clamped to ±96.
 
 ### King (`king_term`, `side_king_pressure`)
 
@@ -126,15 +136,24 @@ when the opponent has exactly one queen.
 built and measured at a 0.9990 throughput ratio, so it was not kept. The only
 cache is the search's static-evaluation cache in `alpha_beta/storage.rs`
 (`EvaluationCache`): per worker, direct-mapped, keyed by the clock-free
-repetition key, 2^20 16-byte entries (16 MiB) shrinking with high thread counts
-down to 2^16, and kept across roots because Classical reports the
-`PersistentPosition` cache policy. Correction history, which adjusts the
+repetition key, with 2^20 buckets (8 MiB) by default. The count shrinks with
+high thread counts down to 2^16. Classical reports the `PersistentPosition`
+cache policy and keeps these scores across roots.
+
+At 2^18 buckets and above, each eight-byte entry stores the upper 46 key
+bits and the clamped score. The index supplies the low 18 bits of
+`key ^ (key >> 32)`. Once the upper key bits match, those index bits
+also establish equality of the remaining key bits. The score is biased
+so an empty word is distinct from a zero score, even for key zero.
+Smaller caches use 16-byte entries with the full key and an occupancy flag.
+
+Correction history, which adjusts the
 evaluation using pawn and non-pawn placement, lives in the search and is
 described in [SEARCH.md](SEARCH.md).
 
-Classical computes every term before returning a score. The public
-`SearchEvaluator::evaluate_windowed` method also returns the exact
-Classical score for every window.
+Classical computes every term before returning a score. The search uses
+`Evaluator::evaluate` or the incremental `SearchEvaluator::evaluate_at`
+at the current ply. Both return exact scores independent of the search window.
 
 ## Inspecting an evaluation
 

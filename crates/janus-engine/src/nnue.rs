@@ -15,9 +15,11 @@
 //! Java's `Math.round(float)`: ties toward positive infinity, saturation at the
 //! signed-32 limits, and zero for NaN.
 
-use crate::evaluator::Evaluator;
-use crate::loader_error::{check_buffer_len, loader_error, read_model_file};
-use janus_core::{Color, PieceKind, Position, Square};
+use crate::evaluator::{Evaluator, MctsEvaluator};
+use crate::loader_error::{
+    check_buffer_len, loader_error, read_model_file, read_model_file_with_digest,
+};
+use janus_core::{Color, Piece, PieceKind, Position, Square};
 use std::path::Path;
 
 /// Used for sizing the sparse HalfKP-style input layer of compact CRTK NNUE
@@ -130,6 +132,17 @@ impl CompactNnue {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, NnueError> {
         let bytes = read_model_file(path.as_ref(), MAX_MODEL_BYTES, "NNUE")?;
         Self::from_bytes(&bytes)
+    }
+
+    /// Load compact v1 from a regular file positioned at byte zero and
+    /// return the SHA-256 of exactly the bytes passed to the parser.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same size, read and validation errors as [`Self::load`].
+    pub fn load_with_digest(file: std::fs::File) -> Result<(Self, [u8; 32]), NnueError> {
+        let (bytes, digest) = read_model_file_with_digest(file, MAX_MODEL_BYTES, "NNUE")?;
+        Ok((Self::from_bytes(&bytes)?, digest))
     }
 
     /// Used for parsing compact v1 bytes using exact shape checks and exact
@@ -249,41 +262,53 @@ impl CompactNnue {
     /// kings are present. Public position constructors reject such states.
     #[must_use]
     pub fn evaluate_centipawns(&self, position: &Position) -> f32 {
-        let white = self.accumulate(position, Color::White);
-        let black = self.accumulate(position, Color::Black);
+        // A fixed width lets the compiler keep short rows in registers.
+        // Bound stack use even for unusually wide imported networks.
+        match self.hidden_size {
+            32 => self.evaluate_into(position, &mut [0.0; 64]),
+            64 => self.evaluate_into(position, &mut [0.0; 128]),
+            128 => self.evaluate_into(position, &mut [0.0; 256]),
+            width if width <= 256 => self.evaluate_into(position, &mut [0.0; 512][..2 * width]),
+            width => self.evaluate_into(position, &mut vec![0.0; 2 * width][..]),
+        }
+    }
+
+    /// Build both perspectives in one traversal. Each lane still receives
+    /// its bias first and its weights in ascending square order.
+    fn evaluate_into<T: AsMut<[f32]> + ?Sized>(&self, position: &Position, scratch: &mut T) -> f32 {
+        let scratch = scratch.as_mut();
+        let width = scratch.len() / 2;
+        debug_assert_eq!(width, self.hidden_size);
+        let (white, black) = scratch.split_at_mut(width);
+        white.copy_from_slice(&self.feature_bias);
+        black.copy_from_slice(&self.feature_bias);
+        let white_king = oriented_king(position, Color::White);
+        let black_king = oriented_king(position, Color::Black);
+        for (square, piece) in non_kings(position) {
+            let w = feature_index(white_king, Color::White, square, piece) * width;
+            let b = feature_index(black_king, Color::Black, square, piece) * width;
+            let w_row = &self.feature_weights[w..w + width];
+            let b_row = &self.feature_weights[b..b + width];
+            for index in 0..width {
+                white[index] += w_row[index];
+                black[index] += b_row[index];
+            }
+        }
         let (us, them) = match position.side_to_move() {
-            Color::White => (&white, &black),
-            Color::Black => (&black, &white),
+            Color::White => (white, black),
+            Color::Black => (black, white),
         };
 
         let mut raw = self.output_bias;
-        for index in 0..self.hidden_size {
+        for index in 0..width {
             let us_activation = clipped_relu(us[index]);
             let them_activation = clipped_relu(them[index]);
             raw += self.output_weights[index] * us_activation;
-            raw += self.output_weights[self.hidden_size + index] * them_activation;
+            raw += self.output_weights[width + index] * them_activation;
         }
         raw * self.output_scale
     }
 
-    /// Used for rebuilding one perspective's hidden accumulator from its bias
-    /// and borrowed board features. Preserve square order because `f32`
-    /// addition depends on it; only the returned accumulator needs an
-    /// allocation.
-    fn accumulate(&self, position: &Position, perspective: Color) -> Vec<f32> {
-        let mut accumulator = self.feature_bias.clone();
-        for feature in iter_active_features(position, perspective) {
-            let base = feature * self.hidden_size;
-            let weights = &self.feature_weights[base..base + self.hidden_size];
-            for (value, weight) in accumulator.iter_mut().zip(weights) {
-                *value += *weight;
-            }
-        }
-        accumulator
-    }
-}
-
-impl Evaluator for CompactNnue {
     /// Used for evaluating and rounding with Java-compatible
     /// `Math.round(float)` behavior.
     ///
@@ -295,10 +320,19 @@ impl Evaluator for CompactNnue {
     ///
     /// Side-to-move score rounded to the nearest integer, with ties toward
     /// positive infinity. Out-of-range values saturate to `i32`; NaN yields zero.
-    fn evaluate(&mut self, position: &Position) -> i32 {
+    #[must_use]
+    pub fn evaluate_rounded(&self, position: &Position) -> i32 {
         java_round(self.evaluate_centipawns(position))
     }
 }
+
+impl Evaluator for CompactNnue {
+    fn evaluate(&mut self, position: &Position) -> i32 {
+        self.evaluate_rounded(position)
+    }
+}
+
+impl MctsEvaluator for CompactNnue {}
 
 impl crate::evaluator::SearchEvaluator for CompactNnue {
     /// Used for reporting that fixed weights and rebuilt board features
@@ -306,20 +340,6 @@ impl crate::evaluator::SearchEvaluator for CompactNnue {
     /// for a position.
     fn evaluation_cache_policy(&self) -> crate::evaluator::EvaluationCachePolicy {
         crate::evaluator::EvaluationCachePolicy::PersistentPosition
-    }
-
-    /// Used for delegating search evaluation to the [`Evaluator`]
-    /// implementation.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - validated position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// Rounded side-to-move score in centipawns.
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        Evaluator::evaluate(self, position)
     }
 }
 
@@ -336,33 +356,36 @@ impl crate::evaluator::SearchEvaluator for CompactNnue {
 /// kings exist. Public position constructors reject such states.
 #[must_use]
 pub fn active_features(position: &Position, perspective: Color) -> Vec<usize> {
+    let king = oriented_king(position, perspective);
     let mut features = Vec::with_capacity(30);
-    features.extend(iter_active_features(position, perspective));
+    features.extend(
+        non_kings(position).map(|(square, piece)| feature_index(king, perspective, square, piece)),
+    );
     features
 }
 
-/// Used for visiting the core's occupied squares in ascending Janus order,
-/// yielding one feature per non-king piece without allocating a list. Skipping
-/// empty squares preserves both public feature order and ordered `f32`
-/// accumulation. Core position transitions keep occupancy and piece storage
-/// consistent; validated positions contain both kings, and the perspective's
-/// king is resolved eagerly.
-fn iter_active_features(
-    position: &Position,
-    perspective: Color,
-) -> impl Iterator<Item = usize> + '_ {
-    let king = position.king_square(perspective);
-    let king_square = orient_square(model_square(king), perspective);
+/// Preserve ascending Janus square order for both the public feature
+/// list and the floating-point additions in the evaluator.
+fn non_kings(position: &Position) -> impl Iterator<Item = (Square, Piece)> + '_ {
     Square::in_bitboard(position.occupancy()).filter_map(move |square| {
         let piece = position.piece_at(square)?;
-        if piece.kind == PieceKind::King {
-            return None;
-        }
-        let own = piece.color == perspective;
-        let plane = piece.kind.index() + if own { 0 } else { 5 };
-        let piece_square = orient_square(model_square(square), perspective);
-        Some(encode_feature(king_square, plane, piece_square))
+        (piece.kind != PieceKind::King).then_some((square, piece))
     })
+}
+
+/// King coordinate for one perspective, shared by every row.
+fn oriented_king(position: &Position, perspective: Color) -> usize {
+    orient_square(model_square(position.king_square(perspective)), perspective)
+}
+
+/// Map a board piece to its row relative to the oriented king.
+fn feature_index(king: usize, perspective: Color, square: Square, piece: Piece) -> usize {
+    let plane = piece.kind.index() + if piece.color == perspective { 0 } else { 5 };
+    encode_feature(
+        king,
+        plane,
+        orient_square(model_square(square), perspective),
+    )
 }
 
 /// Used for encoding already-oriented compact feature components.

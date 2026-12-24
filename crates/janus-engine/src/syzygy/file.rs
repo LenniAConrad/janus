@@ -159,6 +159,8 @@ pub(super) struct HandlePool {
     changed: Condvar,
     #[cfg(test)]
     open_attempts: AtomicUsize,
+    #[cfg(test)]
+    positional_reads: AtomicUsize,
 }
 
 #[derive(Default)]
@@ -270,6 +272,12 @@ impl HandlePool {
     #[cfg(test)]
     pub(super) fn open_attempts(&self) -> usize {
         self.open_attempts.load(Ordering::Relaxed)
+    }
+
+    /// Logical positional reads from disk-backed tables in this pool.
+    #[cfg(test)]
+    pub(super) fn read_count(&self) -> usize {
+        self.positional_reads.load(Ordering::Relaxed)
     }
 }
 
@@ -507,6 +515,8 @@ impl BoundedFile {
                 Ok(())
             }
             Backing::Disk { path, id, pool } => {
+                #[cfg(test)]
+                pool.positional_reads.fetch_add(1, Ordering::Relaxed);
                 let lease = pool
                     .acquire(*id, path, Some(self.len))
                     .map_err(|error| file_io_error("reopen", &error))?;

@@ -178,6 +178,8 @@ pub(super) fn assert_nonzero_index_parity<B: VectorBackend>() {
 
 /// Compares sparse and fully active quads with signed byte weights.
 pub(super) fn assert_fc0_quad_parity<B: VectorBackend>() {
+    assert_dense_quads::<B, 16>();
+    assert_dense_quads::<B, 32>();
     let mut state = 0xbb67_ae85_84ca_a73b_u64;
     for length in fc0_lengths() {
         let mut activations = vec![0_u8; length];
@@ -309,5 +311,39 @@ pub(super) fn assert_acc16_combined_clipped_bytes_parity<B: VectorBackend>() {
             &mut vector_out,
         );
         assert_eq!(scalar_out, vector_out, "length {length}");
+    }
+}
+
+/// Keep the last two padding lanes and full-range initial biases in scope.
+fn assert_dense_quads<B: VectorBackend, const N: usize>() {
+    let mut state = 0x7c9a_b2e3_16d4_8cf1;
+    for length in [0, 4, 28, 32, 64, 128] {
+        let mut inputs = vec![0; length];
+        let mut weights = vec![0; N * length];
+        for trial in 0..16 {
+            let mut reference = [0; N];
+            fill_activations(&mut state, &mut inputs);
+            fill_i8_bytes(&mut state, &mut weights);
+            fill_i32(&mut state, &mut reference);
+            match trial {
+                0 => inputs.fill(0),
+                1 => {
+                    inputs.fill(127);
+                    weights.fill(128);
+                    reference.fill(i32::MIN);
+                }
+                2 => {
+                    inputs.fill(127);
+                    weights.fill(127);
+                    reference.fill(i32::MAX);
+                }
+                _ if length == 32 => inputs[30..].fill(0),
+                _ => {}
+            }
+            let mut actual = reference;
+            Scalar::dense_quads_into(&mut reference, &inputs, &weights);
+            B::dense_quads_into(&mut actual, &inputs, &weights);
+            assert_eq!(actual, reference, "dense {length} x {N}, trial {trial}");
+        }
     }
 }

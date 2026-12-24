@@ -33,13 +33,15 @@ use crate::evaluator::{network_name_digest, report_network_digest};
 #[test]
 fn debug_readiness_reports_effective_hash_size() {
     let text = run_script(
-        "debug on\nisready\nsetoption name Hash value 3\nisready\n\
+        "debug on\nisready\nsetoption name Hash value 4\nisready\n\
+         setoption name Hash value 3\nisready\n\
          setoption name Threads value 2\nisready\ndebug off\nisready\nquit\n",
     );
     assert_eq!(
         text,
         "info string debug on\n\
-         info string hash requested 32 MiB, main table 24576 KiB\nreadyok\n\
+         info string hash requested 32 MiB, main table 16384 KiB\nreadyok\n\
+         info string hash requested 4 MiB, main table 2048 KiB\nreadyok\n\
          info string hash requested 3 MiB, main table 1536 KiB\nreadyok\n\
          info string hash requested 3 MiB, main table 2048 KiB\nreadyok\n\
          info string debug off\nreadyok\n"
@@ -612,7 +614,7 @@ fn a_ponderhit_spends_the_clock_from_when_it_was_read() {
     let ActiveJob::Search(search) = active.take().unwrap() else {
         panic!("expected alpha-beta worker");
     };
-    finish_search(&mut state, *search, completion, &mut output).unwrap();
+    finish_search(&mut state, &search, completion, &mut output).unwrap();
     assert!(String::from_utf8(output).unwrap().contains("bestmove "));
 }
 
@@ -699,13 +701,16 @@ fn eight_workers_report_legal_best_moves_and_variations_on_fifty_positions() {
         let mut reported: Vec<Vec<Move>> = Vec::new();
         let stop = AtomicBool::new(false);
         let request = SearchRequest::new(position, limits.clone(), &stop);
-        let outcome = search_alpha_beta_parallel(&mut workers, &helpers, &request, |info| {
-            reported.push(info.principal_variation.clone());
+        let outcome = search_alpha_beta_parallel(&mut workers, &helpers, &request, |infos| {
+            assert_eq!(infos.len(), 1);
+            reported.push(infos[0].principal_variation.clone());
         });
         assert_eq!(outcome.helper_workspace_refusals, 0, "{context}");
-        let result = outcome
+        let lines = outcome
             .result
             .unwrap_or_else(|error| panic!("{error:?}: {context}"));
+        assert_eq!(lines.len(), 1, "{context}");
+        let result = &lines[0];
         let legal = position.legal_moves();
         match result.best_move {
             Some(best) => assert!(legal.contains(&best), "illegal best move: {context}"),

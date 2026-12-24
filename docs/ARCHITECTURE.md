@@ -65,12 +65,24 @@ composes them into a player and is the only place the pieces are wired together.
   most one job (a search or a developer perft) at a time; every accepted `go`
   yields exactly one `bestmove`. The module documentation spells out the
   queueing rules while a job runs and how `Eval` and `Eval File` interact.
+- **Search jobs.** [`search.rs`](../crates/janus-uci/src/search.rs) sends the
+  parked leader a `SearchTask` through a one-slot channel. The task owns the
+  alpha-beta workers and helper handles or the MCTS searcher. A failed send
+  returns the task, so the coordinator can restore those resources and start
+  a new leader on the next search. On success the leader returns the resources
+  with the result. In builds that unwind after a panic, the coordinator
+  rebuilds a lost pool.
 - **Search pool.** `search_alpha_beta_parallel` in
-  [`parallel.rs`](../crates/janus-uci/src/parallel.rs) runs the main
-  worker on the coordinator's job thread and spawns one scoped helper per extra
-  thread, each calling the `search_as_helper*` entry points in
-  [`alpha_beta/root.rs`](../crates/janus-engine/src/alpha_beta/root.rs). `Threads=1` is
-  the deterministic reference path: no helpers are spawned.
+  [`parallel.rs`](../crates/janus-uci/src/parallel.rs) runs the main worker
+  on the leader and lends additional searchers to parked helper threads.
+  Each active worker calls `search_request_with_syzygy_root` in
+  [`alpha_beta/root.rs`](../crates/janus-engine/src/alpha_beta/root.rs)
+  with its own index. With `Threads=1` the leader searches alone.
+- **Game reset.** `AlphaBeta::clear_pool` clears each idle worker's private
+  history and evaluation cache. For workers sharing a table, the helpers
+  temporarily release their handles. If `Arc::get_mut` grants exclusive
+  access, the leader invalidates the main table and saved lines without
+  locking individual entries. Otherwise the normal bucket locks apply.
 - **Result.** The main worker's move is the reported move; helpers only
   populate the shared table and never report. Node counts and occasionally the
   move vary between runs with `Threads>1`, by design.
@@ -93,7 +105,7 @@ composes them into a player and is the only place the pieces are wired together.
 | [`position/oracle.rs`](../crates/janus-core/src/position/oracle.rs) | Test-only (`#[cfg(test)]`): a second `impl Position` holding the legacy geometric attack scans, the pre-shared-movegen pseudo-legal generators and the slow make/unmake legality oracle that the shared movegen is compared against. Compiled into test builds only. |
 | [`position/attack_tests.rs`](../crates/janus-core/src/position/attack_tests.rs) | Test-only (`#[cfg(test)]`): `position::attack_tests`, the parity tests of attack queries, move generation and hashing against `oracle.rs` and the frozen Zobrist words. |
 | [`position/castling_rights_tests.rs`](../crates/janus-core/src/position/castling_rights_tests.rs) | Test-only (`#[cfg(test)]`): `position::castling_rights_tests`, the permission-constant and subset tests of the four-bit `CastlingRights` mask. |
-| [`position/movegen/mod.rs`](../crates/janus-core/src/position/movegen/mod.rs) | The sole pseudo-legal and legal generator, attack queries, pin classification and reusable move scratch. Translated from the frozen ChessRTK core. |
+| [`position/movegen/mod.rs`](../crates/janus-core/src/position/movegen/mod.rs) | The sole pseudo-legal and legal generator, attack queries, pin classification and reusable move scratch. Translated from the frozen ChessRTK core. The `non_sliding_attacks` module exposes knight and king attacks, pawn origins and bulk pawn attacks to search and evaluation. |
 | [`position/movegen/sliding.rs`](../crates/janus-core/src/position/movegen/sliding.rs) | Magic-bitboard slider attack tables, built deterministically at first use from safe reference arithmetic. |
 | [`position/transition.rs`](../crates/janus-core/src/position/transition.rs) | `make_move` / `unmake_move` and the null move. Validation completes before any mutation; the returned `Undo` owns exactly what LIFO reversal needs, so search never clones a position per ply. |
 | [`position/tolerant_fen.rs`](../crates/janus-core/src/position/tolerant_fen.rs) | GUI metadata repairs through the strict FEN parser, castling validator and legal en-passant test; returns one diagnostic per repair while leaving strict oracle parsing unchanged. |
@@ -104,7 +116,7 @@ composes them into a player and is the only place the pieces are wired together.
 
 | Module | Contents |
 |---|---|
-| [`alpha_beta.rs`](../crates/janus-engine/src/alpha_beta.rs) | `AlphaBeta<E>`: iterative deepening, aspiration windows, quiescence, the pruning, reduction and extension stack, move ordering and history tables, correction history, the evaluation cache. Main-worker, helper and root-move-restricted (`MultiPV`) entry points. Holds its evaluator, its table, an optional Syzygy `Prober` and the tables that persist across moves of a game. The runtime search settings and effective margins live in [`alpha_beta/params.rs`](../crates/janus-engine/src/alpha_beta/params.rs), static exchange evaluation in [`alpha_beta/exchange.rs`](../crates/janus-engine/src/alpha_beta/exchange.rs), the timed schedule of hard-clock reads in [`alpha_beta/clock_poll.rs`](../crates/janus-engine/src/alpha_beta/clock_poll.rs), the evaluation cache and transposition-table storage in [`alpha_beta/storage.rs`](../crates/janus-engine/src/alpha_beta/storage.rs), the shared `SearchRequest` driver and partial-root helpers in [`alpha_beta/root.rs`](../crates/janus-engine/src/alpha_beta/root.rs), compatibility methods in [`alpha_beta/root_compat.rs`](../crates/janus-engine/src/alpha_beta/root_compat.rs), quiescence search and its table store in [`alpha_beta/quiescence.rs`](../crates/janus-engine/src/alpha_beta/quiescence.rs), the static-evaluation scoring and correction history with its structure keys in [`alpha_beta/static_eval.rs`](../crates/janus-engine/src/alpha_beta/static_eval.rs), move ordering, the history tables and their updates in [`alpha_beta/history.rs`](../crates/janus-engine/src/alpha_beta/history.rs), the main search node, its pruning and reduction stack and their tuning constants in [`alpha_beta/negamax.rs`](../crates/janus-engine/src/alpha_beta/negamax.rs). |
+| [`alpha_beta.rs`](../crates/janus-engine/src/alpha_beta.rs) | `AlphaBeta<E>`: iterative deepening, aspiration windows, quiescence, the pruning, reduction and extension stack, move ordering and history tables, correction history, the evaluation cache. Main-worker, helper and root-move-restricted (`MultiPV`) entry points. Holds its evaluator, its table, an optional Syzygy `Prober` and the tables that persist across moves of a game. The runtime search settings and effective margins live in [`alpha_beta/params.rs`](../crates/janus-engine/src/alpha_beta/params.rs), static exchange evaluation in [`alpha_beta/exchange.rs`](../crates/janus-engine/src/alpha_beta/exchange.rs), the timed schedule of hard-clock reads in [`alpha_beta/clock_poll.rs`](../crates/janus-engine/src/alpha_beta/clock_poll.rs), the evaluation cache and transposition-table storage in [`alpha_beta/storage.rs`](../crates/janus-engine/src/alpha_beta/storage.rs), the shared `SearchRequest` driver and partial-root helpers in [`alpha_beta/root.rs`](../crates/janus-engine/src/alpha_beta/root.rs), single-line convenience methods in [`alpha_beta/root_compat.rs`](../crates/janus-engine/src/alpha_beta/root_compat.rs), quiescence search and its table store in [`alpha_beta/quiescence.rs`](../crates/janus-engine/src/alpha_beta/quiescence.rs), the static-evaluation scoring and correction history with its structure keys in [`alpha_beta/static_eval.rs`](../crates/janus-engine/src/alpha_beta/static_eval.rs), move ordering, the history tables and their updates in [`alpha_beta/history.rs`](../crates/janus-engine/src/alpha_beta/history.rs), the main search node, its pruning and reduction stack and their tuning constants in [`alpha_beta/negamax.rs`](../crates/janus-engine/src/alpha_beta/negamax.rs). |
 | [`search_math.rs`](../crates/janus-engine/src/search_math.rs) | Pure formulas (reductions, budget scaling) kept free of tree state so each is unit-testable and saturates on hostile input. |
 | [`limits.rs`](../crates/janus-engine/src/limits.rs) | `SearchLimits` (depth, nodes, wall clock), `SearchClock` (a shared live deadline) and the `clock_*` functions that turn a game clock into soft and hard per-move budgets. |
 | [`score.rs`](../crates/janus-engine/src/score.rs) | Score conventions: `MATE_SCORE` and `TB_WIN_SCORE` bands, clamping of static evaluations below both. |
@@ -122,25 +134,25 @@ coverage (see the TT contract document).
 
 ## `janus-engine`: evaluation
 
-Two traits in [`evaluator.rs`](../crates/janus-engine/src/evaluator.rs) split
-the evaluators by what the searcher needs from them:
+Both searchers use [`Evaluator::evaluate`](../crates/janus-engine/src/evaluator.rs)
+for the static score from the side to move, in the evaluator’s own unit.
+Each searcher extends that contract with its own operations.
 
-- `SearchEvaluator` serves alpha-beta: a static score from the side to move's
-  view, in the evaluator's own unit, plus search-state hooks (`begin_search`,
-  `move_played`, `null_move_played`, `evaluate_at`) that let NNUE accumulators
-  follow the search incrementally, and an evaluation-cache policy.
-- `Evaluator` serves MCTS: `evaluate_policy_value` returns a `PolicyValue`
-  (bounded game-result value and optional policy logits).
+- `SearchEvaluator` adds alpha-beta’s cache policy and incremental state hooks
+  (`begin_search`, `move_played`, `null_move_played` and `evaluate_at`).
+- `MctsEvaluator` adds path history and policy/value predictions. With the
+  defaults, MCTS derives the game outcome estimate from the static score
+  and supplies its own move priors.
 
 | Module | Family | Notes |
 |---|---|---|
 | [`classical.rs`](../crates/janus-engine/src/classical.rs) | Hand-crafted `Classical` | Needs no file. [`classical/research.rs`](../crates/janus-engine/src/classical/research.rs) holds every hidden `research_*` entry point (the A/B flavours and the diagnostic timers), none of which the released evaluator calls. The stateless bitboard and square helpers every evaluation term shares (attack sets, file, rank and flank masks, pawn attack and push masks, king rings) live in [`classical/geometry.rs`](../crates/janus-engine/src/classical/geometry.rs), and the pawn-structure, passed-pawn and endgame-initiative terms, with the hidden feature extractors built on the same traversal, in [`classical/pawns.rs`](../crates/janus-engine/src/classical/pawns.rs); the king-safety terms (castled placement and shelter, king-zone pressure, the king-danger feature extractor) are in [`classical/king.rs`](../crates/janus-engine/src/classical/king.rs); the piece terms (mobility and activity, outposts, threats, rook-file, bishop and space terms, absolute pins) are in [`classical/pieces.rs`](../crates/janus-engine/src/classical/pieces.rs); the position-wide attack and mobility accumulators every term reads are built once by [`classical/attack_maps.rs`](../crates/janus-engine/src/classical/attack_maps.rs), and the compact piece-placement term with its folded delta table is in [`classical/piece_square.rs`](../crates/janus-engine/src/classical/piece_square.rs). |
-| [`nnue.rs`](../crates/janus-engine/src/nnue.rs) | `CompactNNUE` | Small CRTK NNUE v1 float format; full rebuild per evaluation. |
-| [`upstream_nnue.rs`](../crates/janus-engine/src/upstream_nnue.rs) | `UpstreamNNUE` | Stockfish `CURRENT/BIG` (`SFNNv13`) integer inference with per-ply `HalfKA` accumulators and lazily materialised `FullThreats` slots; rejects every other architecture hash. The byte-stream readers and the checked size arithmetic every Stockfish-format loader shares live in [`upstream_nnue/reader.rs`](../crates/janus-engine/src/upstream_nnue/reader.rs), and the construction of the `FullThreats` index tables in [`upstream_nnue/threat_tables.rs`](../crates/janus-engine/src/upstream_nnue/threat_tables.rs); the `HalfKAv2_hm` index program, per-ply accumulator slots and refresh cache are in [`upstream_nnue/half_ka.rs`](../crates/janus-engine/src/upstream_nnue/half_ka.rs); the `FullThreats` contact enumeration, ray and leaper tables, lazily materialised accumulator slots and their seed-or-rebuild methods are in [`upstream_nnue/threats.rs`](../crates/janus-engine/src/upstream_nnue/threats.rs); and the transformer tensors and their loaders, the accumulation kernels, the sparse transform output and the dense layer stacks are in [`upstream_nnue/network.rs`](../crates/janus-engine/src/upstream_nnue/network.rs). [`upstream_nnue/search_counters.rs`](../crates/janus-engine/src/upstream_nnue/search_counters.rs) holds the incremental search measurements used by tests. |
+| [`nnue.rs`](../crates/janus-engine/src/nnue.rs) | `CompactNNUE` | CRTK NNUE v1 float format. Each board pass rebuilds both sums in square order. Widths through 256 use stack storage and wider models share one allocation across perspectives. |
+| [`upstream_nnue.rs`](../crates/janus-engine/src/upstream_nnue.rs) | `UpstreamNNUE` | Stockfish `CURRENT/BIG` (`SFNNv13`) integer inference. See the [loader and search modules](#currentbig-modules) below. |
 | [`janus-simd`](../crates/janus-simd/src/lib.rs) | Upstream NNUE integer kernels | The `Backend` trait exposes row arithmetic. [`scalar.rs`](../crates/janus-simd/src/scalar.rs) implements the reference. [`vector.rs`](../crates/janus-simd/src/vector.rs) shares one set of chunked kernels over primitives supplied by [`avx2.rs`](../crates/janus-simd/src/avx2.rs) and [`avx512.rs`](../crates/janus-simd/src/avx512.rs). The leaves contain the single-intrinsic wrappers. The gate compares every tier with scalar. |
-| [`sf19_nnue.rs`](../crates/janus-engine/src/sf19_nnue.rs) | `SF19NNUE` | Stockfish 19 `CURRENT` file format: the loader and full-rebuild inference. The `FullThreats` and `PP_3Wide` row index programs are in [`sf19_nnue/threats.rs`](../crates/janus-engine/src/sf19_nnue/threats.rs); the fixed-point row kernels and dense-layer propagation in [`sf19_nnue/kernels.rs`](../crates/janus-engine/src/sf19_nnue/kernels.rs); and the search-facing evaluator with its lazily maintained per-ply slots in [`sf19_nnue/evaluator.rs`](../crates/janus-engine/src/sf19_nnue/evaluator.rs). |
-| [`small_nnue.rs`](../crates/janus-engine/src/small_nnue.rs) | `SMALLNNUE` | Stockfish small `HalfKAv2_hm` network.  |
-| [`cnn.rs`](../crates/janus-engine/src/cnn.rs) | `CNN` | ChessRTK `LC0J` residual CNN, MCTS only. The public surface (`CnnModel`, its error and metadata types and the `Evaluator` implementation) is here; the container grammar and its size limits are in [`cnn/parse.rs`](../crates/janus-engine/src/cnn/parse.rs), the layer parameters, inference workspace and per-layer arithmetic in [`cnn/layers.rs`](../crates/janus-engine/src/cnn/layers.rs), and the input encoding, trunk and head passes and output conversion in [`cnn/inference.rs`](../crates/janus-engine/src/cnn/inference.rs). |
+| [`sf19_nnue.rs`](../crates/janus-engine/src/sf19_nnue.rs) | `SF19NNUE` | Loads Stockfish 19 networks. [`sf19_nnue/threats.rs`](../crates/janus-engine/src/sf19_nnue/threats.rs) supplies the SF19 classes to the shared [`FullThreats` builder](../crates/janus-engine/src/upstream_nnue/threat_tables.rs) and computes `PP_3Wide` rows. [`kernels.rs`](../crates/janus-engine/src/sf19_nnue/kernels.rs) runs fixed-point inference. [`evaluator.rs`](../crates/janus-engine/src/sf19_nnue/evaluator.rs) maintains search state per ply. |
+| [`small_nnue.rs`](../crates/janus-engine/src/small_nnue.rs) | `SMALLNNUE` | Stockfish small `HalfKAv2_hm` network. [`cache.rs`](../crates/janus-engine/src/small_nnue/cache.rs) compares piece placements and applies all changed feature rows to local sums. It writes the updated lanes and material buckets back once per king perspective. The first two dense layers use the `janus-simd` byte kernels. |
+| [`cnn.rs`](../crates/janus-engine/src/cnn.rs) | `CNN` | ChessRTK `LC0J` residual CNN, MCTS only. The public surface (`CnnModel`, its error and metadata types and the `MctsEvaluator` implementation) is here; the container grammar and its size limits are in [`cnn/parse.rs`](../crates/janus-engine/src/cnn/parse.rs), the layer parameters, inference workspace and per-layer arithmetic in [`cnn/layers.rs`](../crates/janus-engine/src/cnn/layers.rs), and the input encoding, trunk and head passes and output conversion in [`cnn/inference.rs`](../crates/janus-engine/src/cnn/inference.rs). |
 | [`bt4.rs`](../crates/janus-engine/src/bt4.rs), [`bt4_encoding.rs`](../crates/janus-engine/src/bt4_encoding.rs), [`bt4_inference.rs`](../crates/janus-engine/src/bt4_inference.rs), [`bt4_gpu.rs`](../crates/janus-engine/src/bt4_gpu.rs) | `BT4` | Lazy loader for the CRTK `BT4J` v2 container, the 112-plane input and 1,858-entry policy encoding, scalar CPU inference, and the safe client of the OpenCL subprocess. MCTS only. `bt4_inference.rs` keeps the public `Bt4Network` surface, backend selection and GPU admission; the typed parameter set and its manifest-order loader are in [`bt4_inference/weights.rs`](../crates/janus-engine/src/bt4_inference/weights.rs), the dense, activation, normalization, smolgen and attention kernels in [`bt4_inference/kernels.rs`](../crates/janus-engine/src/bt4_inference/kernels.rs), and the activation workspace with the body, policy and value passes in [`bt4_inference/forward.rs`](../crates/janus-engine/src/bt4_inference/forward.rs). |
 | [`history_window.rs`](../crates/janus-engine/src/history_window.rs) | MCTS position history | `HistoryWindow` is the sliding window of the newest eight real game positions that the `LC0J` CNN and BT4 encoders read along an MCTS descent: set from the UCI game history at the search root, reset at the root of each simulation, one position appended per descendant. One implementation, so the two evaluators cannot disagree on it. |
 | [`loader_error.rs`](../crates/janus-engine/src/loader_error.rs) | Shared loader plumbing | `loader_error!` declares the categorized errors for BT4, CNN and the NNUE loaders. BT4 preserves its underlying I/O cause. The shared read and buffer limits bound whole-file loaders. BT4 streams under its own metadata cap. The fallible buffer helper reserves capacity before initialization. |
@@ -162,6 +174,20 @@ Which evaluator plays is decided in `janus-uci` (`EvaluatorSelection` and the
 `JanusEvaluator` enum), not in the engine crate. Alpha-beta scores are in the
 evaluator's native unit and are never converted; see the crate documentation
 for why that is safe.
+
+### CURRENT/BIG modules
+
+| Task | Implementation |
+|---|---|
+| Validate model identity and read bounded tensors | [`hash.rs`](../crates/janus-engine/src/upstream_nnue/hash.rs) derives the architecture hashes. [`reader.rs`](../crates/janus-engine/src/upstream_nnue/reader.rs) validates the version, architecture and UTF-8 description before reading weights. |
+| Build and evaluate the network | [`network.rs`](../crates/janus-engine/src/upstream_nnue/network.rs) owns the transformer, sparse output and dense layers. [`accumulation.rs`](../crates/janus-engine/src/upstream_nnue/accumulation.rs) updates feature and material-bucket sums. |
+| Follow moves through search | [`evaluator.rs`](../crates/janus-engine/src/upstream_nnue/evaluator.rs) implements the search hooks. [`search_state.rs`](../crates/janus-engine/src/upstream_nnue/search_state.rs) records physical parents for both feature families. Tests measure this work in [`search_counters.rs`](../crates/janus-engine/src/upstream_nnue/search_counters.rs). |
+| Locate and update pieces | [`half_ka.rs`](../crates/janus-engine/src/upstream_nnue/half_ka.rs) handles `HalfKAv2_hm` indices, per-ply sums and the king-square refresh cache. |
+| Find attacker and victim pairs | [`contacts.rs`](../crates/janus-engine/src/upstream_nnue/contacts.rs) enumerates contacts. [`threat_tables.rs`](../crates/janus-engine/src/upstream_nnue/threat_tables.rs) maps contacts to model rows. |
+| Update threat scores | [`threat_delta.rs`](../crates/janus-engine/src/upstream_nnue/threat_delta.rs) reconstructs contact changes. [`threats.rs`](../crates/janus-engine/src/upstream_nnue/threats.rs) decides when to reuse an ancestor, update cached sums or rebuild them. |
+
+All three Stockfish-format loaders use the same header and dense-layer
+readers. SF19 retains its own scalar inference and signed 64-bit dense sums.
 
 ### The GPU path
 
@@ -194,9 +220,9 @@ decision record is [0001-opencl-backend.md](decisions/0001-opencl-backend.md).
 | [`backend.rs`](../crates/janus-uci/src/backend.rs) | Evaluator installation into the worker pools, BT4 backend selection and reporting, and the threading notes. |
 | [`evaluator.rs`](../crates/janus-uci/src/evaluator.rs) | `JanusEvaluator`, the `Eval` request types and the model loader that recognises a file's family. |
 | [`search.rs`](../crates/janus-uci/src/search.rs) | Starting and finishing search jobs for both search modes. |
-| [`parallel.rs`](../crates/janus-uci/src/parallel.rs) | The Lazy-SMP pool: helper spawning, joining, result aggregation and progress relay. |
+| [`parallel.rs`](../crates/janus-uci/src/parallel.rs) | Manages parked Lazy-SMP helpers, collects results and relays progress. |
 | [`limits.rs`](../crates/janus-uci/src/limits.rs) | `go` limit and clock resolution, ponder state and deadlines. |
-| [`lock.rs`](../crates/janus-uci/src/lock.rs) | `lock_unpoisoned`, the one way the crate locks a shared network or search-resource slot: a poisoned guard is recovered rather than panicking the next command. |
+| [`lock.rs`](../crates/janus-uci/src/lock.rs) | `lock_unpoisoned` recovers the guard of a shared CNN or BT4 network after a panic in an unwinding build. |
 | [`memory.rs`](../crates/janus-uci/src/memory.rs) | Host memory and cgroup budget, `Hash` to table-entry translation and admission reporting. |
 | [`perft.rs`](../crates/janus-uci/src/perft.rs) | Developer perft jobs and their result lines. |
 | [`report.rs`](../crates/janus-uci/src/report.rs) | UCI identity, board display, and `info` and `bestmove` output for both search modes. |

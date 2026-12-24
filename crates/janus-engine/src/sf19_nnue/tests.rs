@@ -5,13 +5,54 @@
 //! this repository's convention for model-dependent tests (see the
 //! sibling `upstream_nnue` module's own test suite).
 
-use super::threats::{
-    active_pawn_pairs, enumerate_pawn_pairs, sf19_threat_tables, NUM_VALID_TARGETS, THREAT_MAP,
-};
+use super::threats::{sf19_threat_tables, NUM_VALID_TARGETS, THREAT_MAP};
 use super::*;
 use crate::evaluator::{SearchEvaluator, SearchStateError};
 use crate::loader_error::mutation::{sweep, Shape};
-use crate::upstream_nnue::{type_of, ALL_PIECES, WHITE};
+use crate::upstream_nnue::{find_king, type_of, ALL_PIECES, WHITE};
+
+/// Build correctly shaped tensors whose affine outputs initially vanish.
+pub(super) fn zero_stack() -> Sf19LayerStack {
+    let bytes = vec![0; (1024 + 4) * 32 + (64 + 4) * 32 + 128 + 4];
+    Sf19LayerStack::read(&mut Cursor::new(&bytes)).unwrap()
+}
+
+/// Check the three on-disk strides independently of the loader constants.
+#[test]
+fn sf19_stack_layout_matches_affine_layer() {
+    let mut image = Vec::new();
+    for (width, outputs, tag) in [(1024, 32, 1_i32), (64, 32, 2), (128, 1, 3)] {
+        for row in 0..outputs {
+            image.extend_from_slice(&(-1000 * tag - row).to_le_bytes());
+        }
+        for row in 0..outputs {
+            image.extend((0..width).map(|column| (tag * 71 + row * 13 + column) as u8));
+        }
+    }
+    let mut cursor = Cursor::new(&image);
+    let stack = Sf19LayerStack::read(&mut cursor).unwrap();
+    assert!(cursor.is_at_end());
+    for (biases, weights, width, outputs, tag) in [
+        (&stack.fc0.biases, &stack.fc0.weights, 1024, 32, 1_i32),
+        (&stack.fc1.biases, &stack.fc1.weights, 64, 32, 2),
+        (&stack.fc2.biases, &stack.fc2.weights, 128, 1, 3),
+    ] {
+        assert_eq!(biases.len(), outputs);
+        assert_eq!(weights.len(), width * outputs);
+        for (row, &bias) in biases.iter().enumerate() {
+            assert_eq!(bias, -1000 * tag - row as i32);
+            for column in 0..width {
+                assert_eq!(
+                    weights[row * width + column],
+                    (tag * 71 + row as i32 * 13 + column as i32) as u8
+                );
+            }
+        }
+    }
+    for end in [0, 127, 128, 32_895, 33_023, 35_071, 35_075, image.len() - 1] {
+        assert!(Sf19LayerStack::read(&mut Cursor::new(&image[..end])).is_err());
+    }
+}
 use std::sync::Arc;
 
 /// Used for locating the real `sf_19` network file the task pinned:
@@ -201,12 +242,15 @@ fn fixture_model_loads_the_real_sf19_network_and_matches_every_documented_count(
     assert_eq!(network.half_ka_psqt_weights.len(), HALF_KA_PSQT_COUNT);
     assert_eq!(network.stacks.len(), BUCKET_COUNT);
     for stack in &network.stacks {
-        assert_eq!(stack.fc0_biases.len(), FC0_OUTPUTS);
-        assert_eq!(stack.fc0_weights.len(), FC0_WEIGHT_COUNT);
-        assert_eq!(stack.fc1_biases.len(), FC1_OUTPUTS);
-        assert_eq!(stack.fc1_weights.len(), FC1_WEIGHT_COUNT);
-        assert_eq!(stack.fc2_biases.len(), FC2_OUTPUTS);
-        assert_eq!(stack.fc2_weights.len(), FC2_WEIGHT_COUNT);
+        assert_eq!(stack.fc0.biases.len(), FC0_OUTPUTS);
+        assert_eq!(
+            stack.fc0.weights.len(),
+            FC0_OUTPUTS * TRANSFORMED_DIMENSIONS
+        );
+        assert_eq!(stack.fc1.biases.len(), FC1_OUTPUTS);
+        assert_eq!(stack.fc1.weights.len(), FC1_OUTPUTS * FC1_INPUT_DIMENSIONS);
+        assert_eq!(stack.fc2.biases.len(), FC2_OUTPUTS);
+        assert_eq!(stack.fc2.weights.len(), FC2_OUTPUTS * FC2_INPUT_DIMENSIONS);
     }
 }
 
@@ -478,12 +522,11 @@ fn pawn_pairs_are_each_emitted_exactly_once() {
     // still pairs with both white pawns.
     let position = Position::from_fen("4k3/8/2p5/8/8/8/1PP5/4K3 w - - 0 1").expect("valid FEN");
     let board = stockfish_board(&position);
-    let pairs = enumerate_pawn_pairs(&board);
+    let pawns = Pawns::from_board(&board);
     // b2-c2 (white-white), b2-c7 and c2-c7 (white-black): three
     // eligible pairs, each exactly once.
-    assert_eq!(pairs.len(), 3);
-
-    let active = active_pawn_pairs(&pairs, WHITE, find_king(&board, WHITE));
+    let active: Vec<_> = pawns.rows(WHITE, find_king(&board, WHITE)).collect();
+    assert_eq!(active.len(), 3);
     let mut sorted = active.clone();
     sorted.sort_unstable();
     sorted.dedup();

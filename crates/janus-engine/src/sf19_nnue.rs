@@ -51,7 +51,7 @@
 //! directly via `upstream_nnue::half_ka_index`;
 //! `FullThreats` and `PP_3Wide` use this module's `sf_19` constants, keeping
 //! the two accepted architectures separate (see the type-level
-//! documentation on `threats::Sf19ThreatTables` and `threats::enumerate_pawn_pairs`
+//! documentation on `threats::Sf19ThreatTables` and `threats::Pawns`
 //! for how each is derived from the specification).
 //!
 //! [`Sf19NnueEvaluator`] shares the immutable model through
@@ -68,7 +68,7 @@
 //! [`upstream_nnue`](crate::upstream_nnue) module rather than re-implementing
 //! bounds checking or LEB128 decoding a second time in this crate. Allocation is
 //! fallible throughout the loader: a hostile or truncated file is rejected
-//! with a [`Sf19NnueError`]. Inference consumes a validated
+//! with a [`Sf19NnueError`](crate::sf19_nnue::Sf19NnueError). Inference consumes a validated
 //! [`Position`](janus_core::Position) and uses integer arithmetic. Feature
 //! collections and the lazily initialized process-wide threat tables can
 //! allocate; the full-rebuild entry points do not promise allocation-free
@@ -83,23 +83,22 @@ pub use evaluator::Sf19NnueEvaluator;
 
 use evaluator::Sf19HalfKaSlot;
 use kernels::{
-    add_i16_row, add_i8_row, add_psqt_row, sf19_propagate, write_transformed_half,
-    HALF_TRANSFORMED_DIMENSIONS,
+    add_i16_row, add_i8_row, sf19_propagate, write_transformed_half, HALF_TRANSFORMED_DIMENSIONS,
 };
-use threats::{active_full_threats, active_pawn_pairs, enumerate_pawn_pairs, sf19_threat_tables};
+use threats::{visit_active_threats, Pawns};
 
 use std::fmt;
 use std::path::Path;
 
-use janus_core::Position;
+use janus_core::{Color, Position};
 
 use crate::loader_error::{
     check_buffer_len, loader_error, read_model_file, read_model_file_with_digest,
 };
 use crate::upstream_nnue::{
-    bucket, dense_stack_hash, find_king, half_ka_index, reserve_exact, stockfish_board, Cursor,
-    UpstreamNnueError, UpstreamNnueErrorKind, HALF_KA_DIMENSIONS, HALF_KA_HASH, LAYER_STACKS,
-    MAX_UPSTREAM_MODEL_BYTES, OUTPUT_SCALE,
+    add_psqt_row, bucket, dense_stack_hash, half_ka_index, reserve_exact, stockfish_board,
+    stockfish_square, AffineLayer, Cursor, NetworkFormat, UpstreamNnueError, UpstreamNnueErrorKind,
+    HALF_KA_DIMENSIONS, HALF_KA_HASH, LAYER_STACKS, MAX_UPSTREAM_MODEL_BYTES, OUTPUT_SCALE,
 };
 
 /// Used for matching the little-endian stream version word opening every
@@ -184,34 +183,13 @@ const FC1_OUTPUTS: usize = L3;
 /// Used for sizing `fc_2`'s single scalar output width (spec section 7).
 const FC2_OUTPUTS: usize = 1;
 
-/// Used for padding every affine input row to a SIMD row-alignment width
-/// (`MaxSimdWidth`, spec section 7).
-const MAX_SIMD_WIDTH: usize = 32;
-
-/// Used for sizing `fc_0`'s serialized row stride:
-/// `ceil_to_multiple(TRANSFORMED_DIMENSIONS, MaxSimdWidth)` (spec section 7).
-/// Already a multiple of the SIMD width, so this equals
-/// [`TRANSFORMED_DIMENSIONS`] with no real padding.
-const FC0_PADDED_INPUT_DIMENSIONS: usize =
-    TRANSFORMED_DIMENSIONS.div_ceil(MAX_SIMD_WIDTH) * MAX_SIMD_WIDTH;
-
 /// Used for sizing `fc_1`'s logical input width:
 /// `concat[ac_sqr_0(L2), ac_0(L2)]` (spec section 7).
 const FC1_INPUT_DIMENSIONS: usize = L2 * 2;
 
-/// Used for sizing `fc_1`'s serialized row stride, already aligned to
-/// [`MAX_SIMD_WIDTH`].
-const FC1_PADDED_INPUT_DIMENSIONS: usize =
-    FC1_INPUT_DIMENSIONS.div_ceil(MAX_SIMD_WIDTH) * MAX_SIMD_WIDTH;
-
 /// Used for sizing `fc_2`'s logical input width:
 /// `concat[ac_sqr_0, ac_0, ac_sqr_1, ac_1]`, each [`L2`] wide (spec section 7).
 const FC2_INPUT_DIMENSIONS: usize = FC1_INPUT_DIMENSIONS * 2;
-
-/// Used for sizing `fc_2`'s serialized row stride, already aligned to
-/// [`MAX_SIMD_WIDTH`].
-const FC2_PADDED_INPUT_DIMENSIONS: usize =
-    FC2_INPUT_DIMENSIONS.div_ceil(MAX_SIMD_WIDTH) * MAX_SIMD_WIDTH;
 
 /// Used for counting the elements of format-table field 6, `biases` (spec
 /// section 3).
@@ -236,18 +214,6 @@ const HALF_KA_WEIGHT_COUNT: usize = TRANSFORMED_DIMENSIONS * HALF_KA_DIMENSIONS;
 /// Used for counting the elements of format-table field 12, `psqtWeights` (the
 /// `HalfKAv2_hm` PSQT terms).
 const HALF_KA_PSQT_COUNT: usize = BUCKET_COUNT * HALF_KA_DIMENSIONS;
-
-/// Used for counting the elements of format-table field 13c, one stack's
-/// `fc_0.weights`.
-const FC0_WEIGHT_COUNT: usize = FC0_OUTPUTS * FC0_PADDED_INPUT_DIMENSIONS;
-
-/// Used for counting the elements of format-table field 13f, one stack's
-/// `fc_1.weights`.
-const FC1_WEIGHT_COUNT: usize = FC1_OUTPUTS * FC1_PADDED_INPUT_DIMENSIONS;
-
-/// Used for counting the elements of format-table field 13i, one stack's
-/// `fc_2.weights`.
-const FC2_WEIGHT_COUNT: usize = FC2_OUTPUTS * FC2_PADDED_INPUT_DIMENSIONS;
 
 /// Used for combining `sf_19`'s three feature-set hashes into the
 /// feature-transformer header hash, mirroring Stockfish's
@@ -371,9 +337,10 @@ impl From<UpstreamNnueError> for Sf19NnueError {
     ///
     /// # Returns
     ///
-    /// A [`Sf19NnueError`] preserving the original category and message.
+    /// A [`Sf19NnueError`] preserving the original category, message and cause.
     fn from(error: UpstreamNnueError) -> Self {
-        let kind = match error.kind() {
+        let (kind, message, source) = error.into_parts();
+        let kind = match kind {
             UpstreamNnueErrorKind::Io => Sf19NnueErrorKind::Io,
             UpstreamNnueErrorKind::InvalidFormat => Sf19NnueErrorKind::InvalidFormat,
             UpstreamNnueErrorKind::UnsupportedArchitecture => {
@@ -381,7 +348,11 @@ impl From<UpstreamNnueError> for Sf19NnueError {
             }
             UpstreamNnueErrorKind::ResourceLimit => Sf19NnueErrorKind::ResourceLimit,
         };
-        Self::new(kind, error.message().to_owned())
+        Self {
+            kind,
+            message,
+            source,
+        }
     }
 }
 
@@ -440,21 +411,12 @@ pub struct Sf19NnueInfo {
 /// since this module's inference is a full, non-incremental rebuild (see
 /// the module documentation).
 struct Sf19LayerStack {
-    /// Used for the thirty-two `fc_0` output biases (field 13b).
-    fc0_biases: Vec<i32>,
-    /// Used for the row-major `[32][1024]` signed-byte `fc_0` weights
-    /// (field 13c).
-    fc0_weights: Vec<u8>,
-    /// Used for the thirty-two `fc_1` output biases (field 13e).
-    fc1_biases: Vec<i32>,
-    /// Used for the row-major `[32][64]` signed-byte `fc_1` weights
-    /// (field 13f).
-    fc1_weights: Vec<u8>,
-    /// Used for the single `fc_2` output bias (field 13h).
-    fc2_biases: Vec<i32>,
-    /// Used for the row-major `[1][128]` signed-byte `fc_2` weights
-    /// (field 13i).
-    fc2_weights: Vec<u8>,
+    /// First affine layer, fields 13b and 13c.
+    fc0: AffineLayer,
+    /// Second affine layer, fields 13e and 13f.
+    fc1: AffineLayer,
+    /// Final scalar layer, fields 13h and 13i.
+    fc2: AffineLayer,
 }
 
 impl Sf19LayerStack {
@@ -474,58 +436,30 @@ impl Sf19LayerStack {
     ///
     /// Returns an error for truncated data or allocation failure.
     fn read(cursor: &mut Cursor<'_>) -> Result<Self, UpstreamNnueError> {
-        let fc0_biases = read_raw_i32_array(cursor, FC0_OUTPUTS, "fc_0 biases")?;
-        let fc0_weights = cursor.read_byte_vector(FC0_WEIGHT_COUNT, "fc_0 weights")?;
-        let fc1_biases = read_raw_i32_array(cursor, FC1_OUTPUTS, "fc_1 biases")?;
-        let fc1_weights = cursor.read_byte_vector(FC1_WEIGHT_COUNT, "fc_1 weights")?;
-        let fc2_biases = read_raw_i32_array(cursor, FC2_OUTPUTS, "fc_2 biases")?;
-        let fc2_weights = cursor.read_byte_vector(FC2_WEIGHT_COUNT, "fc_2 weights")?;
         Ok(Self {
-            fc0_biases,
-            fc0_weights,
-            fc1_biases,
-            fc1_weights,
-            fc2_biases,
-            fc2_weights,
+            fc0: AffineLayer::read_named(
+                cursor,
+                TRANSFORMED_DIMENSIONS,
+                FC0_OUTPUTS,
+                "fc_0 biases",
+                "fc_0 weights",
+            )?,
+            fc1: AffineLayer::read_named(
+                cursor,
+                FC1_INPUT_DIMENSIONS,
+                FC1_OUTPUTS,
+                "fc_1 biases",
+                "fc_1 weights",
+            )?,
+            fc2: AffineLayer::read_named(
+                cursor,
+                FC2_INPUT_DIMENSIONS,
+                FC2_OUTPUTS,
+                "fc_2 biases",
+                "fc_2 weights",
+            )?,
         })
     }
-}
-
-/// Used for decoding an exact-size little-endian `i32` array with no
-/// LEB128 compression, matching a raw table field whose element type is
-/// signed 32-bit (the per-layer biases, format-table fields 13b/13e/13h).
-///
-/// Reused [`Cursor::read_slice`](crate::upstream_nnue) and
-/// [`reserve_exact`](crate::upstream_nnue) do the bounds checking and
-/// fallible allocation; this function only assembles the four-byte
-/// little-endian chunks the sibling module's `read_u32` already decodes
-/// one field at a time.
-///
-/// # Arguments
-///
-/// * `cursor` - bounded cursor positioned at the array
-/// * `count` - number of elements to decode
-/// * `label` - diagnostic name of the tensor being read
-///
-/// # Returns
-///
-/// The decoded values in file order.
-///
-/// # Errors
-///
-/// Returns an error for truncation or allocation failure.
-fn read_raw_i32_array(
-    cursor: &mut Cursor<'_>,
-    count: usize,
-    label: &str,
-) -> Result<Vec<i32>, UpstreamNnueError> {
-    let bytes = cursor.read_slice(count * 4, label)?;
-    let mut output = Vec::new();
-    reserve_exact(&mut output, count, label)?;
-    for chunk in bytes.chunks_exact(4) {
-        output.push(i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
-    }
-    Ok(output)
 }
 
 /// Safe loader and full-rebuild evaluator for Stockfish 19 `CURRENT` NNUE
@@ -648,32 +582,8 @@ impl Sf19Nnue {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Sf19NnueError> {
         check_buffer_len(bytes.len(), MAX_UPSTREAM_MODEL_BYTES, "Stockfish 19 NNUE")?;
         let mut cursor = Cursor::new(bytes);
-        let version = cursor.read_u32("version")?;
-        if version != SF19_VERSION {
-            return Err(invalid(format!(
-                "unsupported Stockfish 19 NNUE version 0x{version:08x}; expected 0x{SF19_VERSION:08x}"
-            )));
-        }
-        let network_hash = cursor.read_u32("network hash")?;
-        if network_hash != SF19_NETWORK_HASH {
-            return Err(Sf19NnueError::new(
-                Sf19NnueErrorKind::UnsupportedArchitecture,
-                format!(
-                    "unsupported Stockfish 19 NNUE network hash 0x{network_hash:08x}; expected 0x{SF19_NETWORK_HASH:08x}"
-                ),
-            ));
-        }
-        let description_len = cursor.read_length("description length", 1 << 20)?;
-        let description_bytes = cursor.read_slice(description_len, "description")?;
-        let description_text = std::str::from_utf8(description_bytes)
-            .map_err(|_| invalid("Stockfish 19 NNUE description is not valid UTF-8"))?;
-        let mut description = String::new();
-        description
-            .try_reserve_exact(description_text.len())
-            .map_err(|_| {
-                Sf19NnueError::resource_limit("could not reserve Stockfish 19 NNUE description")
-            })?;
-        description.push_str(description_text);
+        let network_hash = SF19_NETWORK_HASH;
+        let description = cursor.read_preamble(NetworkFormat::Sf19, SF19_VERSION, network_hash)?;
 
         let feature_hash = cursor.read_u32("feature-transformer hash")?;
         if feature_hash != SF19_FEATURE_HASH {
@@ -738,11 +648,7 @@ impl Sf19Nnue {
     /// `true` when the first four bytes decode to [`SF19_VERSION`].
     #[must_use]
     pub fn has_sf19_header(bytes: &[u8]) -> bool {
-        bytes
-            .get(..4)
-            .and_then(|prefix| prefix.try_into().ok())
-            .map(u32::from_le_bytes)
-            == Some(SF19_VERSION)
+        bytes.starts_with(&SF19_VERSION.to_le_bytes())
     }
 
     /// Used for retrieving immutable model metadata.
@@ -919,15 +825,15 @@ impl Sf19Nnue {
         position: &Position,
         seed: Option<&Sf19HalfKaSlot>,
     ) -> Sf19TransformedState {
-        let board = stockfish_board(position);
-        let threat_tables = sf19_threat_tables();
-        // A seeded call already holds the pair rows, so it does not need the
-        // pairs themselves. `Vec::new` does not touch the heap.
-        let pawn_pairs = if seed.is_none() {
-            enumerate_pawn_pairs(&board)
+        let fresh;
+        let board = if let Some(slot) = seed {
+            &slot.board
         } else {
-            Vec::new()
+            fresh = stockfish_board(position);
+            &fresh
         };
+        let kings =
+            [Color::White, Color::Black].map(|side| stockfish_square(position.king_square(side)));
 
         let mut accumulators = match seed {
             Some(slot) => {
@@ -968,20 +874,20 @@ impl Sf19Nnue {
             ],
         };
 
-        for perspective in [0_usize, 1_usize] {
-            let king_square = find_king(&board, perspective);
+        visit_active_threats(position, board, kings, |perspective, feature| {
             let accumulator = &mut accumulators[perspective];
-
-            for feature in active_full_threats(&board, perspective, threat_tables) {
-                add_i8_row(&mut accumulator.lanes, &self.threat_weights, feature);
-                add_psqt_row(&mut accumulator.psqt, &self.threat_psqt_weights, feature);
-            }
-            if seed.is_none() {
-                for row in active_pawn_pairs(&pawn_pairs, perspective, king_square) {
+            add_i8_row(&mut accumulator.lanes, &self.threat_weights, feature);
+            add_psqt_row(&mut accumulator.psqt, &self.threat_psqt_weights, feature);
+        });
+        if seed.is_none() {
+            let pawns = Pawns::from_board(board);
+            for (perspective, king_square) in kings.into_iter().enumerate() {
+                let accumulator = &mut accumulators[perspective];
+                for row in pawns.rows(perspective, king_square) {
                     add_i8_row(&mut accumulator.lanes, &self.pair_weights, row);
                     add_psqt_row(&mut accumulator.psqt, &self.pair_psqt_weights, row);
                 }
-                for (square, &piece) in board.iter().enumerate() {
+                for (square, piece) in board.pieces().enumerate() {
                     if piece == 0 {
                         continue;
                     }

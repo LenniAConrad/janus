@@ -48,20 +48,20 @@ stat -c '%s bytes' /absolute/path/to/nn-fcf986aea78a.nnue
 (Get-FileHash nn-fcf986aea78a.nnue -Algorithm SHA256).Hash   # Windows
 ```
 
-The loaders check a file's architecture, not its identity: `UpstreamNNUE`
-accepts one fixed `SFNNv13 CURRENT/BIG` architecture, `SF19NNUE` the
-Stockfish 19 architecture, and `SMALLNNUE` Stockfish's small architecture. A
-different network of the right architecture loads without complaint. What the
-engine does instead is report the digest: after loading one of these three
-families it prints
+The loaders check the file's architecture. `UpstreamNNUE` accepts
+`SFNNv13 CURRENT/BIG`, `SF19NNUE` accepts the Stockfish 19 architecture,
+and `SMALLNNUE` accepts Stockfish's small architecture. Many networks
+can share an architecture. To identify the exact weights, Janus hashes
+the bytes it parses. After a successful load of any of these three
+families or `CompactNNUE`, the GUI log includes this line.
 
 ```text
 info string Eval File sha256 <64 hex digits>
 ```
 
-so the comparison with the table can be made from the GUI's engine log, and
-when the file name has Stockfish's `nn-<12 hex digits>` form and those digits
-are not the start of the digest, it adds
+Compare the digest with the table above or the model provider's record.
+For names of the form `nn-<12 hex digits>`, a mismatch with the start of
+the digest produces this warning.
 
 ```text
 info string warning: Eval File is named for sha256 <12 digits>, but its sha256 begins <12 digits>: the file is damaged or is not the network its name says

@@ -105,8 +105,7 @@ loader_error! {
         kind: Bt4ErrorKind,
         io: "BT4 I/O error",
         new: pub(crate),
-        format: Format,
-        source: source
+        format: Format
     }
 }
 

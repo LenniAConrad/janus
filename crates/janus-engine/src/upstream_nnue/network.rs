@@ -10,6 +10,8 @@
 //! `threats`; the incremental search state that drives them stays in the
 //! parent module.
 
+use super::accumulation::{add_i16_features, add_i8_features, apply_feature_delta};
+use super::contacts::active_threats;
 use super::half_ka::{
     active_half_ka, half_ka_index, write_half_ka_accumulator_delta, write_half_ka_psqt_delta,
     HalfKaRefreshCache, HalfKaSlot,
@@ -18,12 +20,11 @@ use super::reader::{
     ceil_to_multiple, checked_product, copy_slice, invalid, reserve_exact, Cursor,
 };
 use super::simd::{self, Backend as _};
-use super::threats::active_threats;
 use super::{
-    find_king, ThreatTables, UpstreamNnueError, UpstreamNnueErrorKind, FC0_OUTPUT_DIMENSIONS,
-    FC1_PADDED_INPUT_DIMENSIONS, FC1_PROPAGATION_DIMENSIONS, HALF_KA_DIMENSIONS,
-    HALF_TRANSFORMED_DIMENSIONS, L2, L3, LAYER_STACKS, OUTPUT_SCALE, THREAT_DIMENSIONS,
-    TOTAL_INPUT_DIMENSIONS, TRANSFORMED_DIMENSIONS, WEIGHT_SCALE_BITS,
+    find_king, StockfishBoard, ThreatTables, UpstreamNnueError, UpstreamNnueErrorKind,
+    FC0_OUTPUT_DIMENSIONS, FC1_PADDED_INPUT_DIMENSIONS, FC1_PROPAGATION_DIMENSIONS,
+    HALF_KA_DIMENSIONS, HALF_TRANSFORMED_DIMENSIONS, L2, L3, LAYER_STACKS, OUTPUT_SCALE,
+    THREAT_DIMENSIONS, TOTAL_INPUT_DIMENSIONS, TRANSFORMED_DIMENSIONS, WEIGHT_SCALE_BITS,
 };
 use janus_core::Position;
 
@@ -124,20 +125,20 @@ impl FeatureTransformer {
     pub(super) fn refresh_half_ka_perspective_cached(
         &self,
         slot: &mut HalfKaSlot,
-        board: &[usize; 64],
+        board: &StockfishBoard,
         perspective: usize,
         cache: &mut HalfKaRefreshCache,
     ) -> usize {
         let king_square = find_king(board, perspective);
         let entry = cache.entry_mut(perspective, king_square);
         let mut changed_rows = 0;
-        for (square, &piece) in board.iter().enumerate() {
+        for (square, piece) in board.pieces().enumerate() {
             let cached = usize::from(entry.board[square]);
             if cached == piece {
                 continue;
             }
             if cached != 0 {
-                apply_i16_feature_delta(
+                apply_feature_delta(
                     &mut entry.accumulation,
                     &mut entry.psqt,
                     half_ka_index(perspective, square, cached, king_square),
@@ -148,7 +149,7 @@ impl FeatureTransformer {
                 changed_rows += 1;
             }
             if piece != 0 {
-                apply_i16_feature_delta(
+                apply_feature_delta(
                     &mut entry.accumulation,
                     &mut entry.psqt,
                     half_ka_index(perspective, square, piece, king_square),
@@ -158,7 +159,7 @@ impl FeatureTransformer {
                 );
                 changed_rows += 1;
             }
-            entry.board[square] = u8::try_from(piece).unwrap_or(0);
+            entry.board[square] = board.codes[square];
         }
         slot.accumulation[perspective].copy_from_slice(&entry.accumulation);
         slot.psqt[perspective] = entry.psqt;
@@ -184,7 +185,7 @@ impl FeatureTransformer {
     pub(super) fn refresh_half_ka_perspective_from_board(
         &self,
         slot: &mut HalfKaSlot,
-        board: &[usize; 64],
+        board: &StockfishBoard,
         perspective: usize,
     ) {
         slot.accumulation[perspective].copy_from_slice(&self.biases);
@@ -266,7 +267,7 @@ impl FeatureTransformer {
     pub(super) fn transform(
         &self,
         position: &Position,
-        board: &[usize; 64],
+        board: &StockfishBoard,
         bucket: usize,
         threat_tables: &ThreatTables,
     ) -> TransformOutput {
@@ -329,190 +330,6 @@ pub(super) fn psqt_difference(
     (half_ka[stm][bucket] - half_ka[opponent][bucket] + threats[stm][bucket]
         - threats[opponent][bucket])
         / 2
-}
-
-/// Used for adding active signed-16 `HalfKA` rows and their
-/// material-bucket PSQT lanes.
-///
-/// # Arguments
-///
-/// * `accumulation` - destination transform accumulator
-/// * `psqt_accumulation` - destination material-bucket PSQT lanes
-/// * `features` - active `HalfKA` feature indices
-/// * `weights` - row-major transform weight table
-/// * `psqt` - row-major PSQT weight table
-///
-/// # Panics
-///
-/// Panics if a feature indexes a row beyond either weight table; model
-/// loading sizes both tables to cover every valid feature.
-fn add_i16_features(
-    accumulation: &mut [i16],
-    psqt_accumulation: &mut [i64; LAYER_STACKS],
-    features: &[usize],
-    weights: &[i16],
-    psqt: &[i32],
-) {
-    for &feature in features {
-        let base = feature * TRANSFORMED_DIMENSIONS;
-        simd::Active::acc16_add_i16_row(
-            accumulation,
-            &weights[base..base + TRANSFORMED_DIMENSIONS],
-        );
-        let psqt_base = feature * LAYER_STACKS;
-        for (target, &weight) in psqt_accumulation
-            .iter_mut()
-            .zip(&psqt[psqt_base..psqt_base + LAYER_STACKS])
-        {
-            *target += i64::from(weight);
-        }
-    }
-}
-
-/// Used for adding active signed-byte `FullThreats` rows and their PSQT
-/// lanes.
-///
-/// The caller owns both destination buffers and supplies feature indices from
-/// the validated `FullThreats` table. Complete feature pairs share one pass so
-/// each 1,024-lane destination stays live across two ordered additions; an odd
-/// final row uses the same operation alone. Every serialized signed byte is
-/// sign-extended to `i16` before the wrapping
-/// addition, and model loading guarantees all referenced transform and PSQT
-/// rows are whole.
-///
-/// # Arguments
-///
-/// * `accumulation` - destination transform accumulator
-/// * `psqt_accumulation` - destination material-bucket PSQT lanes
-/// * `features` - active `FullThreats` feature indices
-/// * `weights` - row-major signed-byte transform weight table
-/// * `psqt` - row-major PSQT weight table
-///
-/// # Panics
-///
-/// Panics if a feature indexes a row beyond either weight table; model
-/// loading sizes both tables to cover every valid feature.
-pub(super) fn add_i8_features(
-    accumulation: &mut [i16],
-    psqt_accumulation: &mut [i64; LAYER_STACKS],
-    features: &[usize],
-    weights: &[u8],
-    psqt: &[i32],
-) {
-    let mut pairs = features.chunks_exact(2);
-    for pair in &mut pairs {
-        let first = pair[0];
-        let second = pair[1];
-        let first_base = first * TRANSFORMED_DIMENSIONS;
-        let second_base = second * TRANSFORMED_DIMENSIONS;
-        simd::Active::acc16_add_i8_row_pair(
-            accumulation,
-            &weights[first_base..first_base + TRANSFORMED_DIMENSIONS],
-            &weights[second_base..second_base + TRANSFORMED_DIMENSIONS],
-        );
-        let first_psqt_base = first * LAYER_STACKS;
-        let second_psqt_base = second * LAYER_STACKS;
-        for ((target, &first_weight), &second_weight) in psqt_accumulation
-            .iter_mut()
-            .zip(&psqt[first_psqt_base..first_psqt_base + LAYER_STACKS])
-            .zip(&psqt[second_psqt_base..second_psqt_base + LAYER_STACKS])
-        {
-            *target += i64::from(first_weight);
-            *target += i64::from(second_weight);
-        }
-    }
-
-    for &feature in pairs.remainder() {
-        let base = feature * TRANSFORMED_DIMENSIONS;
-        simd::Active::acc16_add_i8_row(accumulation, &weights[base..base + TRANSFORMED_DIMENSIONS]);
-        let psqt_base = feature * LAYER_STACKS;
-        for (target, &weight) in psqt_accumulation
-            .iter_mut()
-            .zip(&psqt[psqt_base..psqt_base + LAYER_STACKS])
-        {
-            *target += i64::from(weight);
-        }
-    }
-}
-
-/// Used for applying one signed `HalfKA` row delta and its PSQT lanes.
-///
-/// `sign` is exactly `-1` or `1`. Separate add and subtract kernel calls
-/// keep the arithmetic branch-free per lane while checked slices protect
-/// every model-row bound.
-fn apply_i16_feature_delta(
-    accumulation: &mut [i16; TRANSFORMED_DIMENSIONS],
-    psqt_accumulation: &mut [i64; LAYER_STACKS],
-    feature: usize,
-    sign: i32,
-    weights: &[i16],
-    psqt: &[i32],
-) {
-    debug_assert!(matches!(sign, -1 | 1));
-    let base = feature * TRANSFORMED_DIMENSIONS;
-    let row = &weights[base..base + TRANSFORMED_DIMENSIONS];
-    if sign > 0 {
-        simd::Active::acc16_add_i16_row(accumulation, row);
-    } else {
-        simd::Active::acc16_sub_i16_row(accumulation, row);
-    }
-
-    let psqt_base = feature * LAYER_STACKS;
-    if sign > 0 {
-        for (target, &weight) in psqt_accumulation
-            .iter_mut()
-            .zip(&psqt[psqt_base..psqt_base + LAYER_STACKS])
-        {
-            *target += i64::from(weight);
-        }
-    } else {
-        for (target, &weight) in psqt_accumulation
-            .iter_mut()
-            .zip(&psqt[psqt_base..psqt_base + LAYER_STACKS])
-        {
-            *target -= i64::from(weight);
-        }
-    }
-}
-
-/// Used for applying one signed `FullThreats` row delta and its PSQT lanes.
-///
-/// `sign` is exactly `-1` or `1`. Separate add and subtract kernel calls
-/// keep the arithmetic branch-free per lane while checked slices protect
-/// every model-row bound.
-pub(super) fn apply_i8_feature_delta(
-    accumulation: &mut [i16; TRANSFORMED_DIMENSIONS],
-    psqt_accumulation: &mut [i64; LAYER_STACKS],
-    feature: usize,
-    sign: i32,
-    weights: &[u8],
-    psqt: &[i32],
-) {
-    debug_assert!(matches!(sign, -1 | 1));
-    let base = feature * TRANSFORMED_DIMENSIONS;
-    let row = &weights[base..base + TRANSFORMED_DIMENSIONS];
-    if sign > 0 {
-        simd::Active::acc16_add_i8_row(accumulation, row);
-    } else {
-        simd::Active::acc16_sub_i8_row(accumulation, row);
-    }
-
-    let psqt_base = feature * LAYER_STACKS;
-    if sign > 0 {
-        for (target, &weight) in psqt_accumulation
-            .iter_mut()
-            .zip(&psqt[psqt_base..psqt_base + LAYER_STACKS])
-        {
-            *target += i64::from(weight);
-        }
-    } else {
-        for (target, &weight) in psqt_accumulation
-            .iter_mut()
-            .zip(&psqt[psqt_base..psqt_base + LAYER_STACKS])
-        {
-            *target -= i64::from(weight);
-        }
-    }
 }
 
 /// Used for applying one pairwise-clipped transformer half and recording
@@ -803,6 +620,11 @@ pub(super) struct SparseAffineLayer {
     /// `input_major_weights` at load time and kept equal to it by every
     /// writer when zeroing an input lane; never serialized.
     pub(super) quad_weights: Vec<u8>,
+    /// Prefix length in each perspective through the last nonzero FC0
+    /// weight, rounded up to a complete quad. The research writer only
+    /// clears weights, so a loaded bound can become conservative but never
+    /// excludes a contribution.
+    active_inputs: [usize; 2],
 }
 
 /// Used for locating one FC0 weight in [`SparseAffineLayer::quad_weights`].
@@ -823,8 +645,6 @@ pub(super) const fn quad_weight_index(input: usize, output: usize) -> usize {
 const _: () = assert!(simd::QUAD_OUTPUTS == FC0_OUTPUT_DIMENSIONS);
 // Each perspective's half starts on a quad boundary.
 const _: () = assert!(HALF_TRANSFORMED_DIMENSIONS % 4 == 0);
-
-impl AffineLayer {}
 
 impl SparseAffineLayer {
     /// Used for validating and transposing the exact `1024 -> 32`
@@ -900,10 +720,18 @@ impl SparseAffineLayer {
                     input_major_weights[input * FC0_OUTPUT_DIMENSIONS + output];
             }
         }
+        let active_inputs = std::array::from_fn(|side| {
+            let bytes = HALF_TRANSFORMED_DIMENSIONS * FC0_OUTPUT_DIMENSIONS;
+            let half = &quad_weights[side * bytes..(side + 1) * bytes];
+            half.rchunks_exact(4 * FC0_OUTPUT_DIMENSIONS)
+                .position(|quad| quad.iter().any(|&weight| weight != 0))
+                .map_or(0, |trailing| HALF_TRANSFORMED_DIMENSIONS - 4 * trailing)
+        });
         Ok(Self {
             biases: layer.biases,
             input_major_weights,
             quad_weights,
+            active_inputs,
         })
     }
 
@@ -949,20 +777,23 @@ impl SparseAffineLayer {
     ) {
         debug_assert_eq!(psq.len(), TRANSFORMED_DIMENSIONS);
         debug_assert_eq!(threats.len(), TRANSFORMED_DIMENSIONS);
-        debug_assert!(output_offset + HALF_TRANSFORMED_DIMENSIONS <= TRANSFORMED_DIMENSIONS);
+        debug_assert!(matches!(output_offset, 0 | HALF_TRANSFORMED_DIMENSIONS));
+        let width = self.active_inputs[output_offset / HALF_TRANSFORMED_DIMENSIONS];
         let mut activations = [0_u8; HALF_TRANSFORMED_DIMENSIONS];
+        let active = &mut activations[..width];
+        let high = HALF_TRANSFORMED_DIMENSIONS..HALF_TRANSFORMED_DIMENSIONS + width;
         simd::Active::acc16_combined_clipped_bytes_into(
-            &psq[..HALF_TRANSFORMED_DIMENSIONS],
-            &threats[..HALF_TRANSFORMED_DIMENSIONS],
-            &psq[HALF_TRANSFORMED_DIMENSIONS..TRANSFORMED_DIMENSIONS],
-            &threats[HALF_TRANSFORMED_DIMENSIONS..TRANSFORMED_DIMENSIONS],
-            &mut activations,
+            &psq[..width],
+            &threats[..width],
+            &psq[high.clone()],
+            &threats[high],
+            active,
         );
         let base = quad_weight_index(output_offset, 0);
         simd::Active::fc0_quads_into(
             output,
-            &activations,
-            &self.quad_weights[base..base + HALF_TRANSFORMED_DIMENSIONS * FC0_OUTPUT_DIMENSIONS],
+            active,
+            &self.quad_weights[base..base + width * FC0_OUTPUT_DIMENSIONS],
         );
     }
 
@@ -1032,18 +863,43 @@ impl AffineLayer {
         input_dimensions: usize,
         output_dimensions: usize,
     ) -> Result<Self, UpstreamNnueError> {
+        Self::read_named(
+            cursor,
+            input_dimensions,
+            output_dimensions,
+            "affine bias",
+            "affine weights",
+        )
+    }
+
+    /// Read one row-major layer with the caller's tensor names in diagnostics.
+    ///
+    /// # Arguments
+    ///
+    /// * `cursor` - stream positioned at the biases
+    /// * `input_dimensions` - logical width before padding to 32 bytes
+    /// * `output_dimensions` - number of rows
+    /// * `bias_label` - field name for a truncated bias
+    /// * `weight_label` - field name for the weight bytes
+    pub(crate) fn read_named(
+        cursor: &mut Cursor<'_>,
+        input_dimensions: usize,
+        output_dimensions: usize,
+        bias_label: &str,
+        weight_label: &str,
+    ) -> Result<Self, UpstreamNnueError> {
         let padded_input_dimensions = ceil_to_multiple(input_dimensions, 32)?;
         let mut biases = Vec::new();
         reserve_exact(&mut biases, output_dimensions, "affine biases")?;
         for _ in 0..output_dimensions {
-            biases.push(cursor.read_i32("affine bias")?);
+            biases.push(cursor.read_i32(bias_label)?);
         }
         let count = checked_product(
             output_dimensions,
             padded_input_dimensions,
             "affine weight count",
         )?;
-        let weights = cursor.read_byte_vector(count, "affine weights")?;
+        let weights = cursor.read_byte_vector(count, weight_label)?;
         Ok(Self {
             input_dimensions,
             padded_input_dimensions,
@@ -1085,7 +941,7 @@ impl AffineLayer {
     /// # Returns
     ///
     /// The single biased dot product in internal units.
-    fn forward_single(&self, input: &[i32]) -> i32 {
+    pub(crate) fn forward_single(&self, input: &[i32]) -> i32 {
         debug_assert_eq!(self.output_dimensions, 1);
         debug_assert_eq!(input.len(), self.input_dimensions);
         self.biases[0].wrapping_add(simd::Active::dot_i8_row(

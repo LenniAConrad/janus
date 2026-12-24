@@ -45,7 +45,7 @@ fn shallow_syzygy_tt_bound_does_not_trigger_reverse_futility() {
     let beta = alpha + 1;
     let expected = TB_WIN_SCORE - 2;
     assert_eq!(
-        context.negamax(&mut position, 2, alpha, beta, 1, false, false),
+        context.negamax(&mut position, 2, (alpha, beta), 1, false, false),
         Some(expected)
     );
     assert!(context.syzygy.as_ref().unwrap().hits() > 0);
@@ -59,7 +59,7 @@ fn shallow_syzygy_tt_bound_does_not_trigger_reverse_futility() {
 
     let nodes_before = context.nodes;
     assert_eq!(
-        context.negamax(&mut position, 4, alpha, beta, 1, false, false),
+        context.negamax(&mut position, 4, (alpha, beta), 1, false, false),
         Some(expected)
     );
     let searched_nodes = context.nodes - nodes_before;
@@ -142,9 +142,15 @@ fn a_mate_target_ends_the_search_on_the_proving_iteration() {
     let stop = AtomicBool::new(false);
     let mut batches = Vec::new();
     let lines = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_multi_pv_with_observer(&position, limits, None, 2, &stop, |infos| {
-            batches.push(infos[0].clone());
-        })
+        .search_request(
+            SearchRequest {
+                multi_pv: 2,
+                ..SearchRequest::new(&position, limits, &stop)
+            },
+            |infos| {
+                batches.push(infos[0].clone());
+            },
+        )
         .unwrap();
     assert_eq!(lines[0].best_move.unwrap().to_string(), "a7g7");
     assert!(is_short_mate(lines[0].score), "{}", lines[0].score);
@@ -197,10 +203,22 @@ fn root_move_whitelist_limits_main_search_and_ignores_input_order() {
     let limits = SearchLimits::depth(4).with_nodes(1);
 
     let forward = AlphaBeta::with_tt_entries(Classical, 1 << 10)
-        .search_root_moves(&position, limits.clone(), &[first, second])
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&[first, second]),
+                ..SearchRequest::new(&position, limits.clone(), &AtomicBool::new(false))
+            },
+            |_| {},
+        )
         .unwrap();
     let reversed = AlphaBeta::with_tt_entries(Classical, 1 << 10)
-        .search_root_moves(&position, limits, &[second, first, second])
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&[second, first, second]),
+                ..SearchRequest::new(&position, limits, &AtomicBool::new(false))
+            },
+            |_| {},
+        )
         .unwrap();
 
     assert_eq!(forward.best_move, reversed.best_move);
@@ -223,7 +241,13 @@ fn root_move_whitelist_restricts_mate_probe_and_helper_search() {
         .find(|mv| *mv != excluded)
         .expect("fixture has a non-mating alternative");
     let result = AlphaBeta::with_tt_entries(Classical, 1 << 10)
-        .search_root_moves(&mating, shallow_limits(2), &[allowed])
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&[allowed]),
+                ..SearchRequest::new(&mating, shallow_limits(2), &AtomicBool::new(false))
+            },
+            |_| {},
+        )
         .unwrap();
     assert_eq!(result.best_move, Some(allowed));
 
@@ -231,7 +255,14 @@ fn root_move_whitelist_restricts_mate_probe_and_helper_search() {
     let helper_move = position.parse_uci_move("e2e4").unwrap();
     let stop = AtomicBool::new(false);
     let helper = AlphaBeta::with_tt_entries(Classical, 1 << 10)
-        .search_root_moves_as_helper(&position, shallow_limits(4), &[helper_move], &stop, 1)
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&[helper_move]),
+                worker_index: 1,
+                ..SearchRequest::new(&position, shallow_limits(4), &stop)
+            },
+            |_| {},
+        )
         .unwrap();
     assert_eq!(helper.best_move, Some(helper_move));
     assert_eq!(helper.principal_variation.first(), Some(&helper_move));
@@ -246,13 +277,45 @@ fn root_move_whitelist_reports_empty_and_illegal_inputs() {
     let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 10);
 
     assert_eq!(
-        searcher.search_root_moves(&position, shallow_limits(2), &[]),
+        searcher.search_single(
+            SearchRequest {
+                root_moves: Some(&[]),
+                ..SearchRequest::new(&position, shallow_limits(2), &AtomicBool::new(false))
+            },
+            |_| {}
+        ),
         Err(SearchError::EmptyRootMoves)
     );
     assert_eq!(
-        searcher.search_root_moves(&position, shallow_limits(2), &[illegal]),
+        searcher.search_single(
+            SearchRequest {
+                root_moves: Some(&[illegal]),
+                ..SearchRequest::new(&position, shallow_limits(2), &AtomicBool::new(false))
+            },
+            |_| {}
+        ),
         Err(SearchError::IllegalRootMove(illegal))
     );
+}
+
+/// Rejecting a request must not age or wipe the last completed search.
+#[test]
+fn rejected_root_whitelist_preserves_generation_and_table() {
+    let position = Position::start();
+    let stop = AtomicBool::new(false);
+    let illegal: Move = "e7e5".parse().unwrap();
+    let mut searcher = AlphaBeta::with_tt_entries(NeutralEvaluator, 128);
+    searcher.search(&position, shallow_limits(3)).unwrap();
+    let generation = searcher.generation;
+    let occupied = searcher.current_hashfull_per_mille();
+    assert!(occupied > 0);
+    for moves in [&[][..], &[illegal][..]] {
+        let mut request = SearchRequest::new(&position, shallow_limits(2), &stop);
+        request.root_moves = Some(moves);
+        assert!(searcher.search_request(request, |_| {}).is_err());
+        assert_eq!(searcher.generation, generation);
+        assert_eq!(searcher.current_hashfull_per_mille(), occupied);
+    }
 }
 
 /// Used for verifying that `MultiPV` reports complete, rank-ordered
@@ -265,12 +328,12 @@ fn multi_pv_reports_complete_ranked_batches_with_root_filtering() {
     let mut batches = Vec::new();
     let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 14);
     let lines = searcher
-        .search_multi_pv_with_observer(
-            &position,
-            shallow_limits(3),
-            Some(&roots),
-            roots.len(),
-            &stop,
+        .search_request(
+            SearchRequest {
+                root_moves: Some(&roots),
+                multi_pv: roots.len(),
+                ..SearchRequest::new(&position, shallow_limits(3), &stop)
+            },
             |infos| batches.push(infos.to_vec()),
         )
         .unwrap();
@@ -306,14 +369,17 @@ fn multi_pv_one_preserves_single_line_search_behavior() {
     let stop = AtomicBool::new(false);
     let mut reference_infos = Vec::new();
     let reference = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_with_observer(&position, limits.clone(), &stop, |info| {
-            reference_infos.push(info.clone());
-        })
+        .search_single(
+            SearchRequest::new(&position, limits.clone(), &stop),
+            |info| {
+                reference_infos.push(info.clone());
+            },
+        )
         .unwrap();
 
     let mut multi_infos = Vec::new();
     let multi = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_multi_pv_with_observer(&position, limits, None, 1, &stop, |infos| {
+        .search_request(SearchRequest::new(&position, limits, &stop), |infos| {
             multi_infos.push(infos[0].clone());
         })
         .unwrap()
@@ -346,7 +412,13 @@ fn multi_pv_terminal_position_returns_one_terminal_line() {
     let position = Position::from_fen("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1").unwrap();
     let stop = AtomicBool::new(false);
     let lines = AlphaBeta::with_tt_entries(Classical, 8)
-        .search_multi_pv_with_observer(&position, shallow_limits(2), None, 8, &stop, |_| {})
+        .search_request(
+            SearchRequest {
+                multi_pv: 8,
+                ..SearchRequest::new(&position, shallow_limits(2), &stop)
+            },
+            |_| {},
+        )
         .unwrap();
 
     assert_eq!(lines.len(), 1);
@@ -362,13 +434,12 @@ fn multi_pv_terminal_position_returns_one_terminal_line() {
 fn multi_pv_rejects_zero_lines() {
     let stop = AtomicBool::new(false);
     assert_eq!(
-        AlphaBeta::with_tt_entries(Classical, 8).search_multi_pv_with_observer(
-            &Position::start(),
-            shallow_limits(1),
-            None,
-            0,
-            &stop,
-            |_| {},
+        AlphaBeta::with_tt_entries(Classical, 8).search_request(
+            SearchRequest {
+                multi_pv: 0,
+                ..SearchRequest::new(&Position::start(), shallow_limits(1), &stop)
+            },
+            |_| {}
         ),
         Err(SearchError::InvalidMultiPv)
     );
@@ -388,10 +459,22 @@ fn restricted_root_searches_the_reported_depth() {
         .search(&position, limits.clone())
         .unwrap();
     let whitelist = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_root_moves(&position, limits.clone(), &[only])
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&[only]),
+                ..SearchRequest::new(&position, limits.clone(), &AtomicBool::new(false))
+            },
+            |_| {},
+        )
         .unwrap();
     let ranked = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_multi_pv_with_observer(&position, limits, None, 2, &stop, |_| {})
+        .search_request(
+            SearchRequest {
+                multi_pv: 2,
+                ..SearchRequest::new(&position, limits, &stop)
+            },
+            |_| {},
+        )
         .unwrap();
 
     assert_eq!(unrestricted.depth, depth);
@@ -417,7 +500,13 @@ fn restricted_root_score_is_not_stored_as_an_unrestricted_tt_bound() {
     let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 12);
 
     searcher
-        .search_root_moves(&position, shallow_limits(2), &[only])
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&[only]),
+                ..SearchRequest::new(&position, shallow_limits(2), &AtomicBool::new(false))
+            },
+            |_| {},
+        )
         .unwrap();
     assert!(searcher.table.probe(root_key).is_none());
 
@@ -532,7 +621,7 @@ fn main_search_prunes_a_late_losing_capture_before_evaluator_notification() {
     let mut context = search.context();
 
     context
-        .negamax(&mut position, 1, -100, 100, 1, false, false)
+        .negamax(&mut position, 1, (-100, 100), 1, false, false)
         .expect("bounded activation search completes");
 
     assert_eq!(context.losing_capture_prunes, 1);
@@ -576,7 +665,13 @@ fn short_mate_proofs_respect_root_moves_and_draw_claims() {
     let position = Position::from_fen("8/R7/8/8/8/4K3/8/5k2 w - - 59 159").unwrap();
     let allowed = position.parse_uci_move("a7c7").unwrap();
     let result = AlphaBeta::default()
-        .search_root_moves(&position, limits.clone(), &[allowed])
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&[allowed]),
+                ..SearchRequest::new(&position, limits.clone(), &AtomicBool::new(false))
+            },
+            |_| {},
+        )
         .unwrap();
     assert_eq!(result.best_move, Some(allowed));
     assert_eq!(crate::score::mate_moves(result.score), None);

@@ -405,7 +405,7 @@ impl MagicEntry {
 ///
 /// Bishop attack bitboard under the given occupancy.
 #[inline]
-pub fn bishop_attacks(square: u8, occupancy: u64) -> u64 {
+pub(crate) fn bishop_attacks(square: u8, occupancy: u64) -> u64 {
     TABLES.lookup(&TABLES.bishops[square as usize], occupancy)
 }
 
@@ -421,7 +421,7 @@ pub fn bishop_attacks(square: u8, occupancy: u64) -> u64 {
 ///
 /// Rook attack bitboard under the given occupancy.
 #[inline]
-pub fn rook_attacks(square: u8, occupancy: u64) -> u64 {
+pub(crate) fn rook_attacks(square: u8, occupancy: u64) -> u64 {
     TABLES.lookup(&TABLES.rooks[square as usize], occupancy)
 }
 

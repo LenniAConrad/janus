@@ -3,11 +3,11 @@
 //! performs.
 
 use super::exchange::{captured_piece, evaluator_material_value};
-use super::history::OrderedMove;
 use super::params::DELTA_MARGIN;
 use super::{
-    continuation_target, ply_i32, ply_u16, score_to_tt, terminal_score, Bound, Move, Position,
-    SearchContext, SearchEvaluator, TtPayload, INFINITY, MATE_SCORE, MAX_SEARCH_PLY, NO_MOVE,
+    history::piece_square_target, ply_i32, ply_u16, score_to_tt, terminal_score, Bound, Move,
+    Position, SearchContext, SearchEvaluator, TtPayload, INFINITY, MATE_SCORE, MAX_SEARCH_PLY,
+    NO_MOVE,
 };
 use crate::score::is_decisive;
 
@@ -19,6 +19,18 @@ const QUIESCENCE_MAX_PLY: u8 = 8;
 const _: () =
     assert!(crate::score::MAX_DEPTH as usize + QUIESCENCE_MAX_PLY as usize + 2 <= MAX_SEARCH_PLY);
 
+/// Original bounds and horizon for one tactical node.
+struct QuiescenceNode {
+    /// Lower bound before stand pat.
+    alpha: i32,
+    /// Upper bound for the tactical search.
+    beta: i32,
+    /// Distance from the root.
+    ply: usize,
+    /// Distance from the first tactical node.
+    qply: u8,
+}
+
 impl<E: SearchEvaluator> SearchContext<'_, E> {
     /// Used for extending a nominal leaf through forcing captures,
     /// promotions, and checks.
@@ -27,8 +39,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     /// Checked nodes use the complete legal-evasion list below the
     /// quiescence-ply cap; at that cap a checked nonterminal node returns its
     /// static score. The absolute search-ply guard also returns a static score
-    /// before further move generation. `known_repetition_key` avoids
-    /// recomputing a key already obtained by the caller.
+    /// before further move generation. Recursive calls and `ProbCut` enter here.
     ///
     /// # Arguments
     ///
@@ -37,16 +48,11 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     /// * `beta` - upper search bound from the moving side's view
     /// * `ply` - distance from the search root
     /// * `qply` - number of quiescence plies already entered
-    /// * `count_node` - whether this call accounts a node on entry
     /// * `null_node` - whether the parent made a null move
-    /// * `known_repetition_key` - caller-computed repetition key, if any
     ///
     /// # Returns
     ///
     /// The quiescence score, or `None` when the search was interrupted.
-    // Window, ply and flags change at every recursive call, so a struct would be
-    // rebuilt per node. The body threads alpha, beta and key through its stages.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn quiescence(
         &mut self,
         position: &mut Position,
@@ -54,15 +60,13 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         mut beta: i32,
         ply: usize,
         qply: u8,
-        count_node: bool,
         null_node: bool,
-        known_repetition_key: Option<u64>,
     ) -> Option<i32> {
-        if count_node && !self.enter_node(ply) {
+        if !self.enter_node(ply) {
             return None;
         }
         if ply + 2 >= MAX_SEARCH_PLY {
-            return Some(self.static_score(position, ply));
+            return Some(self.ply_limit_score(position, ply, null_node));
         }
         self.pv[ply].clear();
         alpha = alpha.max(-MATE_SCORE + ply_i32(ply));
@@ -70,49 +74,27 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         if alpha >= beta {
             return Some(alpha);
         }
-        let key = known_repetition_key.unwrap_or_else(|| position.key());
-        self.path_keys[ply] = key;
-        // Search the next ply using its own row. Restore this row even when a
-        // table hit, terminal score or interrupted child ends the search.
-        let mut moves = std::mem::take(&mut self.move_scratch[ply]);
-        let mut ordered = std::mem::take(&mut self.order_scratch[ply]);
-        let result = self.quiescence_node(
-            position,
-            alpha,
-            beta,
-            ply,
-            qply,
-            null_node,
-            key,
-            &mut moves,
-            &mut ordered,
-        );
-        self.order_scratch[ply] = ordered;
-        self.move_scratch[ply] = moves;
-        result
+        self.quiescence_node(position, alpha, beta, ply, qply, null_node)
     }
 
-    /// Searches a quiescence node after window admission, reusing move scratch.
-    // Keep the window, ply and caller-owned row explicit through all exit paths.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-    fn quiescence_node(
+    /// Search an already counted node with a nonempty mate-distance window.
+    /// Both the main search and recursive quiescence enter this body once.
+    pub(super) fn quiescence_node(
         &mut self,
         position: &mut Position,
-        mut alpha: i32,
+        alpha: i32,
         beta: i32,
         ply: usize,
         qply: u8,
         null_node: bool,
-        key: u64,
-        moves: &mut Vec<Move>,
-        ordered: &mut Vec<OrderedMove>,
     ) -> Option<i32> {
-        let alpha_original = alpha;
+        let key = position.key();
+        self.path_keys[ply] = key;
         let mut checks = position.check_info();
         let in_check = checks.in_check();
         if in_check {
-            checks.legal_moves_into(moves);
-            if moves.is_empty() {
+            checks.legal_moves_into(&mut self.move_scratch[ply]);
+            if self.move_scratch[ply].is_empty() {
                 return Some(terminal_score(true, ply_u16(ply)));
             }
         }
@@ -120,10 +102,13 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             return Some(0);
         }
 
-        let tt_key = self.transposition_key(position, key);
-        let tt_hit = (qply == 0 || self.params.quiescence_tt_all_plies)
-            .then(|| self.table.probe(tt_key))
-            .flatten();
+        // A deeper tactical node has less horizon left. Only the profiler
+        // can opt into sharing these bounds with full-horizon probes.
+        let use_table = qply == 0;
+        #[cfg(janus_research_tools)]
+        let use_table = use_table || self.params.quiescence_tt_all_plies;
+        let tt_key = use_table.then(|| self.transposition_key(position, key));
+        let tt_hit = tt_key.and_then(|key| self.table.probe(key));
         let tt_pv = tt_hit.is_some_and(|hit| hit.payload.was_pv());
         let tt_move = tt_hit.and_then(|hit| hit.payload.best_move());
         if let Some((hit, score)) = tt_hit.and_then(|hit| {
@@ -148,74 +133,94 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             let raw = self.static_score_with_key(position, key, ply);
             self.apply_correction(raw, position.side_to_move(), position.structure_keys())
         };
-        // Stand pat, before a single move is generated. Quiescence generates
-        // captures and promotions only, so a quiet mate at the horizon stays
-        // invisible until the next iteration deepens onto it, as in every
-        // reference engine.
-        if !in_check {
-            if stand_pat >= beta {
-                if !checks.has_legal_move() {
-                    return Some(0);
-                }
-                self.store_quiescence(
-                    tt_key,
-                    stand_pat,
-                    alpha_original,
-                    beta,
-                    None,
-                    ply,
-                    qply,
-                    tt_pv,
-                );
-                return Some(stand_pat);
-            }
-            alpha = alpha.max(stand_pat);
-        }
-        if qply >= QUIESCENCE_MAX_PLY {
-            if !in_check && !checks.has_legal_move() {
+        // A beta cutoff takes precedence over the tactical horizon. Both
+        // exits must still distinguish a quiet position from stalemate.
+        let node = QuiescenceNode {
+            alpha,
+            beta,
+            ply,
+            qply,
+        };
+        let (score, best_move) = if !in_check && stand_pat >= beta {
+            if !checks.has_legal_move() {
                 return Some(0);
             }
+            (stand_pat, None)
+        } else if qply >= QUIESCENCE_MAX_PLY {
             return Some(if in_check {
                 self.static_score_with_key(position, key, ply)
-            } else {
-                stand_pat
-            });
-        }
-
-        if !in_check {
-            checks.legal_tactical_moves_into(moves);
-        }
-        if moves.is_empty() {
-            let score = if checks.has_legal_move() {
+            } else if checks.has_legal_move() {
                 stand_pat
             } else {
                 0
-            };
-            self.store_quiescence(tt_key, score, alpha_original, beta, None, ply, qply, tt_pv);
-            return Some(score);
+            });
+        } else {
+            if !in_check {
+                checks.legal_tactical_moves_into(&mut self.move_scratch[ply]);
+            }
+            if self.move_scratch[ply].is_empty() {
+                (
+                    if checks.has_legal_move() {
+                        stand_pat
+                    } else {
+                        0
+                    },
+                    None,
+                )
+            } else {
+                self.search_quiescence_moves(position, &node, in_check, stand_pat, tt_move)?
+            }
+        };
+        if let Some(key) = tt_key {
+            self.store_quiescence(&node, key, score, best_move, tt_pv);
         }
-        self.order_moves(position, moves, tt_move, ply, ordered);
+        Some(score)
+    }
+
+    /// Search legal evasions or tactical moves and return the best score and move.
+    fn search_quiescence_moves(
+        &mut self,
+        position: &mut Position,
+        node: &QuiescenceNode,
+        in_check: bool,
+        stand_pat: i32,
+        tt_move: Option<Move>,
+    ) -> Option<(i32, Option<Move>)> {
+        let QuiescenceNode {
+            alpha,
+            beta,
+            ply,
+            qply,
+        } = *node;
+        let mut alpha = alpha.max(stand_pat);
+        let narrow = beta == alpha + 1;
+        // Only nodes that actually search moves need an ordered row.
+        // Restore it before recursion so an interrupted child retains
+        // the allocation too. Quiescence children use strictly deeper rows.
+        let mut ordered = std::mem::take(&mut self.order_scratch[ply]);
+        let moves = &self.move_scratch[ply];
+        if in_check {
+            self.order_moves(position, moves, tt_move, ply, &mut ordered);
+        } else {
+            // In a null window any improvement cuts off, so the delta
+            // threshold cannot change between captures.
+            let limit = (narrow && !is_decisive(alpha) && stand_pat + DELTA_MARGIN <= alpha)
+                .then(|| alpha - stand_pat - DELTA_MARGIN);
+            self.order_quiescence_tactics(position, moves, tt_move, limit, &mut ordered);
+        }
+        self.order_scratch[ply] = ordered;
 
         let mut best = stand_pat;
         let mut best_move = None;
-        for entry in ordered {
-            let mv = entry.mv;
-            if !in_check {
-                if mv.promotion().is_none()
-                    && !is_decisive(alpha)
-                    && stand_pat
-                        + captured_piece(position, mv)
-                            .map_or(0, |piece| evaluator_material_value(piece.kind))
-                        + DELTA_MARGIN
-                        <= alpha
-                {
-                    continue;
-                }
-                if entry.exchange.is_losing(position, mv) {
-                    continue;
-                }
+        for index in 0..self.order_scratch[ply].len() {
+            let mv = self.order_scratch[ply][index].mv;
+            if !in_check
+                && !narrow
+                && !is_decisive(alpha)
+                && delta_pruned(position, mv, stand_pat, alpha)
+            {
+                continue;
             }
-            let move_context = continuation_target(position, mv);
             #[allow(clippy::expect_used)] // Invariant: Legal generator emitted an applicable move.
             let undo = position
                 .make_move(mv)
@@ -223,19 +228,10 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             if self.incremental_evaluator {
                 self.evaluator.move_played(position, mv, undo, ply + 1);
             }
-            self.path_context[ply + 1] = move_context;
+            self.path_context[ply + 1] = piece_square_target(undo.moved_piece(), mv);
             self.first_quiet_predecessor[ply + 1] = false;
             let score = self
-                .quiescence(
-                    position,
-                    -beta,
-                    -alpha,
-                    ply + 1,
-                    qply + 1,
-                    true,
-                    false,
-                    None,
-                )
+                .quiescence(position, -beta, -alpha, ply + 1, qply + 1, false)
                 .map(|value| -value);
             position.unmake_move(mv, undo);
             let score = score?;
@@ -251,54 +247,24 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                 break;
             }
         }
-        self.store_quiescence(
-            tt_key,
-            best,
-            alpha_original,
-            beta,
-            best_move,
-            ply,
-            qply,
-            tt_pv,
-        );
-        Some(best)
+        Some((best, best_move))
     }
 
-    /// Used for storing one complete top-level quiescence bound in the shared
-    /// TT format.
-    ///
-    /// Descendant quiescence calls are excluded because their remaining
-    /// eight-ply tactical horizon depends on `qply`. The ordinary replacement
-    /// policy prevents a depth-zero entry from displacing deeper same-generation
-    /// search work.
-    ///
-    /// # Arguments
-    ///
-    /// * `tt_key` - full transposition key of the stored position
-    /// * `score` - quiescence score to encode relative to the root
-    /// * `alpha_original` - lower bound in force before the quiescence search
-    /// * `beta` - upper bound in force during the quiescence search
-    /// * `best_move` - best tactical move found, if any
-    /// * `ply` - distance from the search root
-    /// * `qply` - quiescence ply; only zero is stored
-    /// * `tt_pv` - PV provenance from this quiescence call's transposition probe
-    // Each argument is a local quiescence already holds when it stores its result,
-    // so a struct would only be built at the call and unpacked here.
-    #[allow(clippy::too_many_arguments)]
+    /// Classify a completed result against the window *before* stand pat.
     fn store_quiescence(
         &mut self,
+        node: &QuiescenceNode,
         tt_key: u64,
         score: i32,
-        alpha_original: i32,
-        beta: i32,
         best_move: Option<Move>,
-        ply: usize,
-        qply: u8,
         tt_pv: bool,
     ) {
-        if qply != 0 && !self.params.quiescence_tt_all_plies {
-            return;
-        }
+        let QuiescenceNode {
+            alpha: alpha_original,
+            beta,
+            ply,
+            ..
+        } = *node;
         let bound = if score <= alpha_original {
             Bound::Upper
         } else if score >= beta {
@@ -318,4 +284,13 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             self.generation,
         );
     }
+}
+
+/// A non-promoting capture cannot improve alpha even with the delta margin.
+fn delta_pruned(position: &Position, mv: Move, stand_pat: i32, alpha: i32) -> bool {
+    mv.promotion().is_none()
+        && stand_pat
+            + DELTA_MARGIN
+            + captured_piece(position, mv).map_or(0, |piece| evaluator_material_value(piece.kind))
+            <= alpha
 }

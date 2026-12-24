@@ -23,8 +23,8 @@
 //!   transposition table and its history tables; [`AlphaBeta::search`] runs one
 //!   iterative-deepening search under [`SearchLimits`] and returns a
 //!   [`SearchResult`].
-//! - [`Mcts`] (feature `mcts`) searches with a policy/value evaluator.
-//! - Evaluators implement [`SearchEvaluator`] (alpha-beta) or [`Evaluator`]
+//! - Enable the `mcts` feature to use `Mcts` with a policy/value evaluator.
+//! - Evaluators implement [`SearchEvaluator`] (alpha-beta) or [`MctsEvaluator`]
 //!   (policy and value). [`Classical`] is the hand-crafted evaluator;
 //!   [`UpstreamNnueEvaluator`], [`Sf19Nnue`], [`SmallNnue`] and [`CompactNnue`]
 //!   read NNUE files; `Bt4Network` and `CnnModel` are policy/value
@@ -75,8 +75,8 @@
 //!    fallback, so a refusal runs the task on the caller instead of
 //!    panicking. The `syzygy` module probes endgame tablebases for root and in-tree
 //!    results.
-//! 4. **Evaluation** is behind the [`SearchEvaluator`] and [`Evaluator`]
-//!    traits in `evaluator`. `classical` is the hand-crafted evaluator and
+//! 4. **Evaluation** shares a static [`Evaluator`] score across
+//!    [`SearchEvaluator`] and [`MctsEvaluator`]. `classical` is the hand-crafted evaluator and
 //!    needs no file. The NNUE readers (`nnue` for the compact CRTK format,
 //!    `upstream_nnue`, `sf19_nnue` and `small_nnue` for Stockfish-family
 //!    networks) are dependency-free loaders with integer inference; their
@@ -134,15 +134,9 @@ mod alpha_beta;
 pub const POLICY_VALUE_HISTORY: usize = 8;
 
 /// Safe parser for CRTK's dependency-free BT4 containers.
-///
-/// Key items such as [`Bt4Model`] and [`Bt4Error`] are also re-exported at
-/// the crate root.
 #[cfg(feature = "bt4")]
 pub mod bt4;
 /// Shared CRTK board encoding and, with `bt4`, attention-policy encoding.
-///
-/// Its encoding helpers are re-exported at the crate root under
-/// `bt4`-prefixed names such as `encode_bt4_position` when BT4 is enabled.
 #[cfg(any(feature = "bt4", feature = "cnn"))]
 pub mod bt4_encoding;
 /// Safe process boundary for optional BT4 OpenCL acceleration.
@@ -161,14 +155,11 @@ pub mod bt4_inference;
 /// Re-exported at the crate root as [`Classical`] and [`ClassicalBreakdown`].
 mod classical;
 /// LCZero-style convolutional model reader and evaluator.
-///
-/// Provides [`CnnModel`] and [`CnnPrediction`], both re-exported at the crate
-/// root.
 #[cfg(feature = "cnn")]
 pub mod cnn;
 /// Shared value and policy evaluation contracts.
 ///
-/// Defines [`Evaluator`], [`SearchEvaluator`], [`SearchStateError`],
+/// Defines [`Evaluator`], [`SearchEvaluator`], [`MctsEvaluator`], [`SearchStateError`],
 /// [`PolicyValue`], and the fallback [`MaterialEvaluator`].
 pub mod evaluator;
 /// Sliding position-history window shared by the CNN and BT4 MCTS evaluators.
@@ -189,9 +180,6 @@ mod loader_error;
 #[cfg(feature = "mcts")]
 pub mod mcts;
 /// Compact Janus NNUE model reader and evaluator.
-///
-/// Provides [`CompactNnue`], re-exported at the crate root alongside its
-/// feature helpers.
 pub mod nnue;
 /// Opening an operator-named model or table file only when the path names a
 /// regular file, re-exported as [`open_regular_file`].
@@ -209,18 +197,15 @@ mod search_math;
 /// Loader and evaluator for the Stockfish small (`HalfKAv2_hm`-only) NNUE
 /// evaluation-file format.
 ///
-/// Provides [`SmallNnue`], re-exported at the crate root. Shares its stream
+/// Provides [`SmallNnue`] for direct inference and [`SmallNnueEvaluator`]
+/// for worker-local incremental inference. Shares its stream
 /// version, header layout and dense-stack topology with [`upstream_nnue`] and
 /// reuses that module's cursor, affine layer and `HalfKAv2_hm` index; it
 /// differs in its dimensions and carries one feature family instead of two.
 pub mod small_nnue;
 
-/// Loader (no inference) for the Stockfish 19 `CURRENT` NNUE evaluation-file
-/// format.
-///
-/// Provides [`Sf19Nnue`] and its [`Sf19NnueError`], both re-exported at the
-/// crate root. Reuses the sibling [`upstream_nnue`] module's bounded byte
-/// cursor and LEB128 decoding rather than duplicating them.
+/// Stockfish 19 `CURRENT` loader and evaluator. The loader shares bounded
+/// byte reads and LEB128 decoding with [`upstream_nnue`].
 pub mod sf19_nnue;
 /// SHA-256, which names Stockfish networks: [`sha256::file_digest`] lets the
 /// engine report the digest of the `Eval File` it loaded.
@@ -270,28 +255,11 @@ pub use alpha_beta::{
     SearchInfo, SearchRequest, SearchResult, DEFAULT_ROOT_FAIL_HIGH_REDUCTION,
 };
 #[cfg(feature = "bt4")]
-pub use bt4::{
-    Bt4Activation, Bt4Architecture, Bt4Error, Bt4ErrorKind, Bt4InputEmbedding, Bt4InputFormat,
-    Bt4Model, Bt4TensorInfo, Bt4V2Extensions, MAX_MODEL_BYTES as MAX_BT4_MODEL_BYTES,
-    MAX_MODEL_PARAMETERS as MAX_BT4_MODEL_PARAMETERS,
-};
-#[cfg(feature = "bt4")]
-pub use bt4_encoding::{
-    compressed_by_internal_map as bt4_compressed_by_internal_map,
-    encode_history as encode_bt4_history, encode_history_into as encode_bt4_history_into,
-    encode_lc0_fen_position as encode_bt4_lc0_fen_position,
-    encode_lc0_fen_position_into as encode_bt4_lc0_fen_position_into,
-    encode_position as encode_bt4_position, encode_position_into as encode_bt4_position_into,
-    gather_legal_internal_logits as gather_bt4_legal_internal_logits,
-    internal_policy_index as bt4_internal_policy_index, Bt4EncodedInput, Bt4EncodingError,
-};
-#[cfg(feature = "bt4")]
 pub use bt4_gpu::{Bt4Backend, Bt4BackendStatus};
 #[cfg(feature = "bt4")]
 pub use bt4_inference::{
-    Bt4Info, Bt4Network, Bt4Prediction, INPUT_CHANNELS as BT4_INPUT_CHANNELS,
-    MAX_INFERENCE_THREADS as MAX_BT4_INFERENCE_THREADS, POLICY_SIZE as BT4_POLICY_SIZE,
-    TOKENS as BT4_TOKENS,
+    Bt4Network, Bt4Prediction, INPUT_CHANNELS as BT4_INPUT_CHANNELS,
+    MAX_INFERENCE_THREADS as MAX_BT4_INFERENCE_THREADS, TOKENS as BT4_TOKENS,
 };
 /// Research-only parameterized twin of the classical evaluation for offline
 /// HCE tuning; hidden from the documented API surface.
@@ -303,12 +271,10 @@ pub use classical::tuning as classical_tuning;
 pub use classical::KingDangerFeatures;
 pub use classical::{Classical, ClassicalBreakdown};
 #[cfg(feature = "cnn")]
-pub use cnn::{
-    encode_position as encode_cnn_position, raw_policy_index, CnnError, CnnErrorKind, CnnInfo,
-    CnnModel, CnnPrediction, INPUT_CHANNELS as CNN_INPUT_CHANNELS,
-    MAX_INFERENCE_THREADS as MAX_CNN_INFERENCE_THREADS, RAW_POLICY_SIZE as CNN_RAW_POLICY_SIZE,
+pub use cnn::{CnnModel, MAX_INFERENCE_THREADS as MAX_CNN_INFERENCE_THREADS};
+pub use evaluator::{
+    Evaluator, MaterialEvaluator, MctsEvaluator, PolicyValue, SearchEvaluator, SearchStateError,
 };
-pub use evaluator::{Evaluator, MaterialEvaluator, PolicyValue, SearchEvaluator, SearchStateError};
 pub use limits::{
     clock_budget_millis, clock_budgets, clock_hard_budget_millis, SearchClock, SearchLimits,
     CLOCK_MOVES_TO_GO, CLOCK_RESERVE_MILLIS, CLOCK_SPEND_FIFTHS,
@@ -318,7 +284,7 @@ pub use mcts::{
     GameOutcome, Mcts, MctsConfig, MctsError, MctsLimits, MctsResult, RootMove,
     DEFAULT_MCTS_TREE_NODE_LIMIT,
 };
-pub use nnue::{active_features, CompactNnue, NnueError, NnueErrorKind, NnueInfo, FEATURE_COUNT};
+pub use nnue::CompactNnue;
 pub use regular_file::open_regular_file;
 pub use score::{
     clamp_static_score, is_mate_score, mate_moves, score_from_tt, score_to_tt, terminal_score,
@@ -328,16 +294,10 @@ pub use score::{
 pub use search_math::{
     late_move_prune_threshold, lmr_reduction, null_move_reduction, stability_budget_millis,
 };
-pub use sf19_nnue::{
-    Sf19Nnue, Sf19NnueError, Sf19NnueErrorKind, Sf19NnueEvaluator, Sf19NnueInfo, SF19_FEATURE_HASH,
-    SF19_LAYER_STACK_HASH, SF19_NETWORK_HASH, SF19_VERSION,
-};
-pub use small_nnue::{SmallNnue, SmallNnueInfo};
+pub use sf19_nnue::{Sf19Nnue, Sf19NnueEvaluator};
+pub use small_nnue::{SmallNnue, SmallNnueEvaluator};
 pub use tt::{Bound, LineHit, SharedTranspositionTable, TranspositionTable, TtHit, TtPayload};
-pub use upstream_nnue::{
-    UpstreamNnue, UpstreamNnueError, UpstreamNnueErrorKind, UpstreamNnueEvaluator,
-    UpstreamNnueInfo, UpstreamPrediction, UPSTREAM_NNUE_BACKEND, UPSTREAM_VERSION,
-};
+pub use upstream_nnue::{UpstreamNnue, UpstreamNnueEvaluator, UPSTREAM_NNUE_BACKEND};
 
 /// Used for giving tests the fixtures a source checkout does not carry, and
 /// for reporting every test that returns early without one.

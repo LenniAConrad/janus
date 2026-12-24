@@ -17,7 +17,7 @@ use janus_engine::SearchError;
 use std::io::{self, Cursor};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Mutex};
+use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
@@ -34,7 +34,7 @@ fn ready_search_threads_are_reused_until_the_thread_count_changes() {
     }
     fn record(name: &str, task: WorkerTask) -> io::Result<thread::JoinHandle<()>> {
         STARTS.with_borrow_mut(|starts| starts.push(name.to_owned()));
-        crate::workers::search_thread_builder().spawn(task)
+        crate::workers::worker_thread_builder().spawn(task)
     }
 
     with_worker_spawner(record, || {
@@ -55,7 +55,7 @@ fn ready_search_threads_are_reused_until_the_thread_count_changes() {
                             ..
                         } => {
                             assert_eq!(search.id, search_id);
-                            finish_search(state, *search, finished, &mut output).unwrap();
+                            finish_search(state, &search, finished, &mut output).unwrap();
                             break;
                         }
                         CoordinatorEvent::AlphaBetaInfo { .. }
@@ -105,7 +105,7 @@ fn helper_spawn_refusal_is_retained_for_the_coordinator() {
         if attempt == 1 {
             return Err(io::Error::from(io::ErrorKind::OutOfMemory));
         }
-        crate::workers::search_thread_builder().spawn(task)
+        crate::workers::worker_thread_builder().spawn(task)
     }
 
     let mut helpers = HelperThreads::default();
@@ -562,11 +562,11 @@ fn finished_for_test() -> FinishedSearch {
 /// `SearchFinished` carrying its identifier.
 #[test]
 fn search_job_hands_its_pool_and_outcome_to_the_finish_step() {
-    let resources = Mutex::new(Some(vec![1_u8, 2, 3]));
+    let resources = vec![1_u8, 2, 3];
     let (sender, receiver) = coordinator_channel();
 
     run_search_job(
-        &resources,
+        resources,
         &sender,
         7,
         SearchMode::AlphaBeta,
@@ -586,18 +586,17 @@ fn search_job_hands_its_pool_and_outcome_to_the_finish_step() {
         Ok(CoordinatorEvent::SearchFinished { search_id: 7, .. })
     ));
     assert!(receiver.try_recv().is_err(), "exactly one terminal event");
-    assert!(resources.lock().unwrap().is_none(), "the pool was taken");
 }
 
 /// Used for verifying that a search which unwinds is reported as one
 /// `SearchPanicked` naming the job's mode, and that `finish` never runs.
 #[test]
 fn search_job_reports_an_unwinding_search_as_panicked() {
-    let resources = Mutex::new(Some(vec![0_u8]));
+    let resources = vec![0_u8];
     let (sender, receiver) = coordinator_channel();
 
     run_search_job(
-        &resources,
+        resources,
         &sender,
         9,
         SearchMode::AlphaBeta,
@@ -620,11 +619,11 @@ fn search_job_reports_an_unwinding_search_as_panicked() {
 /// strand the coordinator.
 #[test]
 fn search_job_reports_an_unwinding_finish_as_panicked() {
-    let resources = Mutex::new(Some(vec![0_u8]));
+    let resources = vec![0_u8];
     let (sender, receiver) = coordinator_channel();
 
     run_search_job(
-        &resources,
+        resources,
         &sender,
         11,
         SearchMode::AlphaBeta,
@@ -647,29 +646,56 @@ fn search_job_reports_an_unwinding_finish_as_panicked() {
         })
     ));
     assert!(receiver.try_recv().is_err(), "exactly one terminal event");
-    assert!(resources.lock().unwrap().is_none(), "the pool was taken");
 }
 
-/// Used for verifying that a job whose pool the spawner already reclaimed is
-/// reported as a failed search without running anything.
+/// Drop the mailbox after admission. The rejected job must give back
+/// its exact resources without running or sending a second reply.
 #[test]
-fn search_job_with_a_reclaimed_pool_is_reported_as_panicked() {
-    let resources: Mutex<Option<Vec<u8>>> = Mutex::new(None);
-    let (sender, receiver) = coordinator_channel();
+fn disconnected_leader_returns_the_pool_and_allows_retry() {
+    use crate::search::{prepare_search_threads, start_search};
+    use crate::workers::{with_worker_spawner, WorkerTask};
 
-    run_search_job(
-        &resources,
-        &sender,
-        3,
+    fn disconnect(_: &str, task: WorkerTask) -> io::Result<thread::JoinHandle<()>> {
+        drop(task);
+        thread::Builder::new().spawn(|| {})
+    }
+
+    for mode in [
         SearchMode::AlphaBeta,
-        |_pool| -> usize { unreachable!("no pool to search with") },
-        |_pool, _outcome| unreachable!("no pool to finish"),
-    );
+        #[cfg(feature = "mcts")]
+        SearchMode::Mcts,
+    ] {
+        let mut state = EngineState::new();
+        state.hash_mb = 1;
+        state.ensure_alpha_beta(&mut Vec::new()).unwrap();
+        state.search_mode = mode;
+        let workers = state.alpha_beta.as_ptr();
+        let (sender, receiver) = coordinator_channel();
+        let options = GoOptions {
+            nodes: Some(1),
+            ..GoOptions::default()
+        };
+        with_worker_spawner(disconnect, || prepare_search_threads(&mut state));
+        assert!(state.search_thread.is_some());
+        let rejected = start_search(&mut state, &options, None, sender.clone(), 3);
+        assert!(rejected.is_err());
+        assert!(state.search_thread.is_none());
+        assert_eq!(workers, state.alpha_beta.as_ptr());
+        #[cfg(feature = "mcts")]
+        assert!(state.mcts.is_some());
+        assert!(receiver.try_recv().is_err());
 
-    assert!(matches!(
-        receiver.try_recv(),
-        Ok(CoordinatorEvent::SearchPanicked { search_id: 3, .. })
-    ));
+        let _active = start_search(&mut state, &options, None, sender, 4).unwrap();
+        loop {
+            match receiver.recv_timeout(Duration::from_secs(5)).unwrap() {
+                CoordinatorEvent::SearchFinished { search_id: 4, .. } => break,
+                CoordinatorEvent::SearchPanicked { .. }
+                | CoordinatorEvent::SearchFinished { .. } => panic!("unexpected terminal event"),
+                _ => {}
+            }
+        }
+        assert!(receiver.try_recv().is_err());
+    }
 }
 
 /// Used for verifying that `isready` and `ucinewgame` leave every worker's

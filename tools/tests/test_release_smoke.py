@@ -208,9 +208,39 @@ class PureChecksTest(unittest.TestCase):
         with self.assertRaisesRegex(smoke.SmokeError, "layout"):
             smoke.unpack(archive, destination)
 
+    def test_recorded_session_is_required_only_for_the_december_18_archives(self) -> None:
+        current = {"janus": 0o755, **{name: 0o644 for name in package_release.PACKAGE_DOCUMENTS}}
+        previous = current.copy()
+        for name in ("janus-banner.svg", "janus-social-preview.png", "janus-social-preview.svg"):
+            previous[f"assets/{name}"] = 0o644
+        for name in ("README.md", "janus-terminal.png", "janus-terminal.svg", "janus-terminal.txt"):
+            previous[(pathlib.PurePosixPath("docs", "screenshots") / name).as_posix()] = 0o644
+        incomplete = previous.copy()
+        del incomplete["assets/janus-banner.svg"]
+        cases = (
+            ("2026-12-18", previous, True),
+            ("2026-12-18", incomplete, False),
+            ("2026-12-18", current, False),
+            ("2026-12-24", previous, False),
+            ("2026-12-24", PACKAGED_MODES, False),
+            ("2026-12-24", current, True),
+        )
+        for suffix in (".tar.gz", ".zip"):
+            for index, (date, modes, accepted) in enumerate(cases):
+                with self.subTest(suffix=suffix, date=date, case=index):
+                    archive = self.root / f"janus-{date}-linux-x86_64{suffix}"
+                    dest = self.root / f"case-{index}{suffix}"
+                    dest.mkdir()
+                    write_archive(archive, modes)
+                    if accepted:
+                        self.assertTrue(smoke.unpack(archive, dest).is_file())
+                    else:
+                        with self.assertRaisesRegex(smoke.SmokeError, "layout"):
+                            smoke.unpack(archive, dest)
+
     def test_a_partial_current_document_set_is_not_a_historical_package(self) -> None:
         modes = {"janus": 0o755, **{name: 0o644 for name in package_release.PACKAGE_DOCUMENTS}}
-        del modes["docs/screenshots/janus-terminal.png"]
+        del modes["assets/janus-official-logo.svg"]
         for suffix in (".tar.gz", ".zip"):
             with self.subTest(suffix=suffix):
                 archive = self.root / f"janus-2026-10-04-linux-x86_64{suffix}"

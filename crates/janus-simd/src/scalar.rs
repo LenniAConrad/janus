@@ -68,17 +68,15 @@ impl Backend for Scalar {
         count
     }
 
-    /// Accumulates all active byte-quad products into the output sums without saturation.
+    /// An all-zero quad contributes nothing to any output.
     #[inline]
     #[allow(clippy::expect_used)] // Invariant: chunks_exact(4) yields only four-byte slices.
-    fn fc0_quads_into(output: &mut [i32; QUAD_OUTPUTS], activations: &[u8], weights: &[u8]) {
+    fn dense_quads_into<const N: usize>(output: &mut [i32; N], activations: &[u8], weights: &[u8]) {
+        assert!(matches!(N, 16 | 32));
         debug_assert_eq!(activations.len() % 4, 0);
-        debug_assert_eq!(weights.len(), activations.len() * QUAD_OUTPUTS);
+        debug_assert_eq!(weights.len(), activations.len() * N);
         debug_assert!(activations.iter().all(|&activation| activation <= 127));
-        for (quad, row) in activations
-            .chunks_exact(4)
-            .zip(weights.chunks_exact(QUAD_OUTPUTS * 4))
-        {
+        for (quad, row) in activations.chunks_exact(4).zip(weights.chunks_exact(N * 4)) {
             let quad = <[u8; 4]>::try_from(quad).expect("exact activation quad");
             if quad == [0; 4] {
                 continue;
@@ -91,6 +89,11 @@ impl Backend for Scalar {
                 *target = target.wrapping_add(a0 * w0 + a1 * w1 + a2 * w2 + a3 * w3);
             }
         }
+    }
+
+    #[inline]
+    fn fc0_quads_into(output: &mut [i32; QUAD_OUTPUTS], activations: &[u8], weights: &[u8]) {
+        Self::dense_quads_into(output, activations, weights);
     }
 
     /// Adds a signed byte row to the word accumulator with wrapping.
@@ -217,10 +220,13 @@ impl Backend for Scalar {
             .zip(psq_high)
             .zip(threat_high)
         {
-            *target = clipped_product(
-                i32::from(psq_low_value).wrapping_add(i32::from(threat_low_value)),
-                i32::from(psq_high_value).wrapping_add(i32::from(threat_high_value)),
-            ) as u8;
+            // Saturation only changes sums outside 0..=255, where the clamp
+            // already fixes the result. The largest product is 255² = 65,025.
+            let low = psq_low_value.saturating_add(threat_low_value).clamp(0, 255) as u16;
+            let high = psq_high_value
+                .saturating_add(threat_high_value)
+                .clamp(0, 255) as u16;
+            *target = ((low * high) >> 9) as u8;
         }
     }
 }

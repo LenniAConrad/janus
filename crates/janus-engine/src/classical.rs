@@ -15,7 +15,7 @@
 // Production code in this file has no panicking unwrap or expect; tests keep theirs.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use crate::evaluator::{EvaluationCachePolicy, Evaluator, SearchEvaluator};
+use crate::evaluator::{EvaluationCachePolicy, Evaluator, MctsEvaluator, SearchEvaluator};
 use crate::score::clamp_static_score;
 use attack_maps::AttackMaps;
 use geometry::bit_count;
@@ -34,17 +34,16 @@ use weights::{slot, Release, Weights};
 #[cfg(test)]
 use king::{
     is_castled_king_square, king_danger_candidate_pressure, king_danger_features,
-    king_danger_promoted_delta, nearest_occupied_file_distance, occupied_pawn_files,
-    per_king_danger_pressure, plausible_shelter_pawn, safe_check_destinations, shelter_file_count,
-    SHELTER_MASKS,
+    king_danger_promoted_delta, nearest_occupied_file_distance, per_king_danger_pressure,
+    plausible_shelter_pawn, safe_check_destinations, shelter_file_count, sheltered_files,
 };
 use king::{king_pawn_file_proximity_term, king_term, released_king_pressure};
 use pawns::connected_pawn_term;
 #[cfg(test)]
 use pawns::{
-    backward_pawn_term, initiative_candidate_delta, initiative_king_geometry,
+    backward_pawn_term, initiative_candidate_delta, initiative_king_geometry, occupied_pawn_files,
     passed_pawn_blocker_mask, passed_pawn_candidate_delta, passed_pawn_fast_candidate_delta,
-    passed_pawn_features, passed_pawn_set, pawn_file_counts,
+    passed_pawn_features, passed_pawn_set, pawn_file_masks,
     pawn_structure_and_passed_candidate_features, InitiativeFeatures, PassedPawnFeatures,
     PASSED_PAWN_BLOCKER_MASKS,
 };
@@ -139,9 +138,8 @@ const CONNECTED_PAWN_BONUS: [(i32, i32); 9] = [
 
 /// Used for the released connected-pawn bonus already tapered at every phase.
 ///
-/// Phase-major, so the scan of one position reads a single nine-entry row that
-/// sits in one cache line, and each connected pawn costs one load instead of
-/// two multiplies, two divides and the rounding branch in [`tapered_score`].
+/// One row per phase. Multiply each rank's population difference by the
+/// already rounded bonus to preserve the original per-pawn rounding.
 ///
 /// Only valid at [`CONNECTED_PAWN_SCALE_PERCENT`]; [`connected_pawn_term`]
 /// falls back to computing the taper whenever the caller passes a different
@@ -433,7 +431,7 @@ impl ClassicalBreakdown {
 /// king-shelter, mobility, attack-state, and tempo terms; the placement,
 /// king-shelter, mobility, and attack-state terms are tapered between
 /// middlegame and endgame weights by the remaining non-pawn material.
-/// Implements both [`Evaluator`] and [`SearchEvaluator`].
+/// Implements both [`MctsEvaluator`] and [`SearchEvaluator`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Classical;
 
@@ -487,63 +485,76 @@ impl Classical {
     }
 }
 
-/// Collect material, placement, file counts and cheap terms before attack-dependent work.
-fn breakdown_prefix<W: Weights, T: Trace>(
+/// Score placement during the attack scan so each mobile piece is visited once.
+fn breakdown_prefix<const CANDIDATE_MOBILITY: bool, W: Weights, T: Trace>(
     position: &Position,
     phase: i32,
+    rich_attack_state: bool,
     weights: &W,
     trace: &mut T,
-) -> (ClassicalBreakdown, [[u8; 8]; 2]) {
+) -> (ClassicalBreakdown, [u8; 2], AttackMaps) {
     let mut result = ClassicalBreakdown::default();
-    let mut file_pawns = [[0_u8; 8]; 2];
+    let pawn_files = pawns::pawn_file_masks(position);
     let mut bishops = [0_u8; 2];
 
-    for color in [Color::White, Color::Black] {
-        let sign = color_sign(color);
-        for kind in [
-            PieceKind::Pawn,
-            PieceKind::Knight,
-            PieceKind::Bishop,
-            PieceKind::Rook,
-            PieceKind::Queen,
-            PieceKind::King,
-        ] {
-            let piece = Piece::new(color, kind);
-            let pieces = position.piece_bitboard(piece);
-            let value = if W::RELEASE {
-                MATERIAL[kind.index()]
-            } else if kind == PieceKind::King {
-                0
-            } else {
-                weights.material()[kind.index()]
-            };
-            let count = i32::from(Square::count_in(pieces));
-            result.material += sign * value * count;
-            if T::ENABLED && kind != PieceKind::King {
-                trace.flat(slot::MATERIAL + kind.index(), f64::from(sign * count));
-            }
-            if kind == PieceKind::Bishop {
-                bishops[color.index()] = Square::count_in(pieces);
-            }
-            for square in Square::in_bitboard(pieces) {
-                result.piece_square +=
-                    sign * piece_square::score_placement(piece, square, phase, weights, trace);
-                if kind == PieceKind::Pawn {
-                    file_pawns[color.index()][usize::from(square.file())] += 1;
-                }
-            }
+    for kind in [
+        PieceKind::Pawn,
+        PieceKind::Knight,
+        PieceKind::Bishop,
+        PieceKind::Rook,
+        PieceKind::Queen,
+    ] {
+        let counts = [Color::White, Color::Black]
+            .map(|color| Square::count_in(position.piece_bitboard(Piece::new(color, kind))));
+        let balance = i32::from(counts[0]) - i32::from(counts[1]);
+        let value = if W::RELEASE {
+            MATERIAL[kind.index()]
+        } else {
+            weights.material()[kind.index()]
+        };
+        result.material += balance * value;
+        if T::ENABLED {
+            trace.flat(slot::MATERIAL + kind.index(), f64::from(balance));
+        }
+        if kind == PieceKind::Bishop {
+            bishops = counts;
         }
     }
 
+    let mut place = |piece: Piece, square: Square, trace: &mut T| {
+        result.piece_square += color_sign(piece.color)
+            * piece_square::score_placement(piece, square, phase, weights, trace);
+    };
+    // Pawns attack in bulk and kings have cached squares. Only these two
+    // kinds have no per-piece mobility visit.
+    for color in [Color::White, Color::Black] {
+        let pawn = Piece::new(color, PieceKind::Pawn);
+        for square in Square::in_bitboard(position.piece_bitboard(pawn)) {
+            place(pawn, square, trace);
+        }
+        place(
+            Piece::new(color, PieceKind::King),
+            position.king_square(color),
+            trace,
+        );
+    }
+    let attacks = AttackMaps::build_with::<CANDIDATE_MOBILITY, _, _>(
+        position,
+        rich_attack_state,
+        weights,
+        trace,
+        place,
+    );
+
     result.bishops = pair_bonus(weights, trace, bishops);
-    result.rooks = rook_files(position, file_pawns, weights, trace);
+    result.rooks = rook_files(position, pawn_files, weights, trace);
     result.kings = king_term(position, phase, weights, trace);
     result.tempo = if position.side_to_move() == Color::White {
         TEMPO
     } else {
         -TEMPO
     };
-    (result, file_pawns)
+    (result, pawn_files, attacks)
 }
 
 /// Score the same terms for release, runtime weights, and coefficient extraction.
@@ -555,11 +566,11 @@ fn evaluate_terms<W: Weights, T: Trace>(
     weights: &W,
     trace: &mut T,
 ) -> ClassicalBreakdown {
-    let (mut result, file_pawns) = breakdown_prefix(position, phase, weights, trace);
-    let attacks = AttackMaps::build_with::<false, _, _>(position, true, weights, trace);
+    let (mut result, pawn_files, attacks) =
+        breakdown_prefix::<false, _, _>(position, phase, true, weights, trace);
     result.pawns = pawns::score_pawns::<false, false, _, _>(
         position,
-        file_pawns,
+        pawn_files,
         weights,
         trace,
         |_, _, _, _, _| {},
@@ -739,20 +750,6 @@ impl SearchEvaluator for Classical {
         EvaluationCachePolicy::PersistentPosition
     }
 
-    /// Used for evaluating the released classical HCE inside the search.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// Calibrated side-to-move score from
-    /// [`Classical::evaluate_position`].
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        Self::evaluate_position(position)
-    }
-
     /// Used for supplying the evaluator-owned quiet move ordering prior.
     ///
     /// # Arguments
@@ -783,6 +780,8 @@ impl Evaluator for Classical {
         Self::evaluate_position(position)
     }
 }
+
+impl MctsEvaluator for Classical {}
 
 /// Used for signing a color's contribution in white-relative sums.
 ///
@@ -815,13 +814,15 @@ const fn color_sign(color: Color) -> i32 {
 ///
 /// Phase in `0..=MAX_PHASE`, where `MAX_PHASE` is a full opening army.
 fn game_phase(position: &Position) -> i32 {
-    let mut phase = 0;
-    for color in [Color::White, Color::Black] {
-        phase += bit_count(position.piece_bitboard(Piece::new(color, PieceKind::Knight)));
-        phase += bit_count(position.piece_bitboard(Piece::new(color, PieceKind::Bishop)));
-        phase += 2 * bit_count(position.piece_bitboard(Piece::new(color, PieceKind::Rook)));
-        phase += 4 * bit_count(position.piece_bitboard(Piece::new(color, PieceKind::Queen)));
-    }
+    // Equal-weight pieces occupy disjoint squares, even after promotions.
+    // Count each weight class once across both colours.
+    let both = |kind| {
+        position.piece_bitboard(Piece::new(Color::White, kind))
+            | position.piece_bitboard(Piece::new(Color::Black, kind))
+    };
+    let phase = bit_count(both(PieceKind::Knight) | both(PieceKind::Bishop))
+        + 2 * bit_count(both(PieceKind::Rook))
+        + 4 * bit_count(both(PieceKind::Queen));
     phase.min(MAX_PHASE)
 }
 

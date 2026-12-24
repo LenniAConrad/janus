@@ -7,7 +7,7 @@ use super::pending::{command_bytes, decorated_command_bytes, MAX_PENDING_BYTES};
 use super::protocol::{self, Command, CommandStart, LineRead};
 use super::state::CoordinatorEvent;
 use std::io::{self, BufRead, Write};
-use std::sync::mpsc::{Receiver, SyncSender as Sender};
+use std::sync::mpsc::{Receiver, SyncSender};
 use std::time::Instant;
 
 /// Notices that belong to a line even when its command recovers or is deferred.
@@ -117,7 +117,7 @@ impl ReaderCredits {
 /// * `credits` - deferred storage allowance, omitted by standalone parser tests
 pub(super) fn read_commands<R: BufRead>(
     mut input: R,
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     mut credits: Option<ReaderCredits>,
 ) {
     let mut line = String::new();
@@ -165,7 +165,7 @@ pub(super) fn read_commands<R: BufRead>(
 /// Reserve capacity before sending. With an exhausted budget, controls and EOF
 /// still pass until the reader encounters an ordinary command that cannot fit.
 fn send_input_event(
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     event: CoordinatorEvent,
     credits: &mut Option<ReaderCredits>,
 ) -> bool {
@@ -192,7 +192,7 @@ fn forward_input(
     event: Option<CoordinatorEvent>,
     diagnostics: InputDiagnostics,
     received_at: Instant,
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     credits: &mut Option<ReaderCredits>,
 ) -> bool {
     if let Some(CoordinatorEvent::Command(mut command)) = event {

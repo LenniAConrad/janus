@@ -163,16 +163,16 @@ impl Position {
         if ranks.clone().count() != 8 {
             return Err(CoreError::new("FEN placement must contain eight ranks"));
         }
-        for (row, rank) in ranks.enumerate() {
+        for (row, rank) in (0_u8..8).zip(ranks) {
             let mut file = 0_u8;
             let mut previous_digit = false;
             for ch in rank.chars() {
-                if let Some(empty) = ch.to_digit(10) {
+                if let Some(empty) = ch.to_digit(10).and_then(|n| u8::try_from(n).ok()) {
                     if !(1..=8).contains(&empty) || previous_digit {
                         return Err(CoreError::new(format!("invalid FEN rank: {rank}")));
                     }
                     file = file
-                        .checked_add(empty as u8)
+                        .checked_add(empty)
                         .ok_or_else(|| CoreError::new(format!("invalid FEN rank: {rank}")))?;
                     previous_digit = true;
                     continue;
@@ -182,7 +182,7 @@ impl Position {
                 if file >= 8 {
                     return Err(CoreError::new(format!("FEN rank is too wide: {rank}")));
                 }
-                let square = Square::from_file_row(file, row as u8).ok_or_else(|| {
+                let square = Square::from_file_row(file, row).ok_or_else(|| {
                     CoreError::new(format!("FEN square is off the board: {rank}"))
                 })?;
                 self.put(piece, square);
@@ -258,8 +258,7 @@ impl Position {
 
         self.chess960 = true;
         let mut seen_black = false;
-        let mut seen_white_queenside = false;
-        let mut seen_black_queenside = false;
+        let mut seen_queenside = [false; 2];
         for ch in text.chars() {
             // X-FEN: a `KQkq` letter here names the outermost rook on its
             // side, so it is read as that rook's file letter and then passes
@@ -296,16 +295,9 @@ impl Position {
                 return Err(CoreError::new("Chess960 rook cannot share the king file"));
             }
             let kingside = file > king.file();
-            if color == Color::White && !kingside {
-                seen_white_queenside = true;
-            } else if color == Color::White && seen_white_queenside {
-                return Err(CoreError::new(format!(
-                    "invalid Chess960 castling order: {text}; the kingside rook file comes \
-                     before the queenside one"
-                )));
-            } else if color == Color::Black && !kingside {
-                seen_black_queenside = true;
-            } else if color == Color::Black && seen_black_queenside {
+            if !kingside {
+                seen_queenside[color.index()] = true;
+            } else if seen_queenside[color.index()] {
                 return Err(CoreError::new(format!(
                     "invalid Chess960 castling order: {text}; the kingside rook file comes \
                      before the queenside one"
@@ -317,7 +309,7 @@ impl Position {
                     "duplicate Chess960 castling side: {text}"
                 )));
             }
-            let row = if color == Color::White { 7 } else { 0 };
+            let row = Self::home_row(color);
             self.castling_rights.insert(right);
             self.castling_rooks[right.slot()] = Square::from_file_row(file, row);
         }
@@ -353,7 +345,7 @@ impl Position {
     fn outermost_castling_rook(&self, right: CastlingRight) -> Result<Square, CoreError> {
         let color = right.color();
         let king = self.fen_castling_king(color)?;
-        let row = if color == Color::White { 7 } else { 0 };
+        let row = Self::home_row(color);
         let rook = Piece::new(color, PieceKind::Rook);
         let kingside = right.is_kingside();
         let holds_rook = |file: &u8| {
@@ -464,7 +456,7 @@ impl Position {
                 )));
             }
             let king = self.king_square(color);
-            let home_row = if color == Color::White { 7 } else { 0 };
+            let home_row = Self::home_row(color);
             if king.row() != home_row || rook_square.row() != home_row {
                 return Err(CoreError::new(
                     "castling king and rook must be on their home rank",

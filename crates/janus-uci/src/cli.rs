@@ -6,7 +6,7 @@ use super::coordinator::run_coordinator;
 #[cfg(target_arch = "x86_64")]
 use super::cpu_tier::fastest_cpu_tier;
 use super::protocol::{self, Command};
-use super::workers::{capped_alpha_beta_workers, search_thread_builder};
+use super::workers::{capped_alpha_beta_workers, worker_thread_builder};
 use super::{bench, limits, JanusEvaluator, DEFAULT_HASH_MB, ENGINE_VERSION, SOURCE_COMMIT};
 use janus_engine::UPSTREAM_NNUE_BACKEND;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -328,7 +328,7 @@ fn process_status(outcome: io::Result<()>, failure: &str, diagnostics: &mut impl
 /// Runs both benchmark passes on the standard engine stack and joins the worker.
 fn run_cli_bench(workload: impl FnOnce() -> io::Result<()> + Send) -> io::Result<()> {
     std::thread::scope(|scope| {
-        search_thread_builder()
+        worker_thread_builder()
             .name("janus-cli-bench".to_owned())
             .spawn_scoped(scope, workload)?
             .join()

@@ -113,7 +113,7 @@ fn probcut_cuts_on_a_verified_winning_capture() {
     // `null_node` isolates the ProbCut path from null-move pruning, which
     // would otherwise cut this flat White-advantage node first.
     let score = context
-        .negamax(&mut position, PROBCUT_MIN_DEPTH, 99, 100, 1, false, true)
+        .negamax(&mut position, PROBCUT_MIN_DEPTH, (99, 100), 1, false, true)
         .expect("bounded ProbCut search completes");
 
     assert_eq!(context.probcut_cutoffs, 1);
@@ -159,7 +159,7 @@ fn probcut_is_disabled_under_an_active_exclusion() {
     context.excluded_moves[1] = capture.raw();
 
     let score = context
-        .negamax(&mut position, PROBCUT_MIN_DEPTH, 99, 100, 1, false, true)
+        .negamax(&mut position, PROBCUT_MIN_DEPTH, (99, 100), 1, false, true)
         .expect("bounded excluded-node search completes");
 
     assert_eq!(context.probcut_searches, 0);
@@ -300,15 +300,17 @@ fn fallible_search_context_admission_is_complete_and_zeroed() {
     let mut ordering_history = OrderingHistory::try_new().unwrap();
     ordering_history.butterfly.fill(7);
     ordering_history.captures.fill(1);
-    ordering_history.one.fill(-2);
-    ordering_history.two.fill(3);
-    ordering_history.four.fill(-4);
+    for row in 0..u16::try_from(CONTINUATION_BUCKETS).unwrap() {
+        ordering_history.one.row_mut(row).fill(-2);
+        ordering_history.two.row_mut(row).fill(3);
+        ordering_history.four.row_mut(row).fill(-4);
+    }
     let butterfly = ordering_history.butterfly.as_ptr();
     let captures = ordering_history.captures.as_ptr();
     let continuations = [
-        ordering_history.one.as_ptr(),
-        ordering_history.two.as_ptr(),
-        ordering_history.four.as_ptr(),
+        ordering_history.one.cells().as_ptr(),
+        ordering_history.two.cells().as_ptr(),
+        ordering_history.four.cells().as_ptr(),
     ];
     let context = SearchContext::try_new(
         &mut evaluator,
@@ -331,9 +333,9 @@ fn fallible_search_context_admission_is_complete_and_zeroed() {
     assert_eq!(context.capture_history.as_ptr(), captures);
     assert_eq!(
         [
-            context.continuation_one.as_ptr(),
-            context.continuation_two.as_ptr(),
-            context.continuation_four.as_ptr(),
+            context.continuation_one.cells().as_ptr(),
+            context.continuation_two.cells().as_ptr(),
+            context.continuation_four.cells().as_ptr(),
         ],
         continuations
     );
@@ -342,15 +344,23 @@ fn fallible_search_context_admission_is_complete_and_zeroed() {
     assert_eq!(context.capture_history.len(), CAPTURE_HISTORY_BUCKETS);
     assert!(context.capture_history.iter().all(|value| *value == 0));
     assert_eq!(
-        context.continuation_one.len(),
-        CONTINUATION_BUCKETS * CONTINUATION_BUCKETS
+        context.continuation_one.cells().len(),
+        CONTINUATION_BUCKETS * history::CONTINUATION_TARGETS
     );
-    assert!(context.continuation_one.iter().all(|value| *value == 0));
+    assert!(context
+        .continuation_one
+        .cells()
+        .iter()
+        .all(|value| *value == 0));
     assert_eq!(
-        context.continuation_two.len(),
-        context.continuation_one.len()
+        context.continuation_two.cells().len(),
+        context.continuation_one.cells().len()
     );
-    assert!(context.continuation_two.iter().all(|value| *value == 0));
+    assert!(context
+        .continuation_two
+        .cells()
+        .iter()
+        .all(|value| *value == 0));
     assert_eq!(context.pv.len(), MAX_SEARCH_PLY);
     assert!(context
         .pv
@@ -372,10 +382,14 @@ fn fallible_search_context_admission_is_complete_and_zeroed() {
         .iter()
         .all(|row| row.is_empty() && row.capacity() >= 32));
     assert_eq!(
-        context.continuation_four.len(),
-        context.continuation_one.len()
+        context.continuation_four.cells().len(),
+        context.continuation_one.cells().len()
     );
-    assert!(context.continuation_four.iter().all(|value| *value == 0));
+    assert!(context
+        .continuation_four
+        .cells()
+        .iter()
+        .all(|value| *value == 0));
 }
 
 #[test]
@@ -403,7 +417,7 @@ fn early_negamax_returns_keep_the_admitted_ply_buffers() {
         );
         context.excluded_moves[2] = excluded_move;
         assert_eq!(
-            context.negamax(position, 2, -75, 75, 2, true, false),
+            context.negamax(position, 2, (-75, 75), 2, true, false),
             expected
         );
         assert_eq!(*position, original);
@@ -421,12 +435,12 @@ fn early_negamax_returns_keep_the_admitted_ply_buffers() {
 #[test]
 fn evaluation_cache_hits_without_reserving_keys_or_scores() {
     let mut cache = EvaluationCache::new(4);
-    assert_eq!(cache.entry(0).score(0), None);
+    assert_eq!(cache.entry(0).score(), None);
 
-    cache.entry(0).store(0, i32::MIN);
-    assert_eq!(cache.entry(0).score(0), Some(i32::MIN));
-    cache.entry(u64::MAX).store(u64::MAX, i32::MAX);
-    assert_eq!(cache.entry(u64::MAX).score(u64::MAX), Some(i32::MAX));
+    cache.entry(0).store(i32::MIN);
+    assert_eq!(cache.entry(0).score(), Some(i32::MIN));
+    cache.entry(u64::MAX).store(i32::MAX);
+    assert_eq!(cache.entry(u64::MAX).score(), Some(i32::MAX));
 }
 
 /// Used for verifying that the evaluation cache detects direct-mapped
@@ -434,12 +448,168 @@ fn evaluation_cache_hits_without_reserving_keys_or_scores() {
 #[test]
 fn evaluation_cache_rejects_colliding_keys() {
     let mut cache = EvaluationCache::new(1);
-    cache.entry(17).store(17, 123);
-    assert_eq!(cache.entry(17).score(17), Some(123));
+    cache.entry(17).store(123);
+    assert_eq!(cache.entry(17).score(), Some(123));
 
-    cache.entry(42).store(42, -456);
-    assert_eq!(cache.entry(17).score(17), None);
-    assert_eq!(cache.entry(42).score(42), Some(-456));
+    cache.entry(42).store(-456);
+    assert_eq!(cache.entry(17).score(), None);
+    assert_eq!(cache.entry(42).score(), Some(-456));
+}
+
+/// A horizon node must resolve mate before the fifty-move draw and
+/// repetition before an exact table hit. A null child skips the draw.
+#[test]
+fn horizon_resolves_terminal_scores_and_repetition_once() {
+    let repeated = "4k2r/8/8/8/8/8/8/R3K3 w - - 10 6";
+    for (fen, null_node, expected) in [
+        ("7k/6Q1/6K1/8/8/8/8/8 b - - 100 80", false, -MATE_SCORE + 2),
+        ("7k/5Q2/6K1/8/8/8/8/8 b - - 0 80", false, 0),
+        (repeated, false, 0),
+        (repeated, true, 500),
+    ] {
+        let mut position = Position::from_fen(fen).unwrap();
+        let key = position.key();
+        let stop = AtomicBool::new(false);
+        let mut evaluator = Classical;
+        let mut table = TableStorage::Local(TranspositionTable::new(1024));
+        if fen == repeated {
+            table.store(
+                search_tt_key(&position),
+                TtPayload::new(8, 500, Bound::Exact, NO_MOVE),
+                1,
+            );
+        }
+        let mut history = OrderingHistory::try_new().unwrap();
+        let mut context = SearchContext::for_test(
+            &mut evaluator,
+            &mut table,
+            shallow_limits(1).with_nodes(1),
+            &stop,
+            &mut history,
+        );
+        context.path_keys[0] = key;
+        let score = context.negamax(&mut position, 0, (-INFINITY, INFINITY), 2, false, null_node);
+        assert_eq!(score, Some(expected), "{fen}, null={null_node}");
+        assert_eq!(context.nodes, 1);
+        assert_eq!(context.path_keys[2], key);
+        assert_eq!(position.to_fen(), fen);
+    }
+}
+
+/// A second search gets empty rows and keeps the space its predecessor used.
+#[test]
+fn worker_reuses_empty_rows_across_searches() {
+    let mut evaluator = Classical;
+    let stop = AtomicBool::new(false);
+    let mut table = TableStorage::Local(TranspositionTable::new(1024));
+    let mut history = OrderingHistory::try_new().unwrap();
+    for pass in 0..2 {
+        let context = SearchContext::for_test(
+            &mut evaluator,
+            &mut table,
+            shallow_limits(2),
+            &stop,
+            &mut history,
+        );
+        if pass == 0 {
+            context.pv[3].reserve(256);
+            context.move_scratch[1].reserve(256);
+            context.order_scratch[1].reserve(256);
+            context.quiet_scratch[2].reserve(256);
+            context.capture_scratch[2].reserve(256);
+            let mv = Position::start().parse_uci_move("e2e4").unwrap();
+            context.pv[3].push(mv);
+            context.move_scratch[1].push(mv);
+            context.quiet_scratch[2].push(1);
+            context.capture_scratch[2].push(2);
+        } else {
+            assert!(context.pv[3].is_empty() && context.pv[3].capacity() >= 256);
+            assert!(
+                context.move_scratch[1].is_empty() && context.move_scratch[1].capacity() >= 256
+            );
+            assert!(
+                context.order_scratch[1].is_empty() && context.order_scratch[1].capacity() >= 256
+            );
+            assert!(
+                context.quiet_scratch[2].is_empty() && context.quiet_scratch[2].capacity() >= 256
+            );
+            assert!(
+                context.capture_scratch[2].is_empty()
+                    && context.capture_scratch[2].capacity() >= 256
+            );
+        }
+    }
+}
+
+/// Sparse writes across word boundaries must all disappear before a new root.
+#[test]
+fn continuation_rows_are_clean_after_sparse_cutoffs_and_penalties() {
+    let mut evaluator = Classical;
+    let mut table = TableStorage::Local(TranspositionTable::new(1024));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let stop = AtomicBool::new(false);
+    {
+        let mut context = SearchContext::for_test(
+            &mut evaluator,
+            &mut table,
+            shallow_limits(3),
+            &stop,
+            &mut history,
+        );
+        context.path_context[1..=4].copy_from_slice(&[767, 255, 64, 63]);
+        context.update_continuation(4, Some(99), &[1, 99, 767], 5);
+        context.first_quiet_predecessor[4] = true;
+        context.penalize_first_quiet_predecessor(3, 4);
+        assert!(context.continuation_one.cells()[continuation_index(63, 99)] > 0);
+        assert!(context.continuation_two.cells()[continuation_index(255, 63)] < 0);
+        assert!(context.continuation_four.cells()[continuation_index(767, 1)] < 0);
+    }
+    let context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(3),
+        &stop,
+        &mut history,
+    );
+    for table in [
+        context.continuation_one,
+        context.continuation_two,
+        context.continuation_four,
+    ] {
+        assert!(table.cells().iter().all(|value| *value == 0));
+    }
+}
+
+/// The first evasion must undo its board changes and leave both parent
+/// buffers available if its child cannot enter under the node budget.
+#[test]
+fn interrupted_horizon_evasion_preserves_board_and_move_storage() {
+    let fen = "4k3/8/8/8/8/8/4r3/4K3 w - - 0 1";
+    let mut position = Position::from_fen(fen).unwrap();
+    let key = position.key();
+    let stop = AtomicBool::new(false);
+    let mut evaluator = Classical;
+    let mut table = TableStorage::Local(TranspositionTable::new(1024));
+    let mut history = OrderingHistory::try_new().unwrap();
+    let mut context = SearchContext::for_test(
+        &mut evaluator,
+        &mut table,
+        shallow_limits(1).with_nodes(1),
+        &stop,
+        &mut history,
+    );
+    let moves = context.move_scratch[1].as_ptr();
+    let ordered = context.order_scratch[1].as_ptr();
+    assert_eq!(
+        context.negamax(&mut position, -1, (-INFINITY, INFINITY), 1, false, false),
+        None
+    );
+    assert!(context.stopped);
+    assert_eq!(context.nodes, 1);
+    assert_eq!(position.key(), key);
+    assert_eq!(position.to_fen(), fen);
+    assert_eq!(context.move_scratch[1].as_ptr(), moves);
+    assert_eq!(context.order_scratch[1].as_ptr(), ordered);
 }
 
 /// Used for verifying that top-level quiescence stores an exact TT result
@@ -461,7 +631,7 @@ fn top_level_quiescence_reuses_an_exact_tt_result() {
     );
 
     let first = context
-        .quiescence(&mut position, -INFINITY, INFINITY, 0, 0, true, false, None)
+        .quiescence(&mut position, -INFINITY, INFINITY, 0, 0, false)
         .expect("first bounded quiescence search completes");
     let first_nodes = context.nodes;
     let hit = context
@@ -472,7 +642,7 @@ fn top_level_quiescence_reuses_an_exact_tt_result() {
     assert_eq!(hit.payload.bound(), Bound::Exact);
 
     let second = context
-        .quiescence(&mut position, -INFINITY, INFINITY, 0, 0, true, false, None)
+        .quiescence(&mut position, -INFINITY, INFINITY, 0, 0, false)
         .expect("TT-backed quiescence search completes");
 
     assert_eq!(second, first);
@@ -491,10 +661,13 @@ fn null_child_restores_repetition_boundary_on_completion_and_cancellation() {
         /// stops search.
         null_visits: usize,
     }
-    impl SearchEvaluator for NullVisitEvaluator {
+    impl Evaluator for NullVisitEvaluator {
         fn evaluate(&mut self, _position: &Position) -> i32 {
             0
         }
+    }
+
+    impl SearchEvaluator for NullVisitEvaluator {
         fn uses_incremental_search_state(&self) -> bool {
             true
         }
@@ -517,7 +690,7 @@ fn null_child_restores_repetition_boundary_on_completion_and_cancellation() {
             &mut ordering_history,
         );
         context.repetition_null_boundary = previous_boundary;
-        let result = context.negamax(&mut position, 8, -1, 0, 2, false, false);
+        let result = context.negamax(&mut position, 8, (-1, 0), 2, false, false);
         assert_eq!(result.is_none(), budget == 1);
         assert_eq!(context.evaluator.null_visits, 1);
         assert_eq!(context.repetition_null_boundary, previous_boundary);
@@ -601,18 +774,9 @@ fn null_boundary_hides_game_history_in_main_and_quiescence() {
             context.path_keys[0] = key ^ 1;
             context.repetition_null_boundary = boundary;
             let score = if quiescent {
-                context.quiescence(
-                    &mut position,
-                    -INFINITY,
-                    INFINITY,
-                    2,
-                    0,
-                    true,
-                    false,
-                    Some(key),
-                )
+                context.quiescence(&mut position, -INFINITY, INFINITY, 2, 0, false)
             } else {
-                context.negamax(&mut position, 1, -INFINITY, INFINITY, 2, false, false)
+                context.negamax(&mut position, 1, (-INFINITY, INFINITY), 2, false, false)
             };
             assert_eq!(
                 score,
@@ -652,9 +816,9 @@ fn null_search_frames_retain_keys_for_subsequent_real_cycles() {
         context.path_keys[0] = root_key;
         context.repetition_null_boundary = 1;
         let score = if quiescent {
-            context.quiescence(&mut position, -INFINITY, INFINITY, 1, 0, true, true, None)
+            context.quiescence(&mut position, -INFINITY, INFINITY, 1, 0, true)
         } else {
-            context.negamax(&mut position, 1, -INFINITY, INFINITY, 1, false, true)
+            context.negamax(&mut position, 1, (-INFINITY, INFINITY), 1, false, true)
         };
         assert_eq!(score, Some(500));
         assert_eq!(context.path_keys[1], null_key);
@@ -742,16 +906,7 @@ fn quiescence_path_draw_precedes_an_exact_tt_score() {
     context.path_keys[0] = repetition_key;
 
     let score = context
-        .quiescence(
-            &mut position,
-            -INFINITY,
-            INFINITY,
-            2,
-            0,
-            true,
-            false,
-            Some(repetition_key),
-        )
+        .quiescence(&mut position, -INFINITY, INFINITY, 2, 0, false)
         .expect("bounded cycle fixture completes");
 
     assert_eq!(score, 0);
@@ -788,12 +943,7 @@ fn static_evaluation_cache_reuses_clock_free_position_keys() {
         policy_calls: std::cell::Cell<usize>,
     }
 
-    impl SearchEvaluator for CountingEvaluator {
-        fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
-            self.policy_calls.set(self.policy_calls.get() + 1);
-            EvaluationCachePolicy::PersistentPosition
-        }
-
+    impl Evaluator for CountingEvaluator {
         /// Used for returning a fixed score while counting each call.
         ///
         /// # Arguments
@@ -806,6 +956,13 @@ fn static_evaluation_cache_reuses_clock_free_position_keys() {
         fn evaluate(&mut self, _position: &Position) -> i32 {
             self.calls += 1;
             37
+        }
+    }
+
+    impl SearchEvaluator for CountingEvaluator {
+        fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
+            self.policy_calls.set(self.policy_calls.get() + 1);
+            EvaluationCachePolicy::PersistentPosition
         }
     }
 
@@ -873,7 +1030,7 @@ fn clear_worker_state_preserves_the_shared_table() {
     worker.eval_cache = Some(EvaluationCache::try_new(16).unwrap());
     let cache = worker.eval_cache.as_mut().unwrap();
     for key in 0..16 {
-        cache.entry(key).store(key, 37);
+        cache.entry(key).store(37);
     }
     assert_eq!(cache.occupied_count(), 16);
     worker.clear_worker_state();
@@ -885,16 +1042,81 @@ fn clear_worker_state_preserves_the_shared_table() {
         .expect("resident storage survives");
     assert_eq!(cache.len(), 16);
     assert_eq!(cache.occupied_count(), 0);
-    assert_eq!(cache.entry(0).score(0), None);
+    assert_eq!(cache.entry(0).score(), None);
     assert_eq!(table.generation(), generation);
     assert_eq!(table.probe(123).unwrap().payload, payload);
+}
+
+/// Exercise the locked fallback with a strong or weak observer, then the
+/// exclusive reset. Every worker must resume on the original allocation.
+#[test]
+fn pool_clear_keeps_the_allocation_and_resets_every_worker() {
+    let table = Arc::new(SharedTranspositionTable::new(32));
+    let original = Arc::as_ptr(&table);
+    let weak = Arc::downgrade(&table);
+    let mut pool: Vec<_> = (0..4)
+        .map(|_| AlphaBeta::with_shared_tt(Classical, Arc::clone(&table)))
+        .collect();
+    let exercise = |pool: &mut [AlphaBeta]| {
+        let generation = pool[0].advance_shared_generation().unwrap();
+        assert_eq!(generation, 1);
+        let payload = TtPayload::new(4, 37, Bound::Exact, NO_MOVE);
+        pool[0].table.store(123, payload, generation);
+        for worker in &mut *pool {
+            assert_eq!(worker.table.probe(123).unwrap().payload, payload);
+            worker.generation = generation;
+            worker.correction_history = vec![CorrectionEntry(17)];
+            let mut cache = EvaluationCache::try_new(16).unwrap();
+            cache.entry(7).store(37);
+            worker.eval_cache = Some(cache);
+        }
+        AlphaBeta::clear_pool(pool, 2);
+        for worker in pool {
+            let TableStorage::Shared(shared) = &worker.table else {
+                panic!("worker lost its shared table");
+            };
+            assert_eq!(Arc::as_ptr(shared), original);
+            assert_eq!(shared.generation(), 0);
+            assert!(shared.probe(123).is_none());
+            assert_eq!(worker.generation, 0);
+            assert_eq!(worker.correction_history[0].0, 0);
+            assert_eq!(worker.eval_cache.as_ref().unwrap().occupied_count(), 0);
+        }
+    };
+    exercise(&mut pool);
+    drop(table);
+    exercise(&mut pool);
+    assert!(weak.upgrade().is_some());
+    drop(weak);
+    exercise(&mut pool);
+}
+
+/// Independent table owners in one slice must never be merged or skipped.
+#[test]
+fn pool_clear_accepts_empty_local_and_mixed_tables() {
+    AlphaBeta::<Classical>::clear_pool(&mut [], 0);
+    let mut pool = [
+        AlphaBeta::with_shared_tt(Classical, Arc::new(SharedTranspositionTable::new(8))),
+        AlphaBeta::with_tt_entries(Classical, 16),
+        AlphaBeta::with_shared_tt(Classical, Arc::new(SharedTranspositionTable::new(32))),
+    ];
+    for worker in &mut pool {
+        worker
+            .table
+            .store(1, TtPayload::new(1, 0, Bound::Exact, NO_MOVE), 1);
+    }
+    AlphaBeta::clear_pool(&mut pool, 1);
+    for (worker, entries) in pool.iter().zip([8, 16, 32]) {
+        assert_eq!(worker.transposition_entries(), entries);
+        assert!(worker.table.probe(1).is_none());
+    }
 }
 
 /// Checks that conservative cache identity preserves clocks and double-push history.
 #[test]
 fn default_cache_does_not_alias_clocks_or_double_push_history() {
     struct CompletePositionEvaluator;
-    impl SearchEvaluator for CompletePositionEvaluator {
+    impl Evaluator for CompletePositionEvaluator {
         fn evaluate(&mut self, position: &Position) -> i32 {
             i32::from(position.halfmove_clock())
                 + 100 * i32::from(position.fullmove_number())
@@ -905,6 +1127,8 @@ fn default_cache_does_not_alias_clocks_or_double_push_history() {
                 }
         }
     }
+
+    impl SearchEvaluator for CompletePositionEvaluator {}
     let mut evaluator = CompletePositionEvaluator;
     let mut table = TableStorage::Local(TranspositionTable::new(16));
     let stop = AtomicBool::new(false);
@@ -948,11 +1172,13 @@ fn default_cache_does_not_alias_clocks_or_double_push_history() {
 #[test]
 fn default_static_cache_observes_clock_changes_along_a_cycle() {
     struct ClockEvaluator;
-    impl SearchEvaluator for ClockEvaluator {
+    impl Evaluator for ClockEvaluator {
         fn evaluate(&mut self, position: &Position) -> i32 {
             i32::from(position.halfmove_clock())
         }
     }
+
+    impl SearchEvaluator for ClockEvaluator {}
     for incremental in [false, true] {
         let mut evaluator = ClockEvaluator;
         let mut table = TableStorage::Local(TranspositionTable::new(16));
@@ -987,6 +1213,17 @@ fn nonpersistent_evaluator_generations_match_fresh_searchers() {
         generation: i32,
         policy: EvaluationCachePolicy,
     }
+    impl Evaluator for GenerationEvaluator {
+        fn evaluate(&mut self, position: &Position) -> i32 {
+            let sign = if position.side_to_move() == Color::White {
+                1
+            } else {
+                -1
+            };
+            sign * self.generation * 300
+        }
+    }
+
     impl SearchEvaluator for GenerationEvaluator {
         fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
             self.policy
@@ -998,14 +1235,6 @@ fn nonpersistent_evaluator_generations_match_fresh_searchers() {
         ) -> Result<(), crate::evaluator::SearchStateError> {
             self.generation += 1;
             Ok(())
-        }
-        fn evaluate(&mut self, position: &Position) -> i32 {
-            let sign = if position.side_to_move() == Color::White {
-                1
-            } else {
-                -1
-            };
-            sign * self.generation * 300
         }
     }
     for policy in [

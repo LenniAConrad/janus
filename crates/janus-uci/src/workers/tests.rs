@@ -145,7 +145,7 @@ fn a_memory_capped_rebuild_never_requests_the_table_that_does_not_fit() {
     write_alpha_beta_admission(&local, 64, cap, &mut output).unwrap();
     assert_eq!(
         String::from_utf8(output).unwrap(),
-        "info string hash of 64 MiB exceeds three quarters of the 16 MiB of available memory; using 16 MiB (a 12 MiB table)\n"
+        "info string hash of 64 MiB exceeds three quarters of the 16 MiB of available memory; using 16 MiB (8 MiB table)\n"
     );
 
     assert_eq!(hash_memory_cap_mb(1, 64, Some(1 << 30)), None);
@@ -166,4 +166,24 @@ fn a_memory_capped_rebuild_never_requests_the_table_that_does_not_fit() {
     let mut output = Vec::new();
     write_alpha_beta_admission(&full, 64, None, &mut output).unwrap();
     assert!(output.is_empty());
+}
+
+/// A reduced local table below the packing threshold can occupy a
+/// fractional number of mebibytes. Never report that as a zero-byte table.
+#[test]
+fn admission_reports_actual_small_table_storage() {
+    let workers = alpha_beta_workers_with_allocators(
+        &JanusEvaluator::Classical,
+        1,
+        64,
+        Some(1024 * 1024),
+        TranspositionTable::try_new_with_workers,
+        |_, _| None,
+    );
+    assert_eq!(workers[0].transposition_entries(), MIN_TT_ENTRIES);
+    let mut output = Vec::new();
+    write_alpha_beta_admission(&workers, 64, Some(1), &mut output).unwrap();
+    assert!(String::from_utf8(output)
+        .unwrap()
+        .ends_with("using 1 MiB (768 KiB table)\n"));
 }

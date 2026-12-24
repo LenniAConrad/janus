@@ -164,6 +164,83 @@ fn position_equality_distinguishes_clocks_and_variant() {
     }
 }
 
+/// A played double push records an adjacent pawn even when pinned.
+/// The legal right depends on whether *any* candidate can capture.
+#[test]
+fn double_push_history_and_capture_right_are_distinct() {
+    for (fen, push, hint, legal) in [
+        (janus_core::START_FEN, "e2e4", None, false),
+        (
+            "8/8/8/8/k3p2Q/8/3P4/3K4 w - - 0 1",
+            "d2d4",
+            Some("d3"),
+            false,
+        ),
+        (
+            "2k5/8/8/8/2p1p3/8/3P4/2R1K3 w - - 0 1",
+            "d2d4",
+            Some("d3"),
+            true,
+        ),
+        (
+            "2r1k3/3p4/8/2P1P3/8/8/8/2K5 b - - 0 1",
+            "d7d5",
+            Some("d6"),
+            true,
+        ),
+    ] {
+        let mut position = Position::from_fen(fen).unwrap();
+        let mv = position.parse_uci_move(push).unwrap();
+        let undo = position.make_move(mv).unwrap();
+        let target = hint.map(|s| s.parse::<Square>().unwrap());
+        assert_eq!(position.double_push_history_square(), target, "{fen}");
+        assert_eq!(
+            position.en_passant_square(),
+            target.filter(|_| legal),
+            "{fen}"
+        );
+        assert_eq!(
+            position.tt_key_with_history_from_repetition_key(position.key()) != position.tt_key(),
+            target.is_some() && !legal,
+            "{fen}"
+        );
+        position.unmake_move(mv, undo);
+        assert_eq!(position.to_fen(), fen);
+        assert_eq!(position.double_push_history_square(), None);
+    }
+}
+
+/// Moving a knight onto the en-passant target is a quiet move. A rook
+/// or king can also decline the capture while giving up castling rights.
+#[test]
+fn quiet_piece_moves_expire_and_restore_en_passant() {
+    let fen = "r3k2r/8/8/8/2pP1n2/8/8/4K3 b kq d3 0 7";
+    let original = Position::from_fen(fen).unwrap();
+    let mut position = original.clone();
+    for (uci, child) in [
+        ("f4d3", "r3k2r/8/8/8/2pP4/3n4/8/4K3 w kq - 1 8"),
+        ("a8a7", "4k2r/r7/8/8/2pP1n2/8/8/4K3 w k - 1 8"),
+        ("h8h7", "r3k3/7r/8/8/2pP1n2/8/8/4K3 w q - 1 8"),
+        ("e8f8", "r4k1r/8/8/8/2pP1n2/8/8/4K3 w - - 1 8"),
+    ] {
+        let mv = position.parse_uci_move(uci).unwrap();
+        let undo = position.make_move(mv).unwrap();
+        let expected = Position::from_fen(child).unwrap();
+        assert_eq!(position.to_fen(), child);
+        assert_eq!(position.double_push_history_square(), None);
+        assert_eq!(position.structure_keys(), expected.structure_keys());
+        assert_eq!(position.tt_key(), expected.tt_key());
+        position.unmake_move(mv, undo);
+        assert_eq!(position.to_fen(), fen);
+        assert_eq!(
+            position.double_push_history_square(),
+            original.double_push_history_square()
+        );
+        assert_eq!(position.structure_keys(), original.structure_keys());
+        assert_eq!(position.tt_key(), original.tt_key());
+    }
+}
+
 #[test]
 fn en_passant_field_is_canonical_on_every_construction_path() {
     for (before, push, supplied, canonical, captures) in [

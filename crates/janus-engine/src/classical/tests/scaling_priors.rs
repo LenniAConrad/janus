@@ -789,9 +789,9 @@ fn research_evaluators_match_their_direct_functions() {
                 assert_eq!(score, expected, "{name} on {}", position.to_fen());
                 walked_scores[index].push(score);
                 assert_eq!(
-                    evaluator.evaluate_windowed(&position, -INFINITY, INFINITY),
-                    (expected, true),
-                    "{name} windowed on {}",
+                    evaluator.evaluate_at(&position, 0),
+                    expected,
+                    "{name} at root on {}",
                     position.to_fen()
                 );
                 assert_eq!(

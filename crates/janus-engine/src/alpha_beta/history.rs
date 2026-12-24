@@ -2,13 +2,12 @@
 //! continuation history with their saturating updates, killers, and the ordering score that combines them.
 
 use std::cell::OnceCell;
-use std::cmp::Reverse;
 
-use super::exchange::{captured_piece_with_mover, CaptureExchange};
+use super::exchange::{captured_piece_with_mover, evaluator_material_value, CaptureExchange};
 
 use super::{
     material_value, LesserThreats, Move, Piece, PieceKind, Position, SearchContext,
-    SearchEvaluator, MAX_SEARCH_PLY,
+    SearchEvaluator, Square, MAX_SEARCH_PLY, NO_MOVE,
 };
 
 /// Used for saturating history and continuation-history values at an
@@ -19,14 +18,31 @@ pub(super) const HISTORY_MAX: i32 = 1 << 14;
 /// and victim-kind cells.
 pub(super) const CAPTURE_HISTORY_BUCKETS: usize = 12 * 64 * 6;
 
-/// Used for saturating capture history while preserving Janus's fixed capture
-/// and killer base bands.
-///
-/// This adjustment alone cannot move the lowest non-losing capture below the
-/// 70,000 primary-killer base or a losing capture above the 69,000 secondary
-/// base. Quiet history, continuation, and evaluator priors remain independent
-/// ordering inputs and are deliberately not constrained by this bound.
+// These are base scores. Quiet history and evaluator priors can still
+// change the final order of quiet moves.
+const ORDER_TT: i32 = 1_000_000;
+const ORDER_GOOD_CAPTURE: i32 = 100_000;
+const ORDER_PROMOTION: i32 = 80_000;
+const ORDER_PRIMARY_KILLER: i32 = 70_000;
+const ORDER_SECONDARY_KILLER: i32 = 69_000;
+const ORDER_LOSING_CAPTURE: i32 = -20_000;
+const VICTIM_WEIGHT: i32 = 16;
+const MAX_CUTOFF_BONUS: i32 = 2_048;
+
+/// Saturate capture history inside the fixed capture and killer bands.
 pub(super) const CAPTURE_HISTORY_MAX: i32 = 1 << 13;
+
+// Every legal victim is worth between a pawn and a queen. A king can
+// capture, and a promoting pawn can receive an extra queen's value.
+const _: () = {
+    let pawn = material_value(PieceKind::Pawn);
+    let queen = material_value(PieceKind::Queen);
+    let least = pawn * VICTIM_WEIGHT - material_value(PieceKind::King);
+    let most = queen * VICTIM_WEIGHT - pawn + queen;
+    assert!(ORDER_GOOD_CAPTURE + least - CAPTURE_HISTORY_MAX > ORDER_PRIMARY_KILLER);
+    assert!(ORDER_PRIMARY_KILLER > ORDER_SECONDARY_KILLER);
+    assert!(ORDER_LOSING_CAPTURE + most + CAPTURE_HISTORY_MAX < ORDER_SECONDARY_KILLER);
+};
 
 /// Used for marking a missing piece-square continuation context.
 pub(super) const NO_CONTINUATION: u16 = u16::MAX;
@@ -34,6 +50,19 @@ pub(super) const NO_CONTINUATION: u16 = u16::MAX;
 /// Used for sizing one continuation-history dimension in piece-square
 /// values.
 pub(super) const CONTINUATION_BUCKETS: usize = 12 * 64;
+
+/// A row retains the earlier mover's color. Each table has one fixed
+/// distance, so the target color is opposite at one ply and the same at
+/// two or four plies. A null move still switches sides and never supplies
+/// a row itself. Only the piece kind and destination vary within a row.
+pub(super) const CONTINUATION_TARGETS: usize = 6 * 64;
+
+/// Strip the color from a stored piece-square target. Keep the full
+/// target on the path since it selects a colored row at the next node.
+fn continuation_column(target: u16) -> usize {
+    debug_assert!(usize::from(target) < CONTINUATION_BUCKETS);
+    usize::from(target) % CONTINUATION_TARGETS
+}
 
 /// Used for thresholding the continuation history at or above which
 /// late-move reduction shrinks by one ply.
@@ -57,29 +86,9 @@ pub(super) fn history_index(mv: Move) -> usize {
     usize::from(mv.from().index()) * 64 + usize::from(mv.to().index())
 }
 
-/// Used for encoding the moving piece and destination as a
-/// continuation-history target.
-///
-/// # Arguments
-///
-/// * `position` - position the move belongs to
-/// * `mv` - move whose piece-square target is encoded
-///
-/// # Returns
-///
-/// The piece-square target, or [`NO_CONTINUATION`] when the source square is
-/// empty.
-pub(super) fn continuation_target(position: &Position, mv: Move) -> u16 {
-    position
-        .piece_at(mv.from())
-        .map_or(NO_CONTINUATION, |piece| {
-            u16::try_from(piece_square_index(piece, mv)).unwrap_or(NO_CONTINUATION)
-        })
-}
-
-/// Flattens the moving piece and destination for both history tables.
-fn piece_square_index(piece: Piece, mv: Move) -> usize {
-    piece.index() * 64 + usize::from(mv.to().index())
+/// Both history tables use the original mover, even on a promotion.
+pub(super) fn piece_square_target(piece: Piece, mv: Move) -> u16 {
+    u16::try_from(piece.index() * 64 + usize::from(mv.to().index())).unwrap_or(NO_CONTINUATION)
 }
 
 /// Used for mapping a prior context and current target into a continuation
@@ -94,7 +103,7 @@ fn piece_square_index(piece: Piece, mv: Move) -> usize {
 ///
 /// A flat index into one continuation-history table.
 pub(super) fn continuation_index(context: u16, target: u16) -> usize {
-    usize::from(context) * CONTINUATION_BUCKETS + usize::from(target)
+    usize::from(context) * CONTINUATION_TARGETS + continuation_column(target)
 }
 
 /// Used for applying a bounded gravity update to one continuation-history
@@ -135,33 +144,9 @@ pub(super) fn capture_gravity_i16(current: i16, delta: i32) -> i16 {
     i16::try_from(updated.clamp(-CAPTURE_HISTORY_MAX, CAPTURE_HISTORY_MAX)).unwrap_or(0)
 }
 
-/// Used for mapping a legal capture to its colored-mover, destination, and
-/// victim bucket.
-///
-/// The victim lookup delegates to [`captured_piece_with_mover`], so ordinary captures and
-/// en passant use the same stable six-kind victim dimension. Non-captures and
-/// malformed move/position pairs return `None` instead of touching history.
-/// A Chess960 castle, encoded as the king landing on its own rook, is one of
-/// those non-captures: the bucket carries no victim colour, so the castle
-/// would otherwise share the cell a real king-takes-rook capture on that
-/// square reads.
-///
-/// # Arguments
-///
-/// * `position` - position the move belongs to
-/// * `mv` - candidate capture to bucket
-///
-/// # Returns
-///
-/// The capture-history bucket index, or `None` for a non-capture.
-pub(super) fn capture_history_index(position: &Position, mv: Move) -> Option<usize> {
-    let moving = position.piece_at(mv.from())?;
-    let victim = captured_piece_with_mover(position, mv, Some(moving))?;
-    Some(capture_bucket(moving, mv, victim))
-}
-
-fn capture_bucket(moving: Piece, mv: Move, victim: Piece) -> usize {
-    piece_square_index(moving, mv) * 6 + victim.kind.index()
+/// Add the victim dimension to the same target used for continuations.
+pub(super) fn capture_bucket(target: u16, victim: PieceKind) -> usize {
+    usize::from(target) * 6 + victim.index()
 }
 
 /// Used for scoring a quiet move by the lesser-piece threats it leaves and
@@ -192,15 +177,35 @@ fn lesser_threat_order_term(
     moving: Piece,
 ) -> i32 {
     let weight = match moving.kind {
-        PieceKind::Pawn | PieceKind::King => return 0,
+        PieceKind::Pawn | PieceKind::King => 0,
         PieceKind::Knight | PieceKind::Bishop => HISTORY_MAX / 2,
         PieceKind::Rook => HISTORY_MAX * 3 / 4,
         PieceKind::Queen => HISTORY_MAX,
     };
+    if weight == 0 {
+        return 0;
+    }
     let threats = threats.get_or_init(|| LesserThreats::new(position, moving.color.opposite()));
-    let leaves = threats.attacks(mv.from(), moving.kind);
-    let enters = threats.attacks(mv.to(), moving.kind);
+    let mask = threats.mask(moving.kind);
+    let leaves = mask & mv.from().bit() != 0;
+    let enters = mask & mv.to().bit() != 0;
     weight * (i32::from(leaves) - i32::from(enters))
+}
+
+/// Bits reserved for the original generation index in each ordering key.
+const ORDER_INDEX_BITS: u32 = 11;
+
+/// Compare descending scores and break ties in original generation order
+/// with a single signed comparison. The top score is the TT move (1,000,000).
+/// Eleven low bits hold even 64 origins with 27 queen destinations each.
+/// A pawn with all promotion choices or a king with castles needs fewer.
+#[inline]
+fn order_key(score: i32, index: usize) -> i32 {
+    debug_assert!((-1_048_575..=1_048_576).contains(&score));
+    debug_assert!(index < 1 << ORDER_INDEX_BITS);
+    // Narrow to the tie field before converting the machine-sized index.
+    let slot = index & ((1 << ORDER_INDEX_BITS) - 1);
+    (-score << ORDER_INDEX_BITS) | i32::try_from(slot).unwrap_or_default()
 }
 
 /// One move in a scored row. The original index breaks equal-score ties in
@@ -211,19 +216,38 @@ pub(super) struct OrderedMove {
     /// SEE result shared by ordering and pruning.
     pub(super) exchange: CaptureExchange,
     /// Descending ordering score followed by ascending generation index.
-    key: (Reverse<i32>, usize),
+    key: i32,
+}
+
+impl OrderedMove {
+    /// Search the best move before sorting the rest. The score snapshot
+    /// stays fixed even if the first child changes the history tables.
+    /// Generation indices in the keys preserve every tie after the swap.
+    pub(super) fn best_first(row: &mut [Self]) -> impl Iterator<Item = &Self> {
+        // The key already includes the original slot, so a single
+        // integer minimum finds both the winning score and its index.
+        if let Some(key) = row.iter().map(|entry| entry.key).min() {
+            let slot = usize::try_from(key & ((1 << ORDER_INDEX_BITS) - 1)).unwrap_or_default();
+            if row.get(slot).is_some_and(|entry| entry.key == key) {
+                row.swap(0, slot);
+            } else if let Some(current) = row.iter().position(|entry| entry.key == key) {
+                // A reordered row or subslice can have different slots.
+                row.swap(0, current);
+            }
+        }
+        let (first, rest) = row.split_at_mut(row.len().min(1));
+        first.iter().chain(
+            std::iter::once_with(|| {
+                rest.sort_unstable_by_key(|entry| entry.key);
+                rest.iter()
+            })
+            .flatten(),
+        )
+    }
 }
 
 impl<E: SearchEvaluator> SearchContext<'_, E> {
-    /// Scores legal moves into a reusable row and sorts it in place.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position the moves belong to
-    /// * `moves` - legal moves in their original generation order
-    /// * `tt_move` - transposition-table move ordered first, if any
-    /// * `ply` - distance from the root, selecting the killer slots
-    /// * `ordered` - caller-owned scoring row, cleared before reuse
+    /// Order every move in an evasion list or a `ProbCut` candidate list.
     pub(super) fn order_moves(
         &self,
         position: &Position,
@@ -232,29 +256,132 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         ply: usize,
         ordered: &mut Vec<OrderedMove>,
     ) {
-        // The whole list belongs to one side. Trace lesser threats only if
-        // a quiet needs them.
-        let threats = OnceCell::new();
+        self.score_moves(position, moves, tt_move, ply, ordered);
+        ordered.sort_unstable_by_key(|entry| entry.key);
+    }
+
+    /// Outside check, quiescence only searches captures and promotions.
+    /// Filter before ranking, even for the hash move. Only a null window
+    /// supplies a fixed victim limit. Wider windows retest as alpha rises.
+    #[allow(clippy::expect_used)] // Invariant: Legal tactics have a mover and capture or promote.
+    pub(super) fn order_quiescence_tactics(
+        &self,
+        position: &Position,
+        moves: &[Move],
+        tt_move: Option<Move>,
+        victim_limit: Option<i32>,
+        ordered: &mut Vec<OrderedMove>,
+    ) {
         ordered.clear();
-        ordered.extend(moves.iter().enumerate().map(|(index, &mv)| {
-            let (score, exchange) = if moves.len() == 1 {
-                (0, CaptureExchange::Unscored)
+        let tt_raw = tt_move.map_or(NO_MOVE, Move::raw);
+        for (index, &mv) in moves.iter().enumerate() {
+            let moving = position.piece_at(mv.from()).expect("legal mover");
+            let victim = captured_piece_with_mover(position, mv, Some(moving));
+            let exchange = if let Some(victim) = victim {
+                if mv.promotion().is_none()
+                    && victim_limit
+                        .is_some_and(|limit| evaluator_material_value(victim.kind) <= limit)
+                {
+                    continue;
+                }
+                let exchange = CaptureExchange::classify_capture(position, mv, moving, victim);
+                if exchange.loses_material() {
+                    continue;
+                }
+                exchange
             } else {
-                self.ordered_move_score(position, mv, tt_move, ply, &threats)
+                CaptureExchange::NON_CAPTURE
             };
+            let score = if moves.len() == 1 || mv.raw() == tt_raw {
+                ORDER_TT
+            } else if let Some(victim) = victim {
+                self.capture_order_score(mv, moving, victim.kind, exchange)
+            } else {
+                let promotion = mv
+                    .promotion()
+                    .expect("non-capturing tactical move promotes");
+                ORDER_PROMOTION + material_value(promotion)
+            };
+            ordered.push(OrderedMove {
+                mv,
+                exchange,
+                key: order_key(score, index),
+            });
+        }
+        ordered.sort_unstable_by_key(|entry| entry.key);
+    }
+
+    /// Combine the exchange class, material and learned capture history.
+    fn capture_order_score(
+        &self,
+        mv: Move,
+        moving: Piece,
+        victim: PieceKind,
+        exchange: CaptureExchange,
+    ) -> i32 {
+        let base = if exchange.loses_material() {
+            ORDER_LOSING_CAPTURE
+        } else {
+            ORDER_GOOD_CAPTURE
+        };
+        let promotion = mv.promotion().map_or(0, material_value);
+        let bucket = capture_bucket(piece_square_target(moving, mv), victim);
+        let capture_history = i32::from(self.capture_history[bucket]);
+        let material = material_value(victim) * VICTIM_WEIGHT - material_value(moving.kind);
+        base + material + promotion + capture_history
+    }
+
+    /// Score legal moves in generation order before searching any child.
+    ///
+    /// # Arguments
+    ///
+    /// * `position` - position the moves belong to
+    /// * `moves` - legal moves in their original generation order
+    /// * `tt_move` - transposition-table move ordered first, if any
+    /// * `ply` - distance from the root, selecting the killer slots
+    /// * `ordered` - caller-owned scoring row, cleared before reuse
+    ///
+    /// Returns any attack masks already traced for quiet ordering.
+    pub(super) fn score_moves(
+        &self,
+        position: &Position,
+        moves: &[Move],
+        tt_move: Option<Move>,
+        ply: usize,
+        ordered: &mut Vec<OrderedMove>,
+    ) -> Option<LesserThreats> {
+        ordered.clear();
+        if let [mv] = moves {
+            ordered.push(OrderedMove {
+                mv: *mv,
+                exchange: CaptureExchange::UNSCORED,
+                key: order_key(0, 0),
+            });
+            return None;
+        }
+
+        // Every move sees the same path. Borrow its three history rows
+        // until the list is scored, before any child can update them.
+        let rows = self.ordering_rows(ply);
+        let threats = OnceCell::new();
+        // Compare one encoded value per move, including any promotion bits.
+        let tt_raw = tt_move.map_or(NO_MOVE, Move::raw);
+        ordered.extend(moves.iter().enumerate().map(|(index, &mv)| {
+            let (score, exchange) =
+                self.ordered_move_score(position, mv, tt_raw, ply, &threats, &rows);
             OrderedMove {
                 mv,
                 exchange,
-                key: (Reverse(score), index),
+                key: order_key(score, index),
             }
         }));
-        ordered.sort_unstable_by_key(|entry| entry.key);
+        threats.into_inner()
     }
 
     /// Used for computing the deterministic ordering score of one legal move.
     ///
     /// Tests score one move at a time through this; the search scores whole
-    /// lists through [`Self::order_moves`], which shares one lesser-threat
+    /// lists through [`Self::score_moves`], which shares one lesser-threat
     /// trace across the list.
     ///
     /// The transposition move ranks highest, followed by the overlapping
@@ -283,19 +410,26 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         tt_move: Option<Move>,
         ply: usize,
     ) -> i32 {
-        self.ordered_move_score(position, mv, tt_move, ply, &OnceCell::new())
-            .0
+        self.ordered_move_score(
+            position,
+            mv,
+            tt_move.map_or(NO_MOVE, Move::raw),
+            ply,
+            &OnceCell::new(),
+            &self.ordering_rows(ply),
+        )
+        .0
     }
 
-    /// Used for computing the test-only `move_order_score` with the
-    /// lesser-threat sets shared across one move list.
+    /// Score a legal move, sharing lesser-threat sets across the list.
     ///
     /// # Arguments
     ///
     /// * `position` - position the move belongs to
     /// * `mv` - legal move to score
-    /// * `tt_move` - transposition-table move ordered first, if any
+    /// * `tt_raw` - encoded transposition move or `NO_MOVE`
     /// * `ply` - distance from the root, selecting the killer slots
+    /// * `rows` - one-, two- and four-ply continuation history for this list
     /// * `threats` - the list's lesser-threat sets, traced on first use
     ///
     /// # Returns
@@ -310,50 +444,61 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         &self,
         position: &Position,
         mv: Move,
-        tt_move: Option<Move>,
+        tt_raw: u16,
         ply: usize,
         threats: &OnceCell<LesserThreats>,
+        rows: &[&[i16]; 3],
     ) -> (i32, CaptureExchange) {
-        if Some(mv) == tt_move {
-            return (1_000_000, CaptureExchange::Unscored);
+        if mv.raw() == tt_raw {
+            return (ORDER_TT, CaptureExchange::UNSCORED);
         }
         let moving = position
             .piece_at(mv.from())
             .expect("legal move has a moving piece");
-        if let Some(victim) = captured_piece_with_mover(position, mv, Some(moving)) {
+        // Only enemy occupancy and the en passant square can yield a
+        // capture. Castling onto a friendly rook is quiet in Chess960.
+        let targets = position.color_occupancy(position.side_to_move().opposite())
+            | position.en_passant_square().map_or(0, Square::bit);
+        let victim = if targets & mv.to().bit() != 0 {
+            captured_piece_with_mover(position, mv, Some(moving))
+        } else {
+            None
+        };
+        if let Some(victim) = victim {
             let exchange = CaptureExchange::classify_capture(position, mv, moving, victim);
-            let base = if exchange.loses_material() {
-                -20_000
-            } else {
-                100_000
-            };
-            let promotion = mv.promotion().map_or(0, material_value);
-            let capture_history =
-                i32::from(self.capture_history[capture_bucket(moving, mv, victim)]);
-            let material = material_value(victim.kind) * 16 - material_value(moving.kind);
-            return (base + material + promotion + capture_history, exchange);
+            return (
+                self.capture_order_score(mv, moving, victim.kind, exchange),
+                exchange,
+            );
         }
         if let Some(promotion) = mv.promotion() {
             return (
-                80_000 + material_value(promotion),
-                CaptureExchange::NonLosing,
+                ORDER_PROMOTION + material_value(promotion),
+                CaptureExchange::NON_CAPTURE,
             );
         }
-        let target = u16::try_from(piece_square_index(moving, mv)).unwrap_or(NO_CONTINUATION);
+        let target = moving.kind.index() * 64 + usize::from(mv.to().index());
         let quiet_score = self.history[history_index(mv)]
-            + self.continuation_score(ply, target)
-            + self.continuation_four_score(ply, target);
+            + i32::from(rows[0][target])
+            + i32::from(rows[1][target])
+            + i32::from(rows[2][target]);
         if ply < MAX_SEARCH_PLY {
             if self.killers[ply][0] == mv.raw() {
-                return (70_000 + quiet_score, CaptureExchange::NonLosing);
+                return (
+                    ORDER_PRIMARY_KILLER + quiet_score,
+                    CaptureExchange::NON_CAPTURE,
+                );
             }
             if self.killers[ply][1] == mv.raw() {
-                return (69_000 + quiet_score, CaptureExchange::NonLosing);
+                return (
+                    ORDER_SECONDARY_KILLER + quiet_score,
+                    CaptureExchange::NON_CAPTURE,
+                );
             }
         }
         (
             quiet_score + lesser_threat_order_term(threats, position, mv, moving),
-            CaptureExchange::NonLosing,
+            CaptureExchange::NON_CAPTURE,
         )
     }
 
@@ -379,19 +524,17 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     /// * `mv` - quiet move whose source-destination cell is rewarded
     /// * `depth` - remaining depth scaling the depth-squared bonus
     pub(super) fn update_history(&mut self, mv: Move, depth: i32) {
-        let bonus = depth.saturating_mul(depth).clamp(1, 2_048);
+        let bonus = depth.saturating_mul(depth).clamp(1, MAX_CUTOFF_BONUS);
         let index = history_index(mv);
         let slot = &mut self.history[index];
         *slot = (*slot + bonus - *slot * bonus / HISTORY_MAX).clamp(-HISTORY_MAX, HISTORY_MAX);
     }
 
-    /// Used for rewarding a quiet move whose depth-qualified TT score proves
-    /// a beta cutoff.
+    /// Apply a depth-qualified TT cutoff to the predecessor and quiet histories.
     ///
     /// A table cutoff bypasses the ordinary move loop, so without this hook its
     /// best move cannot teach butterfly or continuation ordering. Captures,
-    /// promotions, and entries whose source square has no piece remain outside
-    /// quiet history.
+    /// promotions and missing or opposing movers remain outside quiet history.
     ///
     /// # Arguments
     ///
@@ -399,20 +542,26 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     /// * `mv` - stored transposition move that proved the cutoff
     /// * `depth` - remaining depth scaling the history bonus
     /// * `ply` - distance from the root, selecting continuation contexts
-    pub(super) fn reward_quiet_tt_cutoff(
+    pub(super) fn update_tt_cutoff_history(
         &mut self,
         position: &Position,
         mv: Move,
         depth: i32,
         ply: usize,
     ) {
+        // A table supplied by the caller can name an opposing piece.
+        // Its destination must not alias a real continuation column.
+        let Some(moving) = position.piece_at(mv.from()) else {
+            return;
+        };
+        if moving.color != position.side_to_move() {
+            return;
+        }
+        self.penalize_first_quiet_predecessor(depth, ply);
         if position.is_capture(mv) || mv.promotion().is_some() {
             return;
         }
-        let target = continuation_target(position, mv);
-        if target == NO_CONTINUATION {
-            return;
-        }
+        let target = piece_square_target(moving, mv);
         self.update_history(mv, depth);
         self.update_continuation(ply, Some(target), &[target], depth);
     }
@@ -438,13 +587,14 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         {
             self.tt_predecessor_penalties = self.tt_predecessor_penalties.saturating_add(1);
         }
+        let column = continuation_column(target);
         if self.path_context[ply - 1] != NO_CONTINUATION {
-            let index = continuation_index(self.path_context[ply - 1], target);
-            self.continuation_one[index] = gravity_i16(self.continuation_one[index], malus);
+            let cell = &mut self.continuation_one.row_mut(self.path_context[ply - 1])[column];
+            *cell = gravity_i16(*cell, malus);
         }
         if ply >= 2 && self.path_context[ply - 2] != NO_CONTINUATION {
-            let index = continuation_index(self.path_context[ply - 2], target);
-            self.continuation_two[index] = gravity_i16(self.continuation_two[index], malus);
+            let cell = &mut self.continuation_two.row_mut(self.path_context[ply - 2])[column];
+            *cell = gravity_i16(*cell, malus);
         }
     }
 
@@ -466,7 +616,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         tried: &[usize],
         depth: i32,
     ) {
-        let bonus = depth.saturating_mul(depth).clamp(1, 2_048);
+        let bonus = depth.saturating_mul(depth).clamp(1, MAX_CUTOFF_BONUS);
         if let Some(index) = best {
             self.capture_history[index] = capture_gravity_i16(self.capture_history[index], bonus);
         }
@@ -508,39 +658,40 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         let mut score = 0;
         if self.path_context[ply] != NO_CONTINUATION {
             score += i32::from(
-                self.continuation_one[continuation_index(self.path_context[ply], target)],
+                self.continuation_one.cells()[continuation_index(self.path_context[ply], target)],
             );
         }
         if ply >= 1 && self.path_context[ply - 1] != NO_CONTINUATION {
             score += i32::from(
-                self.continuation_two[continuation_index(self.path_context[ply - 1], target)],
+                self.continuation_two.cells()
+                    [continuation_index(self.path_context[ply - 1], target)],
             );
         }
         score
     }
 
-    /// Used for the continuation evidence of the side to move's own move two
-    /// turns ago, which only quiet ordering reads.
-    ///
-    /// `path_context[ply]` is the move that reached this node, so four plies
-    /// back is `ply - 3`. Stockfish 19 and Reckless both add this table to
-    /// their quiet ordering and keep it out of the statistics that drive
-    /// reductions and pruning, which read the one- and two-ply tables only;
-    /// so does Janus.
-    ///
-    /// # Arguments
-    ///
-    /// * `ply` - distance from the root, selecting the prior context
-    /// * `target` - piece-square target of the candidate move
-    ///
-    /// # Returns
-    ///
-    /// The four-ply continuation score, or zero without a valid context.
-    pub(super) fn continuation_four_score(&self, ply: usize, target: u16) -> i32 {
-        if target == NO_CONTINUATION || ply < 3 || self.path_context[ply - 3] == NO_CONTINUATION {
-            return 0;
+    /// Select history rows for quiet ordering. The move reaching this
+    /// node is at `ply`, so the four-ply context is at `ply - 3`.
+    /// Missing predecessors and null moves supply a zero row. Reductions
+    /// still read only the one- and two-ply tables via `continuation_score`.
+    fn ordering_rows(&self, ply: usize) -> [&[i16]; 3] {
+        fn row(table: &[i16], context: u16) -> &[i16] {
+            if context == NO_CONTINUATION {
+                return &[0; CONTINUATION_TARGETS];
+            }
+            let start = continuation_index(context, 0);
+            &table[start..start + CONTINUATION_TARGETS]
         }
-        i32::from(self.continuation_four[continuation_index(self.path_context[ply - 3], target)])
+
+        let context = |back| {
+            ply.checked_sub(back)
+                .map_or(NO_CONTINUATION, |i| self.path_context[i])
+        };
+        [
+            row(self.continuation_one.cells(), context(0)),
+            row(self.continuation_two.cells(), context(1)),
+            row(self.continuation_four.cells(), context(3)),
+        ]
     }
 
     /// Used for rewarding the continuation causing a cutoff and penalizing
@@ -563,20 +714,95 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             return;
         };
         let bonus = depth.saturating_mul(depth).clamp(1, HISTORY_MAX);
-        for target in tried {
-            let delta = if *target == cutoff { bonus } else { -bonus };
-            if self.path_context[ply] != NO_CONTINUATION {
-                let index = continuation_index(self.path_context[ply], *target);
-                self.continuation_one[index] = gravity_i16(self.continuation_one[index], delta);
+        // A whole batch writes the same predecessor rows. Select and
+        // mark each once, then apply the original per-target updates.
+        let update = |row: &mut [i16]| {
+            for &target in tried {
+                let delta = if target == cutoff { bonus } else { -bonus };
+                let cell = &mut row[continuation_column(target)];
+                *cell = gravity_i16(*cell, delta);
             }
-            if ply >= 1 && self.path_context[ply - 1] != NO_CONTINUATION {
-                let index = continuation_index(self.path_context[ply - 1], *target);
-                self.continuation_two[index] = gravity_i16(self.continuation_two[index], delta);
-            }
-            if ply >= 3 && self.path_context[ply - 3] != NO_CONTINUATION {
-                let index = continuation_index(self.path_context[ply - 3], *target);
-                self.continuation_four[index] = gravity_i16(self.continuation_four[index], delta);
-            }
+        };
+        if self.path_context[ply] != NO_CONTINUATION {
+            update(self.continuation_one.row_mut(self.path_context[ply]));
+        }
+        if ply >= 1 && self.path_context[ply - 1] != NO_CONTINUATION {
+            update(self.continuation_two.row_mut(self.path_context[ply - 1]));
+        }
+        if ply >= 3 && self.path_context[ply - 3] != NO_CONTINUATION {
+            update(self.continuation_four.row_mut(self.path_context[ply - 3]));
         }
     }
+}
+
+/// Check score and generation order independently across the key boundaries.
+#[test]
+fn packed_order_keys_preserve_signed_scores_and_all_ties() {
+    assert_eq!(std::mem::size_of::<OrderedMove>(), 8);
+    let mut previous = None;
+    for score in [1_048_576, 1_000_000, 100_000, 1, 0, -1, -20_000, -1_048_575] {
+        for index in 0..2048 {
+            let key = order_key(score, index);
+            if let Some(last) = previous {
+                assert!(last < key, "score {score}, index {index}");
+            }
+            previous = Some(key);
+        }
+    }
+}
+
+/// A first-move cutoff must leave the tail unsorted. Consuming the full
+/// iterator must reproduce the original order, including tied moves.
+#[test]
+fn best_first_only_sorts_the_tail_on_demand() {
+    let moves = Position::start().legal_moves();
+    let mut row = Vec::new();
+    assert!(OrderedMove::best_first(&mut row).next().is_none());
+    for (index, score) in [0, -1, 1, 0, 100, 1].into_iter().enumerate() {
+        row.push(OrderedMove {
+            mv: moves[index],
+            exchange: CaptureExchange::UNSCORED,
+            key: order_key(score, index),
+        });
+    }
+    assert_eq!(
+        OrderedMove::best_first(&mut row)
+            .next()
+            .map(|entry| entry.mv),
+        Some(moves[4])
+    );
+    assert_eq!(row[1].mv, moves[1]);
+    let sorted: Vec<_> = OrderedMove::best_first(&mut row)
+        .map(|entry| entry.mv)
+        .collect();
+    assert_eq!(sorted, [4, 2, 5, 0, 3, 1].map(|index| moves[index]));
+    assert_eq!(OrderedMove::best_first(&mut row[..1]).count(), 1);
+}
+
+/// Generation slots can change after a swap or when only part of the row
+/// remains. Preserve tie order even when the winning slot is outside it.
+#[test]
+fn best_first_accepts_reordered_and_partial_rows() {
+    let moves = Position::start().legal_moves();
+    let mut row: Vec<_> = moves
+        .iter()
+        .enumerate()
+        .map(|(index, &mv)| OrderedMove {
+            mv,
+            exchange: CaptureExchange::UNSCORED,
+            key: order_key(
+                if index == 18 || index == 19 {
+                    1_000_000
+                } else {
+                    -20_000
+                },
+                index,
+            ),
+        })
+        .collect();
+    row.reverse();
+    let actual: Vec<_> = OrderedMove::best_first(&mut row[..4])
+        .map(|entry| entry.mv)
+        .collect();
+    assert_eq!(actual, [18, 19, 16, 17].map(|index| moves[index]));
 }

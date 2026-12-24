@@ -4,10 +4,12 @@ use super::*;
 use crate::perft::ActivePerft;
 use crate::protocol::GoOptions;
 use crate::protocol::PerftFormat;
+use crate::search::SearchTask;
+use crate::workers::TaskThread;
 use janus_core::Position;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
-use std::thread::{self, JoinHandle};
+use std::thread;
 
 /// A completed infinite MCTS search with a forced root-only arena withholds
 /// its unsearched move and capacity diagnostic until `stop`.
@@ -238,9 +240,9 @@ fn a_hit_behind_a_queued_ponder_releases_that_search() {
             }
             coordinator.active = Some(test_job(
                 true,
-                coordinator.state.position.clone(),
+                &mut coordinator.state,
                 Arc::new(AtomicBool::new(false)),
-                thread::spawn(|| {}),
+                || {},
             ));
             coordinator.next_search_id = 2;
             coordinator
@@ -532,8 +534,8 @@ fn stop_behind_bounded_search_releases_the_queued_search() {
 }
 
 /// Fetches the next worker completion while still dispatching progress events.
-fn next_search_completion(
-    coordinator: &mut Coordinator<Vec<u8>>,
+fn next_search_completion<W: Write>(
+    coordinator: &mut Coordinator<W>,
     receiver: &mpsc::Receiver<CoordinatorEvent>,
 ) -> CoordinatorEvent {
     loop {
@@ -546,12 +548,101 @@ fn next_search_completion(
     }
 }
 
+/// The first search has returned the pool, but the leader cannot take the
+/// next job until the client sees the move. A second queued go must still run.
+#[test]
+fn bestmove_reaches_the_client_before_the_leader_parks() {
+    struct Moves {
+        pending: Vec<u8>,
+        flushed: mpsc::Sender<String>,
+    }
+
+    impl Write for Moves {
+        fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+            self.pending.write(data)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            for line in std::str::from_utf8(&self.pending).unwrap().lines() {
+                if let Some(reply) = line.strip_prefix("bestmove ") {
+                    self.flushed.send(reply.to_owned()).unwrap();
+                }
+            }
+            self.pending.clear();
+            Ok(())
+        }
+    }
+
+    let (sender, receiver) = coordinator_channel();
+    let (flushed, moves) = mpsc::channel();
+    let (observed, results) = mpsc::channel();
+    let mut coordinator = Coordinator::new(
+        sender.clone(),
+        Moves {
+            pending: Vec::new(),
+            flushed,
+        },
+    );
+    coordinator.state.search_thread = Some(
+        TaskThread::spawn("janus-test-answer", move |task: SearchTask| {
+            task.run();
+            // Return on timeout too, so a failed ordering check can tear down.
+            observed
+                .send(moves.recv_timeout(Duration::from_secs(5)))
+                .unwrap();
+        })
+        .unwrap(),
+    );
+    for _ in 0..2 {
+        sender
+            .send(CoordinatorEvent::Command(Command::Go(GoOptions {
+                depth: Some(1),
+                ..GoOptions::default()
+            })))
+            .unwrap();
+    }
+    sender.send(CoordinatorEvent::InputClosed(None)).unwrap();
+    coordinator.run(receiver).unwrap();
+    let replies: Vec<_> = results.iter().collect();
+    assert_eq!(replies.len(), 2);
+    for reply in replies {
+        let line = reply.expect("leader waited for the coordinator to flush bestmove");
+        let best = line.split_whitespace().next().unwrap();
+        assert!(Position::start().parse_uci_move(best).is_ok(), "{line}");
+    }
+}
+
+/// A failed flush must prevent the next queued command from acquiring the pool.
+#[test]
+fn bestmove_flush_failure_precedes_queued_dispatch() {
+    let (sender, receiver) = coordinator_channel();
+    let mut coordinator = Coordinator::new(
+        sender,
+        FailingOutput {
+            armed: false,
+            fail_on_flush: true,
+        },
+    );
+    for _ in 0..2 {
+        coordinator
+            .handle(CoordinatorEvent::Command(Command::Go(GoOptions {
+                depth: Some(1),
+                ..GoOptions::default()
+            })))
+            .unwrap();
+    }
+    let event = next_search_completion(&mut coordinator, &receiver);
+    coordinator.output.armed = true;
+    let result = coordinator.handle(event);
+    assert!(matches!(result, Err(ref e) if e.to_string() == "flush refused"));
+    assert!(coordinator.active.is_none());
+    assert_eq!(coordinator.pending.commands().len(), 1);
+}
+
 /// A queued ponder's live clock starts at the later of its first hit and
 /// the bounded predecessor's natural completion. A duplicate cannot restart it.
 #[test]
 fn ponderhit_behind_bounded_search_uses_the_admitted_clock_floor() {
-    use crate::workers::{ParkedWorker, WorkerTask};
-
     // With a 60s budget, either recent instant permits depth two. When both
     // are old, only the guaranteed first iteration completes.
     for (hit_age, completion_age, depth) in [(180, 5, 2), (5, 180, 2), (180, 120, 1)] {
@@ -560,12 +651,12 @@ fn ponderhit_behind_bounded_search_uses_the_admitted_clock_floor() {
         let (release, released) = mpsc::channel();
         let mut first_job = true;
         coordinator.state.search_thread = Some(
-            ParkedWorker::spawn("janus-test-queued-ponder", move |task: WorkerTask| {
+            TaskThread::spawn("janus-test-queued-ponder", move |task: SearchTask| {
                 if !std::mem::take(&mut first_job) {
                     // Let the coordinator activate the clock before the worker probes it.
                     released.recv_timeout(Duration::from_secs(30)).unwrap();
                 }
-                task();
+                task.run();
             })
             .unwrap(),
         );
@@ -632,9 +723,9 @@ fn queued_hits_target_only_the_latest_job() {
         let mut coordinator = Coordinator::new(sender, Vec::new());
         let mut active = test_job(
             false,
-            coordinator.state.position.clone(),
+            &mut coordinator.state,
             Arc::new(AtomicBool::new(false)),
-            thread::spawn(|| {}),
+            || {},
         );
         active.search_mut().unwrap().ponder = Some(crate::limits::PonderState {
             deadline: None,
@@ -664,7 +755,6 @@ fn queued_hits_target_only_the_latest_job() {
             panic!("active search retained")
         };
         assert!(active.ponder.is_some());
-        active.test_handle.unwrap().join().unwrap();
     }
 }
 
@@ -752,38 +842,38 @@ impl Write for FailingOutput {
 /// search.
 fn test_job(
     perft: bool,
-    root: Position,
+    state: &mut EngineState,
     stop: Arc<AtomicBool>,
-    handle: JoinHandle<()>,
+    task: impl FnOnce() + Send + 'static,
 ) -> ActiveJob {
     if perft {
         ActiveJob::Perft(Box::new(ActivePerft {
             id: 1,
-            root,
+            root: state.position.clone(),
             depth: 10,
             format: PerftFormat::Detail,
             uci_chess960: false,
             stop,
-            handle,
+            handle: thread::spawn(task),
         }))
     } else {
-        ActiveJob::Search(Box::new(ActiveSearch {
-            id: 1,
-            mode: SearchMode::AlphaBeta,
-            root,
-            stop,
-            test_handle: Some(handle),
-            show_wdl: false,
-            score_scale: crate::win_rate::ScoreScale::Raw,
-            #[cfg(feature = "mcts")]
-            multi_pv: 1,
-            uci_chess960: false,
-            defer_until_stop: true,
-            mate_only: false,
-            release_requested: false,
-            ponder: None,
-            completion: None,
-        }))
+        // Use the real admission and mailbox but let the test control
+        // the worker body and the cancellation flag it observes.
+        let mut task = Some(task);
+        state.search_thread = Some(
+            TaskThread::spawn("janus-test-controlled", move |_: SearchTask| {
+                task.take().unwrap()();
+            })
+            .unwrap(),
+        );
+        let (sender, _receiver) = coordinator_channel();
+        let options = GoOptions {
+            infinite: true,
+            ..GoOptions::default()
+        };
+        let mut active = crate::search::start_search(state, &options, None, sender, 1).unwrap();
+        active.stop = stop;
+        ActiveJob::Search(Box::new(active))
     }
 }
 
@@ -794,16 +884,16 @@ fn test_job(
 fn helper_spawn_diagnostics_cannot_create_protocol_records() {
     let mut state = EngineState::new();
     state.ensure_alpha_beta(&mut Vec::new()).unwrap();
-    let ActiveJob::Search(active) = test_job(
-        false,
-        state.position.clone(),
-        Arc::new(AtomicBool::new(false)),
-        thread::spawn(|| {}),
-    ) else {
+    // The test supplies the terminal event, so reserve the real pool
+    // for that event before the controlled job takes ownership.
+    let workers = std::mem::take(&mut state.alpha_beta);
+    let ActiveJob::Search(active) =
+        test_job(false, &mut state, Arc::new(AtomicBool::new(false)), || {})
+    else {
         unreachable!();
     };
     let finished = FinishedSearch::AlphaBeta {
-        workers: std::mem::take(&mut state.alpha_beta),
+        workers,
         helpers: crate::parallel::HelperThreads::default(),
         result: Ok(Vec::new()),
         helper_spawn_failure: Some(crate::parallel::HelperSpawnFailure {
@@ -817,7 +907,7 @@ fn helper_spawn_diagnostics_cannot_create_protocol_records() {
         helper_workspace_refusals: 0,
     };
     let mut output = Vec::new();
-    finish_search(&mut state, *active, finished, &mut output).unwrap();
+    finish_search(&mut state, &active, finished, &mut output).unwrap();
     let text = String::from_utf8(output).unwrap();
     let lines: Vec<_> = text.lines().collect();
     assert_eq!(lines.len(), 2, "{text}");
@@ -833,19 +923,18 @@ fn helper_spawn_diagnostics_cannot_create_protocol_records() {
 #[test]
 fn parked_leader_accepts_another_search_after_a_panicked_job() {
     use crate::search::run_search_job;
-    use crate::workers::{ParkedWorker, WorkerTask};
 
     let (sender, receiver) = coordinator_channel();
     let mut coordinator = Coordinator::new(sender.clone(), Vec::new());
     let mut first = true;
     coordinator.state.search_thread = Some(
-        ParkedWorker::spawn("janus-test-recovery", move |task: WorkerTask| {
+        TaskThread::spawn("janus-test-recovery", move |task: SearchTask| {
             if std::mem::take(&mut first) {
                 // Drop the real job with its lent searchers, then exercise
                 // the production unwind and terminal-event path.
                 drop(task);
                 run_search_job(
-                    &std::sync::Mutex::new(Some(())),
+                    (),
                     &sender,
                     1,
                     SearchMode::AlphaBeta,
@@ -853,7 +942,7 @@ fn parked_leader_accepts_another_search_after_a_panicked_job() {
                     |(), ()| unreachable!("the panicked search cannot finish"),
                 );
             } else {
-                task();
+                task.run();
             }
         })
         .unwrap(),
@@ -896,9 +985,9 @@ fn fatal_input_errors_bypass_the_clean_end_of_input_policy() {
         let mut coordinator = Coordinator::new(sender, Vec::new());
         coordinator.active = Some(test_job(
             perft,
-            coordinator.state.position.clone(),
+            &mut coordinator.state,
             Arc::new(AtomicBool::new(false)),
-            thread::spawn(|| {}),
+            || {},
         ));
         let outcome = coordinator.handle(CoordinatorEvent::InputClosed(Some(io::Error::new(
             io::ErrorKind::ConnectionReset,
@@ -906,12 +995,11 @@ fn fatal_input_errors_bypass_the_clean_end_of_input_policy() {
         ))));
         // Reclaim the controlled handle even if the regression assertion
         // fails. The loop owns cancellation after dispatch returns an error.
-        let handle = match coordinator.active.take().unwrap() {
-            ActiveJob::Search(search) => search.test_handle.unwrap(),
-            ActiveJob::Perft(perft) => perft.handle,
-            ActiveJob::Bench(bench) => bench.handle,
-        };
-        handle.join().unwrap();
+        match coordinator.active.take().unwrap() {
+            ActiveJob::Search(_) => drop(coordinator.state.search_thread.take()),
+            ActiveJob::Perft(perft) => perft.handle.join().unwrap(),
+            ActiveJob::Bench(bench) => bench.handle.join().unwrap(),
+        }
         let error = outcome.expect_err("a fatal read must not wait for normal completion");
         assert_eq!(error.kind(), io::ErrorKind::ConnectionReset);
         assert_eq!(error.to_string(), "input transport failed");
@@ -973,7 +1061,7 @@ fn fatal_errors_cancel_and_join_active_jobs_with_a_full_event_queue() {
 }
 
 /// Delivers the fault first, then fills every remaining slot so the worker blocks.
-fn fill_event_queue(sender: &Sender<CoordinatorEvent>, event: Option<CoordinatorEvent>) {
+fn fill_event_queue(sender: &SyncSender<CoordinatorEvent>, event: Option<CoordinatorEvent>) {
     let queued = event.is_some();
     if let Some(event) = event {
         sender.try_send(event).unwrap();
@@ -1035,7 +1123,7 @@ fn check_fatal_teardown(perft: bool, fail_on_flush: bool, event: Option<Coordina
     let (ready, started) = mpsc::channel();
     let (disconnected, disconnected_worker) = mpsc::channel();
     let (release, released) = mpsc::channel();
-    let handle = thread::spawn(move || {
+    let task = move || {
         assert!(matches!(
             sender.try_send(CoordinatorEvent::Command(Command::IsReady)),
             Err(mpsc::TrySendError::Full(_))
@@ -1052,14 +1140,14 @@ fn check_fatal_teardown(perft: bool, fail_on_flush: bool, event: Option<Coordina
             .unwrap();
         released.recv_timeout(Duration::from_secs(30)).unwrap();
         worker_completed.store(true, Ordering::Relaxed);
-    });
-    started.recv_timeout(Duration::from_secs(30)).unwrap();
+    };
     coordinator.active = Some(test_job(
         perft,
-        coordinator.state.position.clone(),
+        &mut coordinator.state,
         Arc::clone(&stop),
-        handle,
+        task,
     ));
+    started.recv_timeout(Duration::from_secs(30)).unwrap();
     let (returned, result) = mpsc::channel();
     let runner = thread::spawn(move || {
         let outcome = coordinator.run(receiver);
@@ -1112,12 +1200,7 @@ fn bounded_search_defers_state_changes_but_answers_readiness() {
     let (sender, _receiver) = coordinator_channel();
     let mut coordinator = Coordinator::new(sender, Vec::new());
     let stop = Arc::new(AtomicBool::new(false));
-    let mut job = test_job(
-        false,
-        Position::start(),
-        Arc::clone(&stop),
-        thread::spawn(|| {}),
-    );
+    let mut job = test_job(false, &mut coordinator.state, Arc::clone(&stop), || {});
     job.search_mut().unwrap().defer_until_stop = false;
     coordinator.active = Some(job);
     for command in [
@@ -1148,10 +1231,7 @@ fn bounded_search_defers_state_changes_but_answers_readiness() {
         .unwrap();
     assert!(stop.load(Ordering::Relaxed));
     assert_eq!(coordinator.pending.commands().len(), 5);
-    let ActiveJob::Search(job) = coordinator.active.take().unwrap() else {
-        unreachable!()
-    };
-    job.test_handle.unwrap().join().unwrap();
+    assert!(matches!(coordinator.active, Some(ActiveJob::Search(_))));
 }
 
 /// At zero credit controls pass, including the final quit or EOF. An ordered

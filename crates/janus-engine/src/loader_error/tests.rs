@@ -3,11 +3,11 @@
 
 use super::{check_buffer_len, read_model_contents, read_model_file, ModelFileError};
 #[cfg(feature = "cnn")]
-use crate::{CnnError, CnnErrorKind};
-use crate::{
-    NnueError, NnueErrorKind, Sf19NnueError, Sf19NnueErrorKind, UpstreamNnueError,
-    UpstreamNnueErrorKind,
-};
+use crate::cnn::{CnnError, CnnErrorKind};
+use crate::nnue::{NnueError, NnueErrorKind};
+use crate::sf19_nnue::{Sf19NnueError, Sf19NnueErrorKind};
+use crate::upstream_nnue::{UpstreamNnueError, UpstreamNnueErrorKind};
+use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -59,12 +59,13 @@ fn growing_model_reads_stop_at_the_metadata_sentinel() {
     for declared in [0, 16] {
         let mut source = io::Cursor::new(vec![7; 4096]);
         let result = read_model_contents(&mut source, declared, 8192, "TEST");
-        let Err(ModelFileError::ResourceLimit(message)) = result else {
+        let Err(ModelFileError::Io(error)) = result else {
             panic!("growth after metadata admission must fail");
         };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(source.position(), declared + 1);
         assert_eq!(
-            message,
+            error.to_string(),
             format!(
                 "TEST file changed length while reading: expected {declared} bytes, read {}",
                 declared + 1
@@ -85,11 +86,12 @@ fn metadata_sized_model_reads_check_eof_and_capacity() {
         );
     }
     let result = read_model_contents(&[7; 15][..], 16, 8192, "TEST");
-    let Err(ModelFileError::ResourceLimit(message)) = result else {
+    let Err(ModelFileError::Io(error)) = result else {
         panic!("truncation after metadata admission must fail");
     };
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
     assert_eq!(
-        message,
+        error.to_string(),
         "TEST file changed length while reading: expected 16 bytes, read 15"
     );
 
@@ -200,7 +202,7 @@ fn every_loader_refuses_an_oversized_sparse_file_before_reading() {
             "bt4",
             crate::bt4::MAX_MODEL_BYTES,
             |path| {
-                crate::Bt4Model::open(path)
+                crate::bt4::Bt4Model::open(path)
                     .map(drop)
                     .map_err(|e| e.to_string())
             },
@@ -227,6 +229,42 @@ fn the_buffer_cap_accepts_the_limit_and_refuses_one_more() {
         panic!("an oversized buffer must be a resource-limit refusal");
     };
     assert_eq!(message, "TEST buffer is 17 bytes; limit is 16");
+}
+
+/// Check the actual file entry points, including the two readers that
+/// share an error type and the optional policy networks.
+#[test]
+fn every_loader_keeps_the_io_error_as_its_source() {
+    let path = std::env::temp_dir().join(format!("janus-absent-{}", std::process::id()));
+    assert!(!path.try_exists().unwrap());
+    let check = |error: &dyn Error| {
+        let cause = error.source().unwrap().downcast_ref::<io::Error>().unwrap();
+        assert_eq!(cause.kind(), io::ErrorKind::NotFound);
+    };
+    check(&crate::CompactNnue::load(&path).err().unwrap());
+    check(&crate::UpstreamNnue::load(&path).err().unwrap());
+    check(&crate::SmallNnue::load(&path).err().unwrap());
+    check(&crate::Sf19Nnue::load(&path).err().unwrap());
+    #[cfg(feature = "cnn")]
+    check(&crate::CnnModel::load(&path).err().unwrap());
+    #[cfg(feature = "bt4")]
+    check(&crate::bt4::Bt4Model::open(&path).err().unwrap());
+}
+
+/// Reusing an upstream reader must preserve the I/O cause and context.
+#[test]
+fn sf19_keeps_the_source_of_an_upstream_read_error() {
+    let upstream = UpstreamNnueError::from(io::Error::from(io::ErrorKind::PermissionDenied));
+    let message = upstream.message().to_owned();
+    let converted = Sf19NnueError::from(upstream);
+    assert_eq!(converted.kind(), Sf19NnueErrorKind::Io);
+    assert_eq!(converted.message(), message);
+    let cause = converted
+        .source()
+        .unwrap()
+        .downcast_ref::<io::Error>()
+        .unwrap();
+    assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
 }
 
 /// Used for pinning the text and category each loader reports for a raw

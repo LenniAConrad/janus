@@ -13,9 +13,9 @@
 // Production code in this file has no panicking unwrap or expect; tests keep theirs.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-#[cfg(any(test, janus_research_tools))]
-use super::geometry::bit_count;
-use super::geometry::{king_distance, passed_file_masks, pawn_attack_mask, square_offset};
+use super::geometry::{
+    bit_count, king_distance, passed_file_masks, pawn_attack_mask, square_offset,
+};
 use super::trace::Trace;
 use super::weights::{slot, Weights};
 use super::{
@@ -230,7 +230,7 @@ impl PassedPawnContext {
 /// # Arguments
 ///
 /// * `position` - position whose pawns are scored
-/// * `file_pawns` - per-file pawn counts indexed by [`Color::index`]
+/// * `pawn_files` - occupied pawn files indexed by [`Color::index`]
 ///
 /// # Returns
 ///
@@ -241,11 +241,11 @@ pub(super) fn pawn_structure<
     const CANDIDATE_PASSED_CURVE: bool,
 >(
     position: &Position,
-    file_pawns: [[u8; 8]; 2],
+    pawn_files: [u8; 2],
 ) -> i32 {
     score_pawns::<CANDIDATE_DOUBLED_PAWNS, CANDIDATE_PASSED_CURVE, _, _>(
         position,
-        file_pawns,
+        pawn_files,
         &Release,
         &mut NoTrace,
         |_color, _square, _relative_rank, _realized_bonus, _blocked| {},
@@ -260,7 +260,7 @@ pub(super) fn pawn_structure<
 /// # Arguments
 ///
 /// * `position` - position whose pawns are scored
-/// * `file_pawns` - per-file pawn counts indexed by [`Color::index`]
+/// * `pawn_files` - occupied pawn files indexed by [`Color::index`]
 /// * `observer` - receives color, square, human-relative rank, realized
 ///   released bonus, and immediate-blocker state for every true passer
 ///
@@ -274,7 +274,7 @@ pub(super) fn score_pawns<
     T: Trace,
 >(
     position: &Position,
-    file_pawns: [[u8; 8]; 2],
+    pawn_files: [u8; 2],
     weights: &W,
     trace: &mut T,
     mut observer: impl FnMut(Color, Square, i32, i32, bool),
@@ -292,25 +292,12 @@ pub(super) fn score_pawns<
         } else {
             *weights.doubled_pawn_penalty()
         };
-        for file in 0..8 {
-            let count = file_pawns[color.index()][file];
-            if count > 1 {
-                let extra = i32::from(count - 1);
-                trace.flat(slot::DOUBLED_PAWN_PENALTY, f64::from(-sign * extra));
-                score -= sign * doubled_penalty * extra;
-            }
-            if count > 0 {
-                let left_empty = file == 0 || file_pawns[color.index()][file - 1] == 0;
-                let right_empty = file == 7 || file_pawns[color.index()][file + 1] == 0;
-                if left_empty && right_empty {
-                    trace.flat(
-                        slot::ISOLATED_PAWN_PENALTY,
-                        f64::from(-sign * i32::from(count)),
-                    );
-                    score -= sign * *weights.isolated_pawn_penalty() * i32::from(count);
-                }
-            }
-        }
+        let pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
+        let (extra, isolated) = pawn_defects(pawns, pawn_files[color.index()]);
+        trace.flat(slot::DOUBLED_PAWN_PENALTY, f64::from(-sign * extra));
+        trace.flat(slot::ISOLATED_PAWN_PENALTY, f64::from(-sign * isolated));
+        score -= sign * doubled_penalty * extra;
+        score -= sign * *weights.isolated_pawn_penalty() * isolated;
 
         let passers = passed_pawns(position, color);
         for square in Square::in_bitboard(passers) {
@@ -503,29 +490,37 @@ fn passed_pawn_realization<T: Trace>(
     score
 }
 
-#[cfg(any(test, janus_research_tools))]
-/// Used for deriving file counts for standalone pawn-feature extraction.
-///
-/// The normal breakdown obtains these counts during its all-piece scan. The
-/// research extractor has no such accumulator, so this bounded pawn-only pass
-/// recreates exactly the input required by [`score_pawns`].
+/// Used for collapsing a pawn bitboard into an eight-bit occupied-file mask.
 ///
 /// # Arguments
 ///
-/// * `position` - position whose pawns are counted
+/// * `pawns` - union of both colors' pawn bitboards
 ///
 /// # Returns
 ///
-/// Per-color, per-file pawn counts.
-pub(super) fn pawn_file_counts(position: &Position) -> [[u8; 8]; 2] {
-    let mut counts = [[0_u8; 8]; 2];
-    for color in [Color::White, Color::Black] {
-        let pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
-        for square in Square::in_bitboard(pawns) {
-            counts[color.index()][usize::from(square.file())] += 1;
-        }
-    }
-    counts
+/// Bit `f` set exactly when file `f` contains at least one pawn.
+pub(super) fn occupied_pawn_files(pawns: u64) -> u8 {
+    let mut files = pawns | (pawns >> 32);
+    files |= files >> 16;
+    files |= files >> 8;
+    u8::try_from(files & 0xff).unwrap_or(u8::MAX)
+}
+
+/// One bit per file occupied by a pawn of each color.
+pub(super) fn pawn_file_masks(position: &Position) -> [u8; 2] {
+    [Color::White, Color::Black].map(|color| {
+        occupied_pawn_files(position.piece_bitboard(Piece::new(color, PieceKind::Pawn)))
+    })
+}
+
+/// Each occupied file accounts for one pawn before the doubled penalty.
+/// Shift within one byte so the a- and h-files cannot wrap into a neighbour.
+/// Repeating the byte across all ranks counts every pawn on an isolated file.
+pub(super) fn pawn_defects(pawns: u64, files: u8) -> (i32, i32) {
+    let extra = bit_count(pawns) - bit_count(u64::from(files));
+    let neighbours = (files << 1) | (files >> 1);
+    let isolated = bit_count(pawns & !u64::from_ne_bytes([neighbours; 8]));
+    (extra, isolated)
 }
 
 #[cfg(any(test, janus_research_tools))]
@@ -545,8 +540,8 @@ pub(super) fn passed_pawn_features(
     attacks: &AttackMaps,
     phase: i32,
 ) -> PassedPawnFeatures {
-    let file_pawns = pawn_file_counts(position);
-    let (_, features) = pawn_structure_and_passed_features(position, file_pawns, attacks, phase);
+    let pawn_files = pawn_file_masks(position);
+    let (_, features) = pawn_structure_and_passed_features(position, pawn_files, attacks, phase);
     features
 }
 
@@ -570,14 +565,14 @@ pub(super) fn passed_pawn_curve_features(
     position: &Position,
     phase: i32,
 ) -> PassedPawnCurveFeatures {
-    let file_pawns = pawn_file_counts(position);
+    let pawn_files = pawn_file_masks(position);
     let mut features = PassedPawnCurveFeatures {
         phase,
         ..PassedPawnCurveFeatures::default()
     };
     let _ = score_pawns::<false, false, _, _>(
         position,
-        file_pawns,
+        pawn_files,
         &Release,
         &mut NoTrace,
         |color, _square, relative_rank, released_bonus, blocked| {
@@ -606,7 +601,7 @@ pub(super) fn passed_pawn_curve_features(
 /// # Arguments
 ///
 /// * `position` - position whose pawns are scored
-/// * `file_pawns` - per-color, per-file pawn counts
+/// * `pawn_files` - occupied pawn files for each color
 /// * `attacks` - complete rich attack maps for both armies
 /// * `phase` - release material phase in `0..=MAX_PHASE`
 ///
@@ -615,7 +610,7 @@ pub(super) fn passed_pawn_curve_features(
 /// Exact released pawn score and the named research feature vector.
 fn pawn_structure_and_passed_features(
     position: &Position,
-    file_pawns: [[u8; 8]; 2],
+    pawn_files: [u8; 2],
     attacks: &AttackMaps,
     phase: i32,
 ) -> (i32, PassedPawnFeatures) {
@@ -626,7 +621,7 @@ fn pawn_structure_and_passed_features(
     let mut context = None;
     let score = score_pawns::<false, false, _, _>(
         position,
-        file_pawns,
+        pawn_files,
         &Release,
         &mut NoTrace,
         |color, square, relative_rank, realized_bonus, blocked| {
@@ -657,7 +652,7 @@ fn pawn_structure_and_passed_features(
 /// # Arguments
 ///
 /// * `position` - position whose pawns are scored
-/// * `file_pawns` - per-color, per-file pawn counts
+/// * `pawn_files` - occupied pawn files for each color
 /// * `attacks` - already-built attack unions for front-square tests
 /// * `phase` - release material phase in `0..=MAX_PHASE`
 ///
@@ -666,7 +661,7 @@ fn pawn_structure_and_passed_features(
 /// Exact released pawn score and the five score-bearing candidate features.
 pub(super) fn pawn_structure_and_passed_candidate_features(
     position: &Position,
-    file_pawns: [[u8; 8]; 2],
+    pawn_files: [u8; 2],
     attacks: &AttackMaps,
     phase: i32,
 ) -> (i32, PassedPawnCandidateFeatures) {
@@ -676,7 +671,7 @@ pub(super) fn pawn_structure_and_passed_candidate_features(
     };
     let score = score_pawns::<false, false, _, _>(
         position,
-        file_pawns,
+        pawn_files,
         &Release,
         &mut NoTrace,
         |color, square, relative_rank, _realized_bonus, blocked| {
@@ -1110,13 +1105,23 @@ const fn build_passed_pawn_blocker_masks() -> [[u64; 64]; 2] {
     masks
 }
 
+/// Count the set bits in each rank independently. At each step the mask
+/// keeps the low half of every group, adding pairs, nibbles, then bytes.
+/// No carry or borrow crosses the boundary of a rank.
+fn rank_counts(mut bits: u64) -> [u8; 8] {
+    bits -= (bits >> 1) & 0x5555_5555_5555_5555;
+    bits = (bits & 0x3333_3333_3333_3333) + ((bits >> 2) & 0x3333_3333_3333_3333);
+    bits = (bits + (bits >> 4)) & 0x0f0f_0f0f_0f0f_0f0f;
+    bits.to_le_bytes()
+}
+
 /// Used for scoring pawns that are defended by, or abreast of, a friendly pawn.
 ///
 /// A pawn counts as connected when it stands on a square attacked by one of
 /// its own pawns (supported) or has a friendly pawn on an adjacent file of the
 /// same rank (phalanx). Both are derived with whole-bitboard algebra from the
-/// two pawn sets, so the term adds no piece traversal beyond the set bits it
-/// scores and no board query at all. The bonus is read from
+/// two pawn sets. Count connected pawns by relative rank and score the
+/// difference on each rank. The bonus is read from
 /// [`CONNECTED_PAWN_BONUS`] at the pawn's color-relative rank and tapered, so
 /// the term negates exactly under vertical color reflection.
 ///
@@ -1142,32 +1147,27 @@ pub(super) fn connected_pawn_term(position: &Position, phase: i32, scale_percent
         None
     };
 
-    let mut score = 0;
-    for color in [Color::White, Color::Black] {
-        let sign = color_sign(color);
+    let connected = |color| {
         let pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
-        let phalanx = pawns & (((pawns & !FILE_H) << 1) | ((pawns & !FILE_A) >> 1));
-        let supported = pawns & pawn_attack_mask(color, pawns);
-        let connected = phalanx | supported;
-        for square in Square::in_bitboard(connected) {
-            let relative_rank = if color == Color::White {
-                square.rank()
-            } else {
-                9 - square.rank()
-            };
-            let rank_index = usize::from(relative_rank.min(8));
-            let contribution = if let Some(row) = row {
-                row[rank_index]
-            } else {
-                let (middle, ending) = CONNECTED_PAWN_BONUS[rank_index];
-                tapered_score(
-                    middle * scale_percent / 100,
-                    ending * scale_percent / 100,
-                    phase,
-                )
-            };
-            score += sign * contribution;
-        }
+        let neighbours = ((pawns & !FILE_H) << 1) | ((pawns & !FILE_A) >> 1);
+        pawns & (neighbours | pawn_attack_mask(color, pawns))
+    };
+    // Low byte is rank eight. Reflect White so both arrays start at home.
+    let white = rank_counts(connected(Color::White).swap_bytes());
+    let black = rank_counts(connected(Color::Black));
+    let mut score = 0;
+    for rank in 1..=8 {
+        let bonus = if let Some(row) = row {
+            row[rank]
+        } else {
+            let (middle, ending) = CONNECTED_PAWN_BONUS[rank];
+            tapered_score(
+                middle * scale_percent / 100,
+                ending * scale_percent / 100,
+                phase,
+            )
+        };
+        score += (i32::from(white[rank - 1]) - i32::from(black[rank - 1])) * bonus;
     }
     score
 }
@@ -1230,4 +1230,14 @@ pub(super) fn backward_pawn_term(position: &Position, phase: i32, penalty: (i32,
         score -= sign * count * tapered_score(penalty.0, penalty.1, phase);
     }
     score
+}
+
+/// Every byte pattern, surrounded by other ranks with different populations.
+#[test]
+fn rank_counts_match_individual_byte_populations() {
+    for value in 0..=u8::MAX {
+        let ranks = [value, !value, 0, value, 255, value, !value, value];
+        let counts = rank_counts(u64::from_le_bytes(ranks));
+        assert_eq!(counts.map(u32::from), ranks.map(u8::count_ones));
+    }
 }

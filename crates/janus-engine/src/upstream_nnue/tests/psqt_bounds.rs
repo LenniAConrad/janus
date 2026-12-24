@@ -71,7 +71,7 @@ fn threat_psqt_limits_cancel_across_pairs_and_signed_deltas() {
         let expected: i64 = coefficients.into_iter().map(i64::from).sum();
         assert!(sums.iter().all(|&value| value == expected));
         for feature in [2, 1, 0] {
-            apply_i8_feature_delta(&mut accumulation, &mut sums, feature, -1, &weights, &psqt);
+            apply_feature_delta(&mut accumulation, &mut sums, feature, -1, &weights, &psqt);
         }
         assert_eq!(sums, [0; LAYER_STACKS]);
     }
@@ -100,10 +100,12 @@ fn prediction_score_saturates_after_component_addition() {
         (i32::MIN, -1, i32::MIN),
         (i32::MAX, i32::MIN, -1),
     ] {
-        assert_eq!(
-            UpstreamPrediction { psqt, positional }.centipawns(),
-            expected
-        );
+        let prediction = UpstreamPrediction { psqt, positional };
+        assert_eq!(prediction.internal_units(), expected);
+        // Check that the legacy score alias still saturates.
+        #[allow(deprecated)]
+        let legacy = prediction.centipawns();
+        assert_eq!(legacy, expected);
     }
 }
 

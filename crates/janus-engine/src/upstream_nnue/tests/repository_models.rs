@@ -88,6 +88,12 @@ fn fixture_nnue_repository_current_big_model_matches_java_golden() {
     for (fen, expected) in cases {
         let position = Position::from_fen(fen).unwrap();
         assert_eq!(network.predict(&position), expected, "{fen}");
+        let score = network.evaluate_internal_units(&position);
+        assert_eq!(score, expected.internal_units(), "{fen}");
+        // Check the legacy network API on the same golden positions.
+        #[allow(deprecated)]
+        let legacy = network.evaluate_centipawns(&position);
+        assert_eq!(score, legacy, "{fen}");
     }
 }
 
@@ -119,7 +125,7 @@ fn fixture_nnue_repository_incremental_state_matches_full_rebuild_on_special_mov
     let mut evaluator = evaluator_with_forced_incremental_state(&network, &position, 4);
     assert_eq!(
         evaluator.evaluate_at(&position, 0),
-        network.evaluate_centipawns(&position),
+        network.evaluate_internal_units(&position),
         "null-move root"
     );
     let before_null = {
@@ -134,7 +140,7 @@ fn fixture_nnue_repository_incremental_state_matches_full_rebuild_on_special_mov
     evaluator.null_move_played(1);
     assert_eq!(
         evaluator.evaluate_at(&position, 1),
-        network.evaluate_centipawns(&position),
+        network.evaluate_internal_units(&position),
         "null-move child"
     );
     let after_null = evaluator.search.first().unwrap();
@@ -193,7 +199,7 @@ fn fixture_nnue_repository_incremental_state_matches_a_search_shaped_walk() {
             .expect("search state must be admitted");
         assert_eq!(
             evaluator.evaluate_at(&position, 0),
-            network.evaluate_centipawns(&position),
+            network.evaluate_internal_units(&position),
             "root {fen}"
         );
         // One walk per root, revisiting shallow plies so that a deeper
@@ -212,7 +218,7 @@ fn fixture_nnue_repository_incremental_state_matches_a_search_shaped_walk() {
                 line.push((mv, undo));
                 assert_eq!(
                     evaluator.evaluate_at(&position, ply),
-                    network.evaluate_centipawns(&position),
+                    network.evaluate_internal_units(&position),
                     "{fen}: after {} at ply {ply}",
                     line.iter()
                         .map(|(mv, _)| mv.to_string())
@@ -226,7 +232,7 @@ fn fixture_nnue_repository_incremental_state_matches_a_search_shaped_walk() {
                     evaluator.null_move_played(ply + 1);
                     assert_eq!(
                         evaluator.evaluate_at(&position, ply + 1),
-                        network.evaluate_centipawns(&position),
+                        network.evaluate_internal_units(&position),
                         "{fen}: after a null move at ply {}",
                         ply + 1
                     );
@@ -239,7 +245,7 @@ fn fixture_nnue_repository_incremental_state_matches_a_search_shaped_walk() {
             }
             assert_eq!(
                 evaluator.evaluate_at(&position, 0),
-                network.evaluate_centipawns(&position),
+                network.evaluate_internal_units(&position),
                 "{fen}: back at the root"
             );
         }
@@ -287,6 +293,36 @@ fn fixture_nnue_repository_incremental_seeded_walks_are_thread_independent() {
     }
 }
 
+#[test]
+#[ignore = "loads the large repository Stockfish model; run explicitly in release mode"]
+fn fixture_nnue_repository_outside_search_bound_uses_full_prediction() {
+    let Some(path) = repository_model_or_skip() else {
+        return;
+    };
+    let network = Arc::new(UpstreamNnue::load(path).unwrap());
+    let mut evaluator = UpstreamNnueEvaluator::new(Arc::clone(&network));
+    let root = Position::start();
+    let mut child = root.clone();
+    let mv = child.parse_uci_move("e2e4").unwrap();
+    let undo = child.make_move(mv).unwrap();
+    evaluator.begin_search(&root, 2).unwrap();
+    assert!(evaluator.uses_incremental_search_state());
+    let expected = network.evaluate_internal_units(&child);
+    for ply in [2, usize::MAX] {
+        assert_eq!(evaluator.evaluate_at(&child, ply), expected);
+        evaluator.move_played(&child, mv, undo, ply);
+        evaluator.null_move_played(ply);
+    }
+    evaluator.null_move_played(0);
+    evaluator.move_played(&child, mv, undo, 0);
+    assert_eq!(
+        evaluator.evaluate_at(&root, 0),
+        network.evaluate_internal_units(&root)
+    );
+    evaluator.move_played(&child, mv, undo, 1);
+    assert_eq!(evaluator.evaluate_at(&child, 1), expected);
+}
+
 /// Used for verifying that a refused `begin_search` drops the previous
 /// root's incremental state.
 ///
@@ -304,8 +340,8 @@ fn fixture_nnue_repository_refused_begin_search_drops_the_previous_root_state() 
     let root_a = Position::from_fen(PROFILE_POSITIONS[1].1).unwrap();
     let root_b = Position::from_fen(PROFILE_POSITIONS[2].1).unwrap();
     assert_ne!(
-        network.evaluate_centipawns(&root_a),
-        network.evaluate_centipawns(&root_b),
+        network.evaluate_internal_units(&root_a),
+        network.evaluate_internal_units(&root_b),
         "the two roots must be distinguishable by score"
     );
     for refused in [0, usize::MAX / 2, usize::MAX] {
@@ -323,7 +359,7 @@ fn fixture_nnue_repository_refused_begin_search_drops_the_previous_root_state() 
         );
         assert_eq!(
             evaluator.evaluate_at(&root_b, 0),
-            network.evaluate_centipawns(&root_b),
+            network.evaluate_internal_units(&root_b),
             "max_plies {refused}"
         );
     }
@@ -352,13 +388,15 @@ fn fixture_nnue_repository_reuses_slots_after_inactive_roots() {
     let state = &evaluator.search[0];
     let half_ka = state.slots.as_ptr();
     let threats = state.threat_slots.as_ptr();
+    let links = state.links.as_ptr();
+    assert_eq!(state.links[1].unwrap().parent, 0);
     let refresh = state.refresh_cache.entries.as_ptr();
 
     evaluator.begin_search(&sparse, 16).unwrap();
     assert!(!evaluator.uses_incremental_search_state());
     assert_eq!(
         evaluator.evaluate_at(&sparse, 0),
-        network.evaluate_centipawns(&sparse)
+        network.evaluate_internal_units(&sparse)
     );
     assert_eq!(
         evaluator.begin_search(&root_b, 0),
@@ -371,12 +409,15 @@ fn fixture_nnue_repository_reuses_slots_after_inactive_roots() {
     let state = &evaluator.search[0];
     assert_eq!(state.slots.as_ptr(), half_ka);
     assert_eq!(state.threat_slots.as_ptr(), threats);
+    assert_eq!(state.links.as_ptr(), links);
+    assert_eq!(state.links.len(), 32);
+    assert!(state.links[0].is_none());
     assert_eq!(state.refresh_cache.entries.as_ptr(), refresh);
     assert_eq!(state.active, vec![0; 32]);
     assert!(state.threat_refresh.iter().all(|entry| !entry.valid));
     assert_eq!(
         evaluator.evaluate_at(&root_b, 0),
-        network.evaluate_centipawns(&root_b)
+        network.evaluate_internal_units(&root_b)
     );
 }
 
@@ -408,7 +449,7 @@ fn fixture_nnue_repository_refresh_cache_king_walks_match_full_rebuild_across_se
         }
         assert_eq!(
             evaluator.evaluate_at(&position, 0),
-            network.evaluate_centipawns(&position),
+            network.evaluate_internal_units(&position),
             "root {fen}"
         );
         for ply in 1..64 {
@@ -438,7 +479,7 @@ fn fixture_nnue_repository_refresh_cache_king_walks_match_full_rebuild_across_se
             evaluator.move_played(&position, mv, undo, ply);
             assert_eq!(
                 evaluator.evaluate_at(&position, ply),
-                network.evaluate_centipawns(&position),
+                network.evaluate_internal_units(&position),
                 "king walk {fen}, ply {ply}, move {mv}"
             );
         }
@@ -475,7 +516,7 @@ fn fixture_nnue_repository_threat_rebuild_cache_serves_sibling_king_crossings() 
         evaluator.begin_search(&position, 8).unwrap();
         assert_eq!(
             evaluator.evaluate_at(&position, 0),
-            network.evaluate_centipawns(&position),
+            network.evaluate_internal_units(&position),
             "root {fen}"
         );
         let mover = position.side_to_move();
@@ -500,7 +541,7 @@ fn fixture_nnue_repository_threat_rebuild_cache_serves_sibling_king_crossings() 
             evaluator.move_played(&position, mv, undo, 1);
             assert_eq!(
                 evaluator.evaluate_at(&position, 1),
-                network.evaluate_centipawns(&position),
+                network.evaluate_internal_units(&position),
                 "{fen}: {mv} by {mover:?}"
             );
             position.unmake_move(mv, undo);

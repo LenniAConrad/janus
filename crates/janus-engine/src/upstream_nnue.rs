@@ -41,40 +41,56 @@
 
 use janus_simd as simd;
 
+mod accumulation;
+mod contacts;
+mod evaluator;
 mod half_ka;
+mod hash;
 mod network;
 mod reader;
 #[cfg(test)]
 mod search_counters;
+mod search_state;
+mod threat_delta;
 mod threat_tables;
 mod threats;
 
+pub(crate) use accumulation::{add_psqt_row, sub_psqt_row};
+#[cfg(any(test, janus_research_tools))]
+use contacts::active_threats;
+pub use evaluator::UpstreamNnueEvaluator;
 #[cfg(any(test, janus_research_tools))]
 use half_ka::active_half_ka;
 #[cfg(test)]
 use half_ka::half_ka_row_support;
 pub(crate) use half_ka::{half_ka_feature, half_ka_index};
-use half_ka::{HalfKaRefreshCache, HalfKaSlot};
+pub(crate) use hash::dense_stack_hash;
+use hash::{current_big_arch_hash, current_big_feature_hash, current_big_network_hash};
 pub(crate) use network::{add_forward_material, clipped_relu, squared_clipped_relu, AffineLayer};
 use network::{Architecture, FeatureTransformer};
 #[cfg(any(test, janus_research_tools))]
 use network::{SparseAffineLayer, SparseTransformedFeatures};
 use reader::invalid;
-pub(crate) use reader::{reserve_exact, Cursor};
-use threat_tables::ThreatTables;
-#[cfg(any(test, janus_research_tools))]
-use threats::active_threats;
-use threats::{ActiveThreatInstances, StepDelta, ThreatRefreshEntry, ThreatSlot, ThreatStep};
+pub(crate) use reader::{reserve_exact, Cursor, NetworkFormat};
+#[cfg(test)]
+use search_state::move_step;
+use search_state::{try_initialized_vec, UpstreamNnueSearchState};
+pub(crate) use threat_tables::{threat_orientation, ThreatTables};
 
-use crate::evaluator::{validate_search_plies, Evaluator, SearchEvaluator, SearchStateError};
+#[cfg(test)]
+use crate::evaluator::SearchEvaluator;
+use crate::evaluator::SearchStateError;
 use crate::loader_error::{
     check_buffer_len, loader_error, read_model_file, read_model_file_with_digest,
 };
 #[cfg(test)]
 use janus_core::PieceKind;
-use janus_core::{Color, Move, Piece, Position, Square, Undo};
+use janus_core::{Color, Piece, Position, Square};
+#[cfg(test)]
+use janus_core::{Move, Undo};
 use std::fmt;
 use std::path::Path;
+#[cfg(test)]
 use std::sync::Arc;
 
 /// Used for matching the little-endian version field that opens every
@@ -239,15 +255,11 @@ const FC1_PADDED_INPUT_DIMENSIONS: usize = (L2 * 2).div_ceil(32) * 32;
 ///
 /// A portable build takes the logical width, because the scalar kernel is a
 /// flat loop with no tail to remove, so the extra lanes are pure added work.
-#[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
-const FC1_PROPAGATION_DIMENSIONS: usize = FC1_PADDED_INPUT_DIMENSIONS;
-/// Used for sizing the width FC1 is actually propagated over, chosen by the
-/// active backend.
-///
-/// See the vector arm for the contract. The portable build propagates the
-/// logical width.
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2")))]
-const FC1_PROPAGATION_DIMENSIONS: usize = L2 * 2;
+const FC1_PROPAGATION_DIMENSIONS: usize = if <simd::Active as simd::Backend>::PREFERS_PADDED_INPUT {
+    FC1_PADDED_INPUT_DIMENSIONS
+} else {
+    L2 * 2
+};
 /// Used for sizing the combined sparse input covered by the serialized
 /// PSQT table.
 ///
@@ -374,6 +386,20 @@ loader_error! {
     }
 }
 
+impl UpstreamNnueError {
+    /// Transfer the diagnostic and I/O cause to the SF19 reader without
+    /// copying an owned message or allocating for a static one.
+    pub(crate) fn into_parts(
+        self,
+    ) -> (
+        UpstreamNnueErrorKind,
+        std::borrow::Cow<'static, str>,
+        Option<std::io::Error>,
+    ) {
+        (self.kind, self.message, self.source)
+    }
+}
+
 /// Metadata for a loaded CURRENT/BIG model.
 ///
 /// Captures the fixed architecture dimensions together with the hash and
@@ -402,8 +428,8 @@ pub struct UpstreamNnueInfo {
 /// Decomposed CURRENT/BIG network output, from the side-to-move perspective.
 ///
 /// Both halves have been divided by the private `OUTPUT_SCALE`; components
-/// outside `i32` saturate. The historical [`UpstreamPrediction::centipawns`]
-/// API returns their saturating sum.
+/// outside `i32` saturate. [`UpstreamPrediction::internal_units`] returns
+/// their saturating sum.
 /// The values remain model-native units, without pawn normalization or
 /// Stockfish's later evaluation postprocessing.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -438,10 +464,16 @@ impl UpstreamPrediction {
     ///
     /// The saturating sum of the returned PSQT and positional components in
     /// model-native units. A saturated component cannot recover excess magnitude.
-    /// The method name is historical; it applies no additional normalization.
+    #[must_use]
+    pub const fn internal_units(self) -> i32 {
+        self.psqt.saturating_add(self.positional)
+    }
+
+    /// Historical alias for [`Self::internal_units`]. No pawn normalization is applied.
+    #[deprecated(note = "Use internal_units() for the unnormalized model score")]
     #[must_use]
     pub const fn centipawns(self) -> i32 {
-        self.psqt.saturating_add(self.positional)
+        self.internal_units()
     }
 }
 
@@ -466,173 +498,6 @@ pub struct UpstreamNnue {
     stacks: Vec<Architecture>,
     /// Used for the deterministically rebuilt feature-index lookup tables.
     threat_tables: ThreatTables,
-}
-
-/// Search-facing upstream NNUE evaluator with worker-local incremental state.
-///
-/// Large immutable model tensors are shared through [`Arc`]. Cloning this
-/// wrapper deliberately starts with no search state, so every Lazy-SMP worker
-/// receives independent accumulator slots when alpha-beta calls
-/// [`SearchEvaluator::begin_search`]. Position-only and MCTS evaluation still
-/// use the exact full-rebuild path.
-pub struct UpstreamNnueEvaluator {
-    /// Used for sharing the validated CURRENT/BIG model across workers.
-    network: Arc<UpstreamNnue>,
-    /// Fallibly admitted zero-or-one workspace kept across searches.
-    search: Vec<UpstreamNnueSearchState>,
-    /// Whether the retained workspace is aligned to the current root.
-    search_open: bool,
-}
-
-impl UpstreamNnueEvaluator {
-    /// Used for wrapping one loaded model for use by alpha-beta or MCTS
-    /// workers.
-    ///
-    /// # Arguments
-    ///
-    /// * `network` - shared validated model
-    ///
-    /// # Returns
-    ///
-    /// An evaluator with no open search state.
-    #[must_use]
-    pub const fn new(network: Arc<UpstreamNnue>) -> Self {
-        Self {
-            network,
-            search: Vec::new(),
-            search_open: false,
-        }
-    }
-
-    /// Used for retrieving the immutable shared model.
-    ///
-    /// # Returns
-    ///
-    /// A borrow of the wrapped [`UpstreamNnue`].
-    #[must_use]
-    pub fn network(&self) -> &UpstreamNnue {
-        &self.network
-    }
-}
-
-impl Clone for UpstreamNnueEvaluator {
-    /// Used for sharing model tensors while discarding another worker's
-    /// search path.
-    ///
-    /// # Returns
-    ///
-    /// A new evaluator over the same [`Arc`]-shared model with no open
-    /// search state.
-    fn clone(&self) -> Self {
-        Self::new(Arc::clone(&self.network))
-    }
-}
-
-impl fmt::Debug for UpstreamNnueEvaluator {
-    /// Used for printing model metadata and whether a search state is
-    /// currently open.
-    ///
-    /// # Arguments
-    ///
-    /// * `formatter` - destination formatter
-    ///
-    /// # Errors
-    ///
-    /// Propagates any failure reported by the formatter.
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("UpstreamNnueEvaluator")
-            .field("network", &self.network)
-            .field("search_open", &self.search_open)
-            .field("workspace_allocated", &!self.search.is_empty())
-            .finish()
-    }
-}
-
-/// Used for admitting one fully initialized bounded vector without invoking
-/// the process-aborting allocation path.
-///
-/// # Arguments
-///
-/// * `length` - exact number of elements required
-/// * `initializer` - constructor called once for each admitted element
-///
-/// # Returns
-///
-/// The completely initialized vector.
-///
-/// # Errors
-///
-/// Returns [`SearchStateError::ResourceExhausted`] for capacity overflow or an
-/// allocator refusal.
-fn try_initialized_vec<T, F>(length: usize, mut initializer: F) -> Result<Vec<T>, SearchStateError>
-where
-    F: FnMut() -> T,
-{
-    let mut values = Vec::new();
-    values
-        .try_reserve_exact(length)
-        .map_err(|_| SearchStateError::ResourceExhausted)?;
-    for _ in 0..length {
-        values.push(initializer());
-    }
-    Ok(values)
-}
-
-/// Resizes retained slot storage and reports allocation refusal to the caller.
-/// Only new slots need initialization. The caller resets the live path.
-fn try_resize_slots<T>(
-    slots: &mut Vec<T>,
-    length: usize,
-    initializer: impl FnMut() -> T,
-) -> Result<(), SearchStateError> {
-    slots
-        .try_reserve_exact(length.saturating_sub(slots.len()))
-        .map_err(|_| SearchStateError::ResourceExhausted)?;
-    slots.resize_with(length, initializer);
-    Ok(())
-}
-
-/// Worker-local lazy `HalfKA` and `FullThreats` state.
-///
-/// Logical ply `p` reads physical slot `active[p]`. Real moves write slot `p`
-/// with a dependency on `active[p - 1]`; null moves copy only that index.
-/// Each live real slot has `active[p] == p`. Returning to a parent needs no
-/// inverse accumulator update because its slot was never overwritten.
-/// Callers must keep the position and lifecycle hooks aligned: slots carry no
-/// position hash that could detect an omitted or mismatched move notification.
-struct UpstreamNnueSearchState {
-    /// Used for holding the dedicated `HalfKA` child storage indexed by physical ply.
-    slots: Vec<HalfKaSlot>,
-    /// Used for holding the dedicated lazy threat storage indexed by the same physical ply.
-    threat_slots: Vec<ThreatSlot>,
-    /// Used for the active physical slot per logical ply; null moves alias
-    /// their parent.
-    active: Vec<usize>,
-    /// Used for bias-seeded FC0 scratch rebuilt in transformed-lane order
-    /// per evaluation.
-    fc0: [i32; FC0_OUTPUT_DIMENSIONS],
-    /// Used for the canonical contact collection of a position whose
-    /// threat perspective is being rebuilt.
-    ///
-    /// One reusable collection per worker. Its fixed-capacity array is
-    /// allocated once per search rather than zero-filled per evaluation, and
-    /// only its initialized prefix is copied into a rebuild cache entry.
-    contacts: ActiveThreatInstances,
-    /// Used for the contact difference of the step a seed chain is replaying.
-    ///
-    /// One reusable buffer per worker, refilled for every replayed step.
-    step_delta: StepDelta,
-    /// Used for the per-search `HalfKA` refresh cache anchored per
-    /// perspective and king square.
-    refresh_cache: HalfKaRefreshCache,
-    /// Used for the per-search `FullThreats` rebuild cache, one entry per
-    /// perspective and king orientation at index `2 * perspective +
-    /// orientation`.
-    threat_refresh: Vec<ThreatRefreshEntry>,
-    /// Work counters for incremental-search assertions and profiles.
-    #[cfg(test)]
-    counters: search_counters::SearchCounters,
 }
 
 impl fmt::Debug for UpstreamNnue {
@@ -719,33 +584,9 @@ impl UpstreamNnue {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, UpstreamNnueError> {
         check_buffer_len(bytes.len(), MAX_UPSTREAM_MODEL_BYTES, "Stockfish NNUE")?;
         let mut cursor = Cursor::new(bytes);
-        let version = cursor.read_u32("version")?;
-        if version != UPSTREAM_VERSION {
-            return Err(UpstreamNnueError::invalid_format(format!(
-                "unsupported Stockfish NNUE version 0x{version:08x}"
-            )));
-        }
-        let network_hash = cursor.read_u32("network hash")?;
-        if network_hash != current_big_network_hash() {
-            return Err(UpstreamNnueError::new(
-                UpstreamNnueErrorKind::UnsupportedArchitecture,
-                format!(
-                    "unsupported Stockfish NNUE architecture hash 0x{network_hash:08x}; expected CURRENT/BIG 0x{:08x}",
-                    current_big_network_hash()
-                ),
-            ));
-        }
-        let description_len = cursor.read_length("description length", 1 << 20)?;
-        let description_bytes = cursor.read_slice(description_len, "description")?;
-        let description_text = std::str::from_utf8(description_bytes)
-            .map_err(|_| invalid("Stockfish NNUE description is not valid UTF-8"))?;
-        let mut description = String::new();
-        description
-            .try_reserve_exact(description_text.len())
-            .map_err(|_| {
-                UpstreamNnueError::resource_limit("could not reserve Stockfish NNUE description")
-            })?;
-        description.push_str(description_text);
+        let network_hash = current_big_network_hash();
+        let description =
+            cursor.read_preamble(NetworkFormat::CurrentBig, UPSTREAM_VERSION, network_hash)?;
 
         let feature_hash = cursor.read_u32("feature-transformer hash")?;
         if feature_hash != current_big_feature_hash() {
@@ -795,11 +636,7 @@ impl UpstreamNnue {
     /// `true` when the first four bytes decode to [`UPSTREAM_VERSION`].
     #[must_use]
     pub fn has_upstream_header(bytes: &[u8]) -> bool {
-        bytes
-            .get(..4)
-            .and_then(|prefix| prefix.try_into().ok())
-            .map(u32::from_le_bytes)
-            == Some(UPSTREAM_VERSION)
+        bytes.starts_with(&UPSTREAM_VERSION.to_le_bytes())
     }
 
     /// Used for retrieving immutable model metadata.
@@ -846,7 +683,7 @@ impl UpstreamNnue {
     #[must_use]
     pub fn predict(&self, position: &Position) -> UpstreamPrediction {
         let board = stockfish_board(position);
-        let piece_count = board.iter().filter(|&&piece| piece != 0).count();
+        let piece_count = board.pieces().filter(|&piece| piece != 0).count();
         let bucket = bucket(piece_count);
         let transformed = self
             .transformer
@@ -855,7 +692,7 @@ impl UpstreamNnue {
         UpstreamPrediction::from_raw(transformed.psqt, positional)
     }
 
-    /// Used for returning the side-to-move model-native score through the historical API.
+    /// Return the raw network score from the side to move.
     ///
     /// # Arguments
     ///
@@ -870,492 +707,55 @@ impl UpstreamNnue {
     ///
     /// Has the same position and numeric requirements as [`Self::predict`].
     #[must_use]
+    pub fn evaluate_internal_units(&self, position: &Position) -> i32 {
+        self.predict(position).internal_units()
+    }
+
+    /// Historical alias for [`Self::evaluate_internal_units`]. No pawn normalization is applied.
+    ///
+    /// # Panics
+    ///
+    /// Has the same position and numeric requirements as [`Self::predict`].
+    #[deprecated(note = "Use evaluate_internal_units() for the unnormalized model score")]
+    #[must_use]
     pub fn evaluate_centipawns(&self, position: &Position) -> i32 {
-        self.predict(position).centipawns()
-    }
-
-    /// Used for evaluating one position from an already-aligned incremental
-    /// search slot.
-    ///
-    /// Both feature families materialize the ply's sums on demand and
-    /// combine directly into bias-seeded FC0 scratch.
-    ///
-    /// # Arguments
-    ///
-    /// * `state` - worker-local incremental state
-    /// * `position` - position whose slot is aligned at `ply`
-    /// * `ply` - root-relative ply of `position`
-    ///
-    /// # Returns
-    ///
-    /// The decomposed side-to-move prediction in model-native units after each
-    /// half's [`OUTPUT_SCALE`] division, matching [`Self::predict`].
-    ///
-    /// # Panics
-    ///
-    /// Panics when `ply` exceeds the search bound announced to
-    /// [`UpstreamNnueSearchState::try_new`].
-    fn evaluate_incremental(
-        &self,
-        state: &mut UpstreamNnueSearchState,
-        position: &Position,
-        ply: usize,
-    ) -> UpstreamPrediction {
-        // Invariant: Alpha-beta ply stays within the announced search bound.
-        #[allow(clippy::expect_used)]
-        let slot_index = *state
-            .active
-            .get(ply)
-            .expect("alpha-beta ply stays within the announced search bound");
-        let board = stockfish_board(position);
-        // Stockfish numbering is Janus numbering with the rank index flipped,
-        // which for a square mask is exactly a byte reversal.
-        let occupied = position.occupancy().swap_bytes();
-        let king_squares =
-            [Color::White, Color::Black].map(|color| stockfish_square(position.king_square(color)));
-        debug_assert_eq!(king_squares[WHITE], find_king(&board, WHITE));
-        debug_assert_eq!(king_squares[BLACK], find_king(&board, BLACK));
-        self.materialize_half_ka_slot(state, &board, king_squares, slot_index);
-        self.materialize_threat_slot(state, &board, occupied, king_squares, slot_index);
-
-        let piece_count = position.occupancy().count_ones() as usize;
-        debug_assert_eq!(
-            piece_count,
-            board.iter().filter(|&&piece| piece != 0).count()
-        );
-        let bucket = bucket(piece_count);
-        let stm = position.side_to_move().index();
-        let opponent = stm ^ 1;
-        let slot = &state.slots[slot_index];
-        let threats = &state.threat_slots[slot_index];
-        let psqt = network::psqt_difference(&slot.psqt, &threats.psqt, stm, bucket);
-        let architecture = &self.stacks[bucket];
-        architecture.fc0.initialize_output(&mut state.fc0);
-        architecture.fc0.accumulate_combined_perspective(
-            &mut state.fc0,
-            0,
-            &slot.accumulation[stm],
-            &threats.accumulation[stm],
-        );
-        architecture.fc0.accumulate_combined_perspective(
-            &mut state.fc0,
-            HALF_TRANSFORMED_DIMENSIONS,
-            &slot.accumulation[opponent],
-            &threats.accumulation[opponent],
-        );
-        let positional = architecture.propagate_fc0(&state.fc0);
-        let prediction = UpstreamPrediction::from_raw(psqt, positional);
-        // Sample stable position keys without adding state to the release path.
-        #[cfg(debug_assertions)]
-        if position.key().trailing_zeros() >= 8 {
-            debug_assert_eq!(
-                prediction,
-                self.predict(position),
-                "incremental NNUE slot disagrees with the board at ply {ply}"
-            );
-        }
-        prediction
+        self.evaluate_internal_units(position)
     }
 }
 
-impl UpstreamNnueSearchState {
-    /// Used for fallibly allocating bounded per-ply slots and initializing the
-    /// root accumulator.
-    ///
-    /// # Arguments
-    ///
-    /// * `network` - model supplying the transformer parameters
-    /// * `root` - search root position
-    /// * `max_plies` - number of per-ply slots to allocate
-    ///
-    /// # Returns
-    ///
-    /// A state whose slot zero holds the root's refreshed `HalfKA` sums.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SearchStateError::ResourceExhausted`] when `max_plies` is
-    /// zero or `usize::MAX`, or when any complete backing vector cannot be
-    /// admitted.
-    fn try_new(
-        network: &UpstreamNnue,
-        root: &Position,
-        max_plies: usize,
-    ) -> Result<Self, SearchStateError> {
-        validate_search_plies(max_plies)?;
-        let mut state = Self {
-            slots: Vec::new(),
-            threat_slots: Vec::new(),
-            active: Vec::new(),
-            fc0: [0; FC0_OUTPUT_DIMENSIONS],
-            contacts: ActiveThreatInstances::new(),
-            step_delta: StepDelta::new(),
-            refresh_cache: HalfKaRefreshCache::try_new(&network.transformer.biases)?,
-            threat_refresh: try_initialized_vec(4, ThreatRefreshEntry::new)?,
-            #[cfg(test)]
-            counters: search_counters::SearchCounters::default(),
-        };
-        state.reset_root(network, root, max_plies)?;
-        Ok(state)
+/// Stockfish square order, with one byte per square. Zero is empty.
+/// Only widen a code when it becomes an index into a feature table.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct StockfishBoard {
+    /// White pieces use 1..=6 and black pieces use 9..=14.
+    codes: [u8; 64],
+}
+
+impl StockfishBoard {
+    /// A blank board for a new placement or an unused search slot.
+    pub(crate) const EMPTY: Self = Self { codes: [0; 64] };
+
+    /// Return the piece code at a Stockfish square.
+    #[inline]
+    pub(crate) fn piece(&self, square: usize) -> usize {
+        usize::from(self.codes[square])
     }
 
-    /// Starts a cold incremental path over retained storage. Until a real
-    /// move opens a child slot, every logical ply refers to the new root.
-    /// A real move replaces the child's dependency and marks its sums
-    /// pending before publishing the slot in `active`.
-    ///
-    /// A refused resize can leave partially resized scratch. The evaluator
-    /// keeps it closed until a later call completes the entire reset.
-    fn reset_root(
-        &mut self,
-        network: &UpstreamNnue,
-        root: &Position,
-        max_plies: usize,
-    ) -> Result<(), SearchStateError> {
-        try_resize_slots(&mut self.slots, max_plies, HalfKaSlot::new)?;
-        try_resize_slots(&mut self.threat_slots, max_plies, ThreatSlot::new)?;
-        try_resize_slots(&mut self.active, max_plies, || 0)?;
-        self.active.fill(0);
-        self.threat_slots[0].invalidate_from_root();
-        for entry in &mut self.threat_refresh {
-            entry.valid = false;
-        }
-        self.refresh_cache.reset(&network.transformer.biases);
-
-        let board = stockfish_board(root);
-        let mut root_changed_rows = 0;
-        for perspective in [WHITE, BLACK] {
-            root_changed_rows += network.transformer.refresh_half_ka_perspective_cached(
-                &mut self.slots[0],
-                &board,
-                perspective,
-                &mut self.refresh_cache,
-            );
-        }
-        self.slots[0].accurate = [true; 2];
-        #[cfg(test)]
-        {
-            self.counters = search_counters::SearchCounters::new(root_changed_rows);
-        }
-        #[cfg(not(test))]
-        let _ = root_changed_rows;
-        Ok(())
-    }
-
-    /// Used for constructing admitted incremental state in tests that
-    /// exercise accumulator semantics rather than allocation failure.
-    ///
-    /// # Arguments
-    ///
-    /// * `network` - model supplying the transformer parameters
-    /// * `root` - search root position
-    /// * `max_plies` - positive number of per-ply slots to allocate
-    ///
-    /// # Returns
-    ///
-    /// Fully admitted root-aligned state.
-    ///
-    /// # Panics
-    ///
-    /// Panics for a zero or `usize::MAX` bound, or if the test process cannot
-    /// admit the requested fixed state.
-    #[cfg(test)]
-    #[allow(clippy::unwrap_used, clippy::expect_used)]
-    fn new(network: &UpstreamNnue, root: &Position, max_plies: usize) -> Self {
-        Self::try_new(network, root, max_plies)
-            .expect("test upstream search-state allocation succeeds")
-    }
-
-    /// Opens a physical child slot with a shared move record for both feature
-    /// families. Reused slots contain stale sums until materialization.
-    fn move_played(&mut self, mv: Move, undo: Undo, ply: usize) {
-        assert!(ply > 0 && ply < self.slots.len());
-        #[cfg(test)]
-        self.counters.record_move();
-        self.threat_slots[ply].invalidate_from(self.active[ply - 1], threat_step(mv, undo));
-        self.slots[ply].accurate = [false; 2];
-        self.active[ply] = ply;
-    }
-
-    /// Used for making a null child share its parent's unchanged piece
-    /// accumulators.
-    ///
-    /// # Arguments
-    ///
-    /// * `ply` - root-relative ply of the null-move child
-    ///
-    /// # Panics
-    ///
-    /// Panics when `ply` is zero or beyond the announced search bound.
-    fn null_move_played(&mut self, ply: usize) {
-        assert!(ply > 0 && ply < self.active.len());
-        self.active[ply] = self.active[ply - 1];
-    }
-
-    /// Used for recording one batch of cached `HalfKA` refreshes in test
-    /// builds.
-    ///
-    /// Release builds keep the call so both configurations share one
-    /// control flow; the arguments are simply discarded.
-    ///
-    /// # Arguments
-    ///
-    /// * `refreshes` - number of cache-backed perspective refreshes
-    /// * `changed_rows` - number of feature rows added or subtracted
-    fn record_half_ka_refreshes(&mut self, refreshes: usize, changed_rows: usize) {
-        #[cfg(test)]
-        self.counters
-            .record_half_ka_refreshes(refreshes, changed_rows);
-        #[cfg(not(test))]
-        let _ = (self, refreshes, changed_rows);
+    /// Visit every square in feature order, including empty squares.
+    #[inline]
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = usize> + '_ {
+        self.codes.iter().copied().map(usize::from)
     }
 }
 
-impl Evaluator for UpstreamNnue {
-    /// Used for supplying the side-to-move scalar score to the general
-    /// evaluator API.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// The complete model-native score from
-    /// [`UpstreamNnue::evaluate_centipawns`].
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        self.evaluate_centipawns(position)
-    }
-}
-
-impl SearchEvaluator for UpstreamNnue {
-    /// Used for reporting that fixed weights and board features produce
-    /// stable clock-free scores; incremental scratch changes the
-    /// computation, not its value.
-    fn evaluation_cache_policy(&self) -> crate::evaluator::EvaluationCachePolicy {
-        crate::evaluator::EvaluationCachePolicy::PersistentPosition
-    }
-
-    /// Used for supplying the same deterministic score to the alpha-beta
-    /// evaluator API.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// The complete model-native score from
-    /// [`UpstreamNnue::evaluate_centipawns`].
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        self.evaluate_centipawns(position)
-    }
-}
-
-impl Evaluator for UpstreamNnueEvaluator {
-    /// Used for evaluating with the full-rebuild oracle outside
-    /// alpha-beta's lifecycle hooks.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// The complete side-to-move score in model-native units.
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        self.network.evaluate_centipawns(position)
-    }
-}
-
-impl SearchEvaluator for UpstreamNnueEvaluator {
-    /// Used for reporting that fixed weights and board features produce
-    /// stable clock-free scores; incremental scratch changes the
-    /// computation, not its value.
-    fn evaluation_cache_policy(&self) -> crate::evaluator::EvaluationCachePolicy {
-        crate::evaluator::EvaluationCachePolicy::PersistentPosition
-    }
-
-    /// Used for evaluating with the full-rebuild oracle when no
-    /// root-relative ply is available.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    ///
-    /// # Returns
-    ///
-    /// The complete side-to-move score in model-native units.
-    fn evaluate(&mut self, position: &Position) -> i32 {
-        self.network.evaluate_centipawns(position)
-    }
-
-    /// Used for opening independent worker-local `HalfKA` slots at the
-    /// current root.
-    ///
-    /// Roots below `MIN_INCREMENTAL_PIECES` pieces skip incremental state
-    /// and fall back to sparse full rebuilds.
-    ///
-    /// # Arguments
-    ///
-    /// * `root` - position searched from
-    /// * `max_plies` - number of slots; every later ply must be strictly smaller
-    ///
-    /// # Returns
-    ///
-    /// Success after either opening incremental state or selecting the
-    /// low-material full-rebuild path.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`SearchStateError::ResourceExhausted`] for a `max_plies` of
-    /// zero or `usize::MAX`, whatever the root's material, or when the
-    /// complete incremental state cannot be admitted. After an error, the
-    /// workspace stays closed and evaluation rebuilds from the board.
-    fn begin_search(&mut self, root: &Position, max_plies: usize) -> Result<(), SearchStateError> {
-        self.search_open = false;
-        validate_search_plies(max_plies)?;
-        if root.occupancy().count_ones() < MIN_INCREMENTAL_PIECES {
-            return Ok(());
-        }
-        if let Some(state) = self.search.first_mut() {
-            state.reset_root(&self.network, root, max_plies)?;
-        } else {
-            self.search
-                .try_reserve_exact(1)
-                .map_err(|_| SearchStateError::ResourceExhausted)?;
-            let state = UpstreamNnueSearchState::try_new(&self.network, root, max_plies)?;
-            self.search.push(state);
-        }
-        self.search_open = true;
-        Ok(())
-    }
-
-    /// Used for reporting whether this root selected per-ply `HalfKA`
-    /// accumulation.
-    ///
-    /// # Returns
-    ///
-    /// `true` when [`SearchEvaluator::begin_search`] opened incremental
-    /// state.
-    fn uses_incremental_search_state(&self) -> bool {
-        self.search_open
-    }
-
-    /// Records the move dependency and invalidates both feature families
-    /// for this child.
-    ///
-    /// # Arguments
-    ///
-    /// * `_child` - resulting position supplied by the shared evaluator interface
-    /// * `mv` - move that produced `child`
-    /// * `undo` - undo record captured when the move was made
-    /// * `ply` - root-relative ply of `child`
-    fn move_played(&mut self, _child: &Position, mv: Move, undo: Undo, ply: usize) {
-        if let Some(state) = self.search.first_mut().filter(|_| self.search_open) {
-            state.move_played(mv, undo, ply);
-        }
-    }
-
-    /// Used for reusing the parent piece accumulators for a null-move
-    /// child.
-    ///
-    /// # Arguments
-    ///
-    /// * `ply` - root-relative ply of the null-move child
-    fn null_move_played(&mut self, ply: usize) {
-        if let Some(state) = self.search.first_mut().filter(|_| self.search_open) {
-            state.null_move_played(ply);
-        }
-    }
-
-    /// Materializes and combines the incremental `HalfKA` and `FullThreats` sums.
-    ///
-    /// `position` must match the root and move notifications at `ply`. Debug
-    /// builds sample position keys and check the prediction against a rebuild.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to evaluate
-    /// * `ply` - root-relative ply of `position`
-    ///
-    /// # Returns
-    ///
-    /// The complete side-to-move score in model-native units.
-    fn evaluate_at(&mut self, position: &Position, ply: usize) -> i32 {
-        self.search
-            .first_mut()
-            .filter(|_| self.search_open)
-            .map_or_else(
-                || self.network.evaluate_centipawns(position),
-                |state| {
-                    self.network
-                        .evaluate_incremental(state, position, ply)
-                        .centipawns()
-                },
-            )
-    }
-}
-
-/// Used for converting Janus pieces and `A8 = 0` squares to Stockfish
-/// piece/square codes.
-///
-/// Only occupied squares are visited, because the rest of the array is
-/// already the empty code. A full position has at most 32 of them, so this
-/// halves the per-evaluation work of the one board rebuild every incremental
-/// evaluation performs.
-///
-/// # Arguments
-///
-/// * `position` - validated source position
-///
-/// # Returns
-///
-/// A 64-entry board indexed by Stockfish square, with `0` marking empty
-/// squares.
-pub(crate) fn stockfish_board(position: &Position) -> [usize; 64] {
-    let mut board = [0_usize; 64];
-    let mut occupied = position.occupancy();
-    while occupied != 0 {
-        let index = occupied.trailing_zeros();
-        occupied &= occupied - 1;
-        #[allow(clippy::expect_used)] // Invariant: A set occupancy bit indexes a valid square.
-        let square = Square::new(index as u8).expect("a set occupancy bit indexes a valid square");
-        board[stockfish_square(square)] = position.piece_at(square).map_or(0, stockfish_piece);
+/// Convert the occupied squares of a Janus position to Stockfish codes.
+pub(crate) fn stockfish_board(position: &Position) -> StockfishBoard {
+    let mut board = StockfishBoard::EMPTY;
+    for square in Square::in_bitboard(position.occupancy()) {
+        board.codes[stockfish_square(square)] =
+            position.piece_at(square).map_or(0, stockfish_piece);
     }
     board
-}
-
-/// Used for recording a made move as the threat chain replays it.
-///
-/// # Arguments
-///
-/// * `mv` - move that was made
-/// * `undo` - undo record captured when it was made
-///
-/// # Returns
-///
-/// The move in Stockfish codes, or `None` for castling, whose rook squares
-/// the undo record does not expose.
-fn threat_step(mv: Move, undo: Undo) -> Option<ThreatStep> {
-    if undo.was_castle() {
-        return None;
-    }
-    let moved = undo.moved_piece();
-    let placed = Piece::new(moved.color, mv.promotion().unwrap_or(moved.kind));
-    let (captured, captured_square) = undo.captured().map_or((0, 0), |(piece, square)| {
-        (stockfish_piece(piece), stockfish_square(square))
-    });
-    // Stockfish piece codes are below 16 and squares below 64, so every
-    // narrowing below is lossless.
-    Some(ThreatStep {
-        from: stockfish_square(mv.from()) as u8,
-        to: stockfish_square(mv.to()) as u8,
-        moved: stockfish_piece(moved) as u8,
-        placed: stockfish_piece(placed) as u8,
-        captured: captured as u8,
-        captured_square: captured_square as u8,
-    })
 }
 
 /// Used for converting a Janus `A8 = 0` square to Stockfish's `A1 = 0`
@@ -1368,7 +768,7 @@ fn threat_step(mv: Move, undo: Undo) -> Option<ThreatStep> {
 /// # Returns
 ///
 /// The vertically flipped Stockfish square index.
-const fn stockfish_square(square: Square) -> usize {
+pub(crate) const fn stockfish_square(square: Square) -> usize {
     (square.index() ^ 0x38) as usize
 }
 
@@ -1381,8 +781,8 @@ const fn stockfish_square(square: Square) -> usize {
 /// # Returns
 ///
 /// The one-based type component, with `8` added for Black pieces.
-const fn stockfish_piece(piece: Piece) -> usize {
-    piece.kind.index()
+const fn stockfish_piece(piece: Piece) -> u8 {
+    piece.kind as u8
         + 1
         + if matches!(piece.color, Color::Black) {
             8
@@ -1461,11 +861,11 @@ impl<const CAPACITY: usize> ActiveFeatures<CAPACITY> {
 /// Panics when the board lacks the requested king; callers derive the board
 /// from a validated [`Position`].
 #[allow(clippy::expect_used)] // Invariant: Janus-core positions contain both kings.
-pub(crate) fn find_king(board: &[usize; 64], color: usize) -> usize {
+pub(crate) fn find_king(board: &StockfishBoard, color: usize) -> usize {
     let king = make_piece(color, KING);
     board
-        .iter()
-        .position(|&piece| piece == king)
+        .pieces()
+        .position(|piece| piece == king)
         .expect("janus-core positions contain both kings")
 }
 
@@ -1612,119 +1012,6 @@ pub(crate) fn bucket(piece_count: usize) -> usize {
     } else {
         ((piece_count - 1) / 4).min(LAYER_STACKS - 1)
     }
-}
-
-/// Used for applying the one-bit rotation from Stockfish feature hash
-/// composition.
-///
-/// # Arguments
-///
-/// * `value` - hash to rotate
-///
-/// # Returns
-///
-/// The value rotated left by one bit.
-const fn rotate_left_one(value: u32) -> u32 {
-    value.rotate_left(1)
-}
-
-/// Used for computing the accepted combined FullThreats/HalfKA
-/// transformer hash.
-///
-/// # Returns
-///
-/// The rotated `FullThreats` hash xored with the `HalfKA` hash and the
-/// doubled transform width.
-const fn current_big_feature_hash() -> u32 {
-    let combined = rotate_left_one(FULL_THREATS_HASH) ^ HALF_KA_HASH;
-    combined ^ ((TRANSFORMED_DIMENSIONS as u32) * 2)
-}
-
-/// Used for extending a Stockfish architecture hash with one affine
-/// layer.
-///
-/// The formula is the same for `AffineTransform` and
-/// `AffineTransformSparseInput`.
-///
-/// # Arguments
-///
-/// * `previous` - hash of the preceding layers
-/// * `outputs` - output width of the appended affine layer
-///
-/// # Returns
-///
-/// The extended hash.
-const fn affine_hash(previous: u32, outputs: usize) -> u32 {
-    0xcc03_dae4_u32.wrapping_add(outputs as u32) ^ (previous >> 1) ^ (previous << 31)
-}
-
-/// Used for extending a Stockfish architecture hash with a clipped-ReLU
-/// layer.
-///
-/// The formula is the same for `ClippedReLU` and `SqrClippedReLU` and ignores
-/// the width parameters both carry.
-///
-/// # Arguments
-///
-/// * `previous` - hash of the preceding layers
-///
-/// # Returns
-///
-/// The extended hash.
-const fn clipped_relu_hash(previous: u32) -> u32 {
-    0x538d_24c7_u32.wrapping_add(previous)
-}
-
-/// Used for chaining the architecture hash of a three-layer dense stack.
-///
-/// The CURRENT/BIG, `sf_19` and small loaders all hash `fc_0 -> ac_0 -> fc_1
-/// -> ac_1 -> fc_2` the same way; the squared-activation stages are skipped,
-/// matching Stockfish's own `NetworkArchitecture::get_hash_value`.
-///
-/// # Arguments
-///
-/// * `transformed_dimensions` - accumulator width per perspective, before
-///   the pairwise product
-/// * `fc0_outputs` - FC0's output width, including its forward lane
-/// * `fc1_outputs` - FC1's output width
-/// * `fc2_outputs` - FC2's output width
-///
-/// # Returns
-///
-/// The chained hash.
-pub(crate) const fn dense_stack_hash(
-    transformed_dimensions: usize,
-    fc0_outputs: usize,
-    fc1_outputs: usize,
-    fc2_outputs: usize,
-) -> u32 {
-    let mut hash = 0xec42_e90d ^ ((transformed_dimensions as u32) * 2);
-    hash = affine_hash(hash, fc0_outputs);
-    hash = clipped_relu_hash(hash);
-    hash = affine_hash(hash, fc1_outputs);
-    hash = clipped_relu_hash(hash);
-    affine_hash(hash, fc2_outputs)
-}
-
-/// Used for computing the accepted CURRENT/BIG dense-stack architecture
-/// hash.
-///
-/// # Returns
-///
-/// The chained hash of FC0, two clipped-ReLU stages, FC1, and the scalar
-/// output layer.
-const fn current_big_arch_hash() -> u32 {
-    dense_stack_hash(TRANSFORMED_DIMENSIONS, L2 + 1, L3, 1)
-}
-
-/// Used for computing the complete accepted network hash from the feature
-/// and stack hashes.
-///
-/// # Returns
-///
-/// The transformer hash xored with the architecture hash.
-const fn current_big_network_hash() -> u32 {
-    current_big_feature_hash() ^ current_big_arch_hash()
 }
 
 /// Hidden offline-training surface over the engine's feature enumeration; see the module docs.

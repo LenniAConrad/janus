@@ -19,7 +19,7 @@ use super::material::{position_material_key, Storage, TableEntry, Tablebases};
 use super::pairs::{FLAG_LOSS_PLIES, FLAG_MAPPED, FLAG_STM, FLAG_WIDE, FLAG_WIN_PLIES};
 use super::table::{LoadedTable, TableKind};
 use super::{is_checkmate, SyzygyConfig, SyzygyError, Wdl, TB_PIECES};
-use janus_core::{Color, Piece, PieceKind, Position, Square};
+use janus_core::{Color, Move, Piece, PieceKind, Position, Square};
 use std::sync::Arc;
 
 /// Resolution-search verdict attached to a WDL probe.
@@ -114,6 +114,8 @@ pub struct Prober {
     probe_depth: i32,
     /// Used for honoring the fifty-move rule in score mapping.
     rule50: bool,
+    /// One reusable legal move list per active resolution frame.
+    move_buffers: Vec<Vec<Move>>,
 }
 
 impl Prober {
@@ -147,6 +149,7 @@ impl Prober {
             cardinality,
             probe_depth,
             rule50: config.rule50,
+            move_buffers: Vec::new(),
         }
     }
 
@@ -158,6 +161,11 @@ impl Prober {
     #[must_use]
     pub fn hits(&self) -> u64 {
         self.hits
+    }
+
+    /// Identify the registry without keeping a replaced table set resident.
+    pub(crate) fn registry(&self) -> std::sync::Weak<Tablebases> {
+        Arc::downgrade(&self.shared)
     }
 
     /// Advances the table-load retry generation shared by all search workers.
@@ -258,6 +266,20 @@ impl Prober {
         self.dtz_search(position).ok()
     }
 
+    /// Recursion borrows a different list while this frame holds its moves.
+    /// Return the allocation on early wins and missing-table errors as well.
+    fn with_legal_moves<T>(
+        &mut self,
+        position: &mut Position,
+        visit: impl FnOnce(&mut Self, &mut Position, &[Move]) -> T,
+    ) -> T {
+        let mut moves = self.move_buffers.pop().unwrap_or_default();
+        position.legal_moves_into(&mut moves);
+        let result = visit(self, position, &moves);
+        self.move_buffers.push(moves);
+        result
+    }
+
     /// Used for resolving captures before trusting a WDL table value.
     ///
     /// Recursion is bounded by the number of men: every searched move is a
@@ -282,12 +304,21 @@ impl Prober {
         position: &mut Position,
         check_zeroing: bool,
     ) -> Result<(Wdl, WdlState), SyzygyError> {
-        let moves = position.legal_moves();
-        let total_moves = moves.len();
+        self.with_legal_moves(position, |prober, pos, moves| {
+            prober.resolve_zeroing(pos, moves, check_zeroing)
+        })
+    }
+
+    fn resolve_zeroing(
+        &mut self,
+        position: &mut Position,
+        moves: &[Move],
+        check_zeroing: bool,
+    ) -> Result<(Wdl, WdlState), SyzygyError> {
         let mut tried = 0usize;
         let mut best = Wdl::Loss;
 
-        for mv in moves {
+        for &mv in moves {
             let capture = position.is_capture(mv);
             let pawn_move = position
                 .piece_at(mv.from())
@@ -313,7 +344,7 @@ impl Prober {
         // With only zeroing moves available the table value may be a
         // "don't care" (and en-passant-only positions are not encoded at
         // all), so the resolved best value is authoritative.
-        let no_more_moves = tried > 0 && tried == total_moves;
+        let no_more_moves = tried > 0 && tried == moves.len();
         let value = if no_more_moves {
             best
         } else {
@@ -357,7 +388,9 @@ impl Prober {
                 let cursed = i32::from(matches!(wdl, Wdl::BlessedLoss | Wdl::CursedWin));
                 Ok((dtz + 100 * cursed) * wdl.value().signum())
             }
-            DtzOutcome::ChangeStm => self.dtz_change_stm(position, wdl),
+            DtzOutcome::ChangeStm => self.with_legal_moves(position, |prober, pos, moves| {
+                prober.dtz_change_stm(pos, moves, wdl)
+            }),
         }
     }
 
@@ -371,6 +404,7 @@ impl Prober {
     /// # Arguments
     ///
     /// * `position` - position whose DTZ table stores the other side
+    /// * `moves` - legal moves in this position
     /// * `wdl` - already-resolved verdict of the position
     ///
     /// # Returns
@@ -380,10 +414,15 @@ impl Prober {
     /// # Errors
     ///
     /// Returns [`SyzygyError`] when any child probe fails.
-    fn dtz_change_stm(&mut self, position: &mut Position, wdl: Wdl) -> Result<i32, SyzygyError> {
+    fn dtz_change_stm(
+        &mut self,
+        position: &mut Position,
+        moves: &[Move],
+        wdl: Wdl,
+    ) -> Result<i32, SyzygyError> {
         const NO_DTZ: i32 = 0xFFFF;
         let mut min_dtz = NO_DTZ;
-        for mv in position.legal_moves() {
+        for &mv in moves {
             let zeroing = position.is_capture(mv)
                 || position
                     .piece_at(mv.from())
@@ -539,17 +578,42 @@ impl Prober {
             return Ok(u16::from(data.min_sym_len));
         }
         let (block, offset) = data.locate(idx, |start, dest| {
-            storage.read_index(&loaded.file, file_id, start, dest)
+            storage.read_paged(&loaded.file, file_id, start, dest)
         })?;
         let start = data
             .data_offset
             .checked_add(u64::from(block).saturating_mul(data.block_size as u64))
             .ok_or_else(|| SyzygyError::new("block offset overflows"))?;
-        if let Some(slice) = loaded.file.memory_slice(start, data.block_size) {
-            return data.decode(slice, offset);
+        storage.with_block(&loaded.file, file_id, start, data.block_size, |bytes| {
+            data.decode(bytes, offset)
+        })
+    }
+}
+
+/// A failed capture child must return both lists and undo the move.
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn missing_capture_child_returns_move_buffers() {
+    let mut prober = Prober::new(&SyzygyConfig {
+        tables: Arc::new(Tablebases::empty()),
+        probe_limit: 7,
+        probe_depth: 1,
+        rule50: true,
+    });
+    let fen = "4k3/8/8/8/p7/8/8/Q3K3 w - - 0 1";
+    let mut position = Position::from_fen(fen).unwrap();
+    let mut lists = Vec::new();
+    for pass in 0..2 {
+        assert!(prober.wdl_search(&mut position, false).is_err());
+        assert_eq!(position.to_fen(), fen);
+        assert_eq!(prober.move_buffers.len(), 2);
+        let buffers: Vec<_> = prober.move_buffers.iter().map(Vec::as_ptr).collect();
+        if pass == 0 {
+            lists = buffers;
+        } else {
+            assert_eq!(buffers, lists);
         }
-        let bytes = storage.range(&loaded.file, file_id, start, data.block_size)?;
-        data.decode(&bytes, offset)
     }
 }
 

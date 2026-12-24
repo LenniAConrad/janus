@@ -4,7 +4,7 @@
 //! changes), the tuning constants those decisions read, and the pure
 //! predicates that gate each of them.
 
-use super::history::OrderedMove;
+use super::history::{capture_bucket, history_index, piece_square_target, OrderedMove};
 use super::params::{
     FUTILITY_MARGIN, PROBCUT_MARGIN, QUIET_SEE_PRUNE_MARGIN, REVERSE_FUTILITY_MARGIN,
     SINGULAR_MARGIN,
@@ -12,15 +12,16 @@ use super::params::{
 #[cfg(janus_search_stats)]
 use super::search_stats;
 use super::static_eval::CORRECTION_TABLES;
+use super::LesserThreats;
 use super::{
-    capture_history_index, continuation_target, depth_u16, history::history_index,
-    late_move_prune_threshold, lmr_reduction, null_move_reduction, ply_i32, ply_u16,
-    quiet_exchange_eval, score_to_tt, terminal_score, Bound, CheckSquares, Move, Piece, PieceKind,
-    Position, SearchContext, SearchEvaluator, TtHit, TtPayload, CONTINUATION_BAD,
+    depth_u16, late_move_prune_threshold, lmr_reduction, null_move_reduction, ply_i32, ply_u16,
+    score_to_tt, terminal_score, Bound, CheckSquares, Move, Piece, PieceKind, Position,
+    QuietThreats, SearchContext, SearchEvaluator, TtHit, TtPayload, CONTINUATION_BAD,
     CONTINUATION_GOOD, INFINITY, MATE_SCORE, MAX_SEARCH_PLY, NO_CONTINUATION, NO_MOVE,
     NO_STATIC_SCORE,
 };
 use crate::score::is_decisive;
+use std::ops::ControlFlow;
 
 /// Whether a stored or probed bound decides the current search window.
 fn cuts_window(bound: Bound, score: i32, alpha: i32, beta: i32) -> bool {
@@ -30,6 +31,9 @@ fn cuts_window(bound: Bound, score: i32, alpha: i32, beta: i32) -> bool {
         Bound::Upper => score <= alpha,
     }
 }
+
+/// Bound the distinct captures considered for history penalties per node.
+const MAX_TRIED_CAPTURES: usize = 32;
 
 /// Used for gating null-move pruning at a minimum remaining depth.
 const NULL_MOVE_MIN_DEPTH: i32 = 3;
@@ -130,7 +134,7 @@ pub(super) fn hindsight_depth_change(
 /// Used for the first move index late-move reduction may touch.
 ///
 /// The released search leaves the first three moves of every node unreduced.
-pub(super) const RELEASED_LMR_MIN_SEARCHED: u16 = 3;
+const LMR_MIN_SEARCHED: u16 = 3;
 
 /// Used for gating internal iterative reduction at the minimum depth from
 /// which it may remove one ply.
@@ -160,22 +164,26 @@ pub(super) const PROBCUT_MIN_DEPTH: i32 = 5;
 /// conservative v1 uses the fixed, deeper reduction of 4.
 pub(super) const PROBCUT_REDUCTION: i32 = 4;
 
-/// Outcome of a conservative `ProbCut` attempt at one search node.
-///
-/// The three cases are distinct because the caller must react differently to
-/// each: propagate an interruption, return a pruned score, or fall through to
-/// the ordinary move loop. A three-state result is clearer here than an
-/// `Option<Option<i32>>`.
-enum ProbcutOutcome {
-    /// Used for signalling that the search was interrupted mid-verification and
-    /// the caller must return `None`.
+/// Result of pruning before the main move loop.
+enum PruneOutcome {
+    /// An interrupted verification has no usable score.
     Interrupted,
-    /// Used for signalling that no cutoff applied and the ordinary search must
-    /// continue.
+    /// Search the ordinary move list.
     Continue,
-    /// Used for carrying the score of a confirmed `ProbCut` cutoff, already
-    /// mapped back into the caller's window.
+    /// Return this score in the caller's window.
     Cutoff(i32),
+}
+
+/// Table data that survives the immediate cutoff checks.
+struct NodeProbe {
+    /// Raw hit, including depth and bound, for singular verification.
+    tt_hit: Option<TtHit>,
+    /// Score decoded at this ply if the clock permits its use.
+    tt_score: Option<i32>,
+    /// Current or inherited principal-variation status.
+    tt_pv: bool,
+    /// Non-cutting tablebase bound for the principal variation.
+    tablebase_bound: Option<(Bound, i32)>,
 }
 
 /// Used for tightening a static evaluation with a directionally compatible
@@ -358,8 +366,6 @@ pub(super) enum LmrMove {
 /// [`late_move_reduction_for`] into a single copyable value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct LateMoveReductionContext {
-    /// Used for recording the first move index reduction may touch.
-    pub(super) min_searched: u16,
     /// Used for recording the search-window class of the parent node.
     pub(super) node: LmrNode,
     /// Used for recording whether the side to move at the parent is in
@@ -371,74 +377,43 @@ pub(super) struct LateMoveReductionContext {
     pub(super) depth: i32,
     /// Used for counting the moves already searched at the parent.
     pub(super) searched: u16,
-    /// Used for recording the butterfly-history value of the candidate move.
-    pub(super) history_score: i32,
     /// Used for recording whether static evaluation improved over the
     /// same-side ancestor.
     pub(super) improving: bool,
-    /// Used for recording the combined one- and two-ply
-    /// continuation-history value.
-    pub(super) continuation_score: i32,
     /// Used for recording the unreduced depth available to the candidate's
     /// child.
     pub(super) child_depth: i32,
 }
 
-/// Used for applying the full-depth exemptions before the late-move-reduction
-/// formula.
-///
-/// A move made in check, a tactical move, a node shallower than three plies,
-/// and a move ahead of `min_searched` are never reduced.
-///
-/// # Arguments
-///
-/// * `context` - node, move, and history signals for the reduction decision
-///
-/// # Returns
-///
-/// The reduction in plies, `0` for every exempt move.
-pub(super) fn late_move_reduction_for(context: LateMoveReductionContext) -> i32 {
+/// Reduce only late quiet moves outside check, never beyond the child depth.
+/// Fetch butterfly and continuation history lazily. Neither can affect an
+/// exempt move, which includes the first three moves of every node.
+pub(super) fn late_move_reduction_for(
+    context: LateMoveReductionContext,
+    history: impl FnOnce() -> (i32, i32),
+) -> i32 {
     if context.in_check
         || context.move_kind == LmrMove::Tactical
         || context.depth < 3
-        || context.searched < context.min_searched
+        || context.searched < LMR_MIN_SEARCHED
     {
         return 0;
     }
-    released_late_move_reduction(context)
-}
-
-/// Used for computing the released whole-ply late-move reduction of one
-/// already-ordered quiet move.
-///
-/// Principal-variation nodes use one ply less reduction than cut nodes. Any
-/// reduced move that raises alpha is still verified at full depth by the caller
-/// before it may enter the principal variation or cause a beta cutoff. Every
-/// adjustment is a whole ply, so the smallest expressible change is one ply
-/// and the result can never extend.
-///
-/// # Arguments
-///
-/// * `context` - node, move, and history signals for the reduction decision
-///
-/// # Returns
-///
-/// The reduction in plies, clamped to `0..=child_depth`.
-fn released_late_move_reduction(context: LateMoveReductionContext) -> i32 {
+    let (history_score, continuation_score) = history();
     let lmr_depth = u8::try_from(context.depth.min(63)).unwrap_or(0);
     let mut reduction = i32::from(lmr_reduction(lmr_depth, context.searched));
     if context.node == LmrNode::PrincipalVariation {
         reduction -= 1;
     }
-    if context.history_score >= context.depth * context.depth {
+    if history_score >= context.depth * context.depth {
         reduction -= 1;
     }
     if !context.improving {
         reduction += 1;
     }
-    if context.continuation_score >= CONTINUATION_GOOD {
+    if continuation_score >= CONTINUATION_GOOD {
         reduction -= 1;
-    } else if context.continuation_score <= CONTINUATION_BAD {
+    } else if continuation_score <= CONTINUATION_BAD {
         reduction += 1;
     }
     reduction.clamp(0, context.child_depth.max(0))
@@ -527,9 +502,56 @@ struct MoveSearch {
     correction_keys: [u64; CORRECTION_TABLES],
     /// Whether the moving side's static score has improved since its last turn.
     improving: bool,
+    /// Attack sets traced while scoring this node's moves.
+    ordering_threats: Option<LesserThreats>,
     /// Magnitude of the static correction for the optional LMR census.
     #[cfg(janus_search_stats)]
     lmr_correction_cp: u32,
+}
+
+/// Geometry computed at most once while pruning one node's quiet moves.
+#[derive(Default)]
+struct QuietGeometry {
+    /// Checking destinations by piece kind.
+    checks: Option<CheckSquares>,
+    /// All enemy attacks before vacating the move's origin.
+    threats: Option<QuietThreats>,
+}
+
+/// A skipped quiet can still establish a better fail-low bound.
+enum QuietPrune {
+    /// Play the move.
+    Search,
+    /// Skip without changing the best score.
+    Skip,
+    /// Skip and raise a non-decisive score to at least this estimate.
+    Futility(i32),
+}
+
+/// Parent state for an ordered move that has passed quiet pruning.
+#[derive(Clone, Copy)]
+struct Candidate {
+    /// Lower bound after any preceding moves.
+    alpha: i32,
+    /// Number of completed siblings.
+    searched: u16,
+    /// Whether this move captures material.
+    is_capture: bool,
+    /// Extra depth for the transposition move if it is singular.
+    singular_extension: i32,
+}
+
+/// A candidate can still fail the losing-capture check after being played.
+enum CandidateResult {
+    /// No child search took place.
+    Pruned,
+    /// The child finished. Carry the history inputs from the move record
+    /// so the parent never has to look up the mover or victim again.
+    Scored {
+        score: i32,
+        target: u16,
+        victim: Option<PieceKind>,
+    },
 }
 
 impl<E: SearchEvaluator> SearchContext<'_, E> {
@@ -546,8 +568,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     ///
     /// * `position` - position to search, restored before returning
     /// * `depth` - remaining full-width depth in plies
-    /// * `alpha` - lower search bound from the moving side's view
-    /// * `beta` - upper search bound from the moving side's view
+    /// * `window` - alpha and beta from the moving side's view
     /// * `ply` - distance from the search root
     /// * `pv_node` - whether this node lies on the principal variation
     /// * `null_node` - whether the parent made a null move
@@ -556,18 +577,11 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     ///
     /// The node's negamax score, or `None` when the search was interrupted.
     ///
-    /// # Panics
-    ///
-    /// Panics only when internal invariants break, such as a legal move that
-    /// cannot be applied or a transposition hit without a decoded score.
-    // Keep pre-generation shortcuts in their search order and on one mutable window.
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub(super) fn negamax(
         &mut self,
         position: &mut Position,
         mut depth: i32,
-        mut alpha: i32,
-        mut beta: i32,
+        window: (i32, i32),
         ply: usize,
         pv_node: bool,
         null_node: bool,
@@ -576,17 +590,23 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             return None;
         }
         if ply + 2 >= MAX_SEARCH_PLY {
-            return Some(self.static_score(position, ply));
+            return Some(self.ply_limit_score(position, ply, null_node));
         }
         self.pv[ply].clear();
 
-        alpha = alpha.max(-MATE_SCORE + ply_i32(ply));
-        beta = beta.min(MATE_SCORE - ply_i32(ply) - 1);
+        let alpha = window.0.max(-MATE_SCORE + ply_i32(ply));
+        let beta = window.1.min(MATE_SCORE - ply_i32(ply) - 1);
         if alpha >= beta {
             return Some(alpha);
         }
         #[cfg(janus_search_stats)]
         search_stats::record_main_node();
+
+        // This node has already been counted and its mate window clipped.
+        // Quiescence owns the repetition check and gives mate priority.
+        if depth <= 0 {
+            return self.quiescence_node(position, alpha, beta, ply, 0, null_node);
+        }
 
         let repetition_key = position.key();
         self.path_keys[ply] = repetition_key;
@@ -595,85 +615,27 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         // owes its best move (JAN-UCI-006); every node below the root keeps
         // the full rule, including repetitions of the game history.
         if ply > 0 && !null_node && self.is_search_draw(position, ply, repetition_key) {
-            let moves = position.legal_moves();
-            if moves.is_empty() {
-                return Some(terminal_score(
-                    position.in_check(position.side_to_move()),
-                    ply_u16(ply),
-                ));
+            // Only mate overrides the draw. Outside check even stalemate
+            // has the same score, so no move list is needed.
+            let mut checks = position.check_info();
+            if checks.in_check() && !checks.has_legal_move() {
+                return Some(terminal_score(true, ply_u16(ply)));
             }
             return Some(0);
         }
 
-        if depth <= 0 {
-            return self.quiescence(
-                position,
-                alpha,
-                beta,
-                ply,
-                0,
-                false,
-                null_node,
-                Some(repetition_key),
-            );
-        }
-
-        let mut tablebase_bound = None;
-        // A non-sentinel slot marks this node as the root of an active
-        // singular verification: the stored move is skipped, and the TT
-        // cutoff, Syzygy probe, TT store, and static-pruning shortcuts below
-        // stay disabled so the verification measures the remaining moves.
-        let excluded = self.excluded_moves[ply];
-        let exclusion_active = excluded != NO_MOVE;
         let tt_key = self.transposition_key(position, repetition_key);
-        let tt_hit = self.table.probe(tt_key);
-        let tt_move = tt_hit.and_then(|hit| hit.payload.best_move());
-        let tt_score =
-            tt_hit.and_then(|hit| self.transposition_score(position, hit.payload.score(), ply));
-        // A node that is, or once was, on the principal variation. Such a node
-        // is reduced like a PV node and exempt from reverse futility even when
-        // it is searched with a null window.
-        let tt_pv = if exclusion_active {
-            self.tt_pvs[ply]
-        } else {
-            pv_node || tt_hit.is_some_and(|hit| hit.payload.was_pv())
+        let NodeProbe {
+            tt_hit,
+            tt_score,
+            tt_pv,
+            tablebase_bound,
+        } = match self.probe_node(position, depth, (alpha, beta), ply, pv_node, tt_key) {
+            ControlFlow::Break(score) => return Some(score),
+            ControlFlow::Continue(probe) => probe,
         };
-        self.tt_pvs[ply] = tt_pv;
-        if ply > 0 && !exclusion_active {
-            if let Some(hit) =
-                tt_hit.filter(|hit| tt_score.is_some() && i32::from(hit.payload.depth()) >= depth)
-            {
-                #[allow(clippy::expect_used)] // Invariant: A transposition hit has a decoded score.
-                let score = tt_score.expect("a transposition hit has a decoded score");
-                if cuts_window(hit.payload.bound(), score, alpha, beta) {
-                    if score >= beta {
-                        if let Some(mv) =
-                            tt_move.filter(|mv| position.piece_at(mv.from()).is_some())
-                        {
-                            self.reward_quiet_tt_cutoff(position, mv, depth, ply);
-                            self.penalize_first_quiet_predecessor(depth, ply);
-                        }
-                    }
-                    return Some(score);
-                }
-            }
-
-            // Step 6: Syzygy tablebase probe. Runs only away from the root and
-            // only outside an active singular verification (the enclosing
-            // `!exclusion_active` guard keeps the probe from deciding the
-            // verification node), and only when the position is inside the
-            // probe gates; with no tablebases configured this is a no-op.
-            if let Some((bound, score)) = self.tablebase_bound(position, depth, ply) {
-                if cuts_window(bound, score, alpha, beta) {
-                    self.store_tablebase_bound(tt_key, depth, ply, bound, score);
-                    return Some(score);
-                }
-                if pv_node {
-                    tablebase_bound = Some((bound, score));
-                }
-            }
-        }
-
+        let excluded = self.excluded_moves[ply];
+        let tt_move = tt_hit.and_then(|hit| hit.payload.best_move());
         let in_check = position.in_check_cached();
         // Correction keys are structural, so they are derived once per node
         // and reused by both the static-evaluation read below and the
@@ -695,7 +657,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         self.static_evals[ply] = static_eval;
         #[cfg(janus_search_stats)]
         let lmr_correction_cp = static_eval.abs_diff(evaluation.1);
-        if ply > 0 && !exclusion_active {
+        if ply > 0 && excluded == NO_MOVE {
             depth += hindsight_depth_change(
                 self.child_reductions[ply - 1],
                 depth,
@@ -704,6 +666,136 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             );
         }
         let improving = self.is_improving(ply, static_eval);
+        let mut node = MoveSearch {
+            depth,
+            ply,
+            alpha,
+            beta,
+            tablebase_bound,
+            pv_node,
+            tt_pv,
+            in_check,
+            excluded,
+            tt_key,
+            tt_move,
+            static_eval,
+            correction_keys,
+            ordering_threats: None,
+            improving,
+            #[cfg(janus_search_stats)]
+            lmr_correction_cp,
+        };
+        match self.prune_before_moves(position, &node, null_node, tt_hit, tt_score) {
+            PruneOutcome::Interrupted => return None,
+            PruneOutcome::Cutoff(score) => return Some(score),
+            PruneOutcome::Continue => {}
+        }
+
+        // A restricted root withholds its TT bound. The missing move there
+        // says nothing about search depth, which the root driver reports.
+        if depth >= IIR_MIN_DEPTH
+            && !in_check
+            && tt_move.is_none()
+            && (ply > 0 || self.root_moves.is_none())
+        {
+            node.depth -= 1;
+        }
+
+        self.generate_and_search_moves(position, &mut node, tt_hit, tt_score)
+    }
+
+    /// Check the transposition table and Syzygy before evaluating the position.
+    #[inline]
+    fn probe_node(
+        &mut self,
+        position: &mut Position,
+        depth: i32,
+        window: (i32, i32),
+        ply: usize,
+        pv_node: bool,
+        tt_key: u64,
+    ) -> ControlFlow<i32, NodeProbe> {
+        let (alpha, beta) = window;
+        let mut tablebase_bound = None;
+        // A non-sentinel slot marks this node as the root of an active
+        // singular verification: the stored move is skipped, and the TT
+        // cutoff, Syzygy probe, TT store, and static-pruning shortcuts below
+        // stay disabled so the verification measures the remaining moves.
+        let exclusion_active = self.excluded_moves[ply] != NO_MOVE;
+        let tt_hit = self.table.probe(tt_key);
+        let tt_score =
+            tt_hit.and_then(|hit| self.transposition_score(position, hit.payload.score(), ply));
+        // A node that is, or once was, on the principal variation. Such a node
+        // is reduced like a PV node and exempt from reverse futility even when
+        // it is searched with a null window.
+        let tt_pv = if exclusion_active {
+            self.tt_pvs[ply]
+        } else {
+            pv_node || tt_hit.is_some_and(|hit| hit.payload.was_pv())
+        };
+        self.tt_pvs[ply] = tt_pv;
+        if ply > 0 && !exclusion_active {
+            if let Some((hit, score)) = tt_hit
+                .zip(tt_score)
+                .filter(|(hit, _)| i32::from(hit.payload.depth()) >= depth)
+            {
+                if cuts_window(hit.payload.bound(), score, alpha, beta) {
+                    if score >= beta {
+                        if let Some(mv) = hit.payload.best_move() {
+                            self.update_tt_cutoff_history(position, mv, depth, ply);
+                        }
+                    }
+                    return ControlFlow::Break(score);
+                }
+            }
+
+            // Step 6: Syzygy tablebase probe. Runs only away from the root and
+            // only outside an active singular verification (the enclosing
+            // `!exclusion_active` guard keeps the probe from deciding the
+            // verification node), and only when the position is inside the
+            // probe gates; with no tablebases configured this is a no-op.
+            if let Some((bound, score)) = self.tablebase_bound(position, depth, ply) {
+                if cuts_window(bound, score, alpha, beta) {
+                    self.store_tablebase_bound(tt_key, depth, ply, bound, score);
+                    return ControlFlow::Break(score);
+                }
+                if pv_node {
+                    tablebase_bound = Some((bound, score));
+                }
+            }
+        }
+
+        ControlFlow::Continue(NodeProbe {
+            tt_hit,
+            tt_score,
+            tt_pv,
+            tablebase_bound,
+        })
+    }
+
+    /// Try reverse futility, null move and `ProbCut` before reducing depth.
+    #[inline]
+    fn prune_before_moves(
+        &mut self,
+        position: &mut Position,
+        node: &MoveSearch,
+        null_node: bool,
+        tt_hit: Option<TtHit>,
+        tt_score: Option<i32>,
+    ) -> PruneOutcome {
+        let MoveSearch {
+            depth,
+            ply,
+            beta,
+            pv_node,
+            in_check,
+            excluded,
+            static_eval,
+            tt_pv,
+            improving,
+            ..
+        } = *node;
+        let exclusion_active = excluded != NO_MOVE;
         let estimated_eval = tt_hit.zip(tt_score).map_or(static_eval, |(hit, score)| {
             bound_aligned_tt_estimate(static_eval, score, hit.payload.bound())
         });
@@ -714,7 +806,13 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                 && !is_decisive(beta)
                 && estimated_eval - REVERSE_FUTILITY_MARGIN * (depth - i32::from(improving)) >= beta
             {
-                return Some(estimated_eval);
+                // This cutoff precedes move generation. A high evaluation
+                // cannot distinguish a winning position from stalemate.
+                return PruneOutcome::Cutoff(if position.has_legal_move() {
+                    estimated_eval
+                } else {
+                    0
+                });
             }
 
             if !null_node
@@ -723,6 +821,10 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                 && estimated_eval >= beta
                 && has_null_move_material(position)
             {
+                // Even a side with a non-pawn piece can be stalemated.
+                if !position.has_legal_move() {
+                    return PruneOutcome::Cutoff(0);
+                }
                 let reduction = i32::from(null_move_reduction(
                     u8::try_from(depth.min(63)).unwrap_or(0),
                     estimated_eval,
@@ -744,8 +846,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                     .negamax(
                         position,
                         reduced_depth,
-                        -beta,
-                        -beta + 1,
+                        (-beta, -beta + 1),
                         ply + 1,
                         false,
                         true,
@@ -753,48 +854,37 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                     .map(|value| -value);
                 self.repetition_null_boundary = previous_repetition_boundary;
                 position.unmake_null(undo);
-                let score = score?;
-                if score >= beta
-                    && !is_decisive(score)
-                    && (!requires_null_move_verification(depth, self.null_move_pruning_min_ply)
-                        || self.verify_null_move(position, reduced_depth, beta, ply)?)
-                {
-                    return Some(score);
+                let Some(score) = score else {
+                    return PruneOutcome::Interrupted;
+                };
+                if score >= beta && !is_decisive(score) {
+                    if !requires_null_move_verification(depth, self.null_move_pruning_min_ply) {
+                        return PruneOutcome::Cutoff(score);
+                    }
+                    match self.verify_null_move(position, reduced_depth, beta, ply) {
+                        Some(true) => return PruneOutcome::Cutoff(score),
+                        Some(false) => {}
+                        None => return PruneOutcome::Interrupted,
+                    }
                 }
             }
         }
 
-        // Conservative ProbCut. Attempted before internal iterative reduction so
-        // it reasons about the same full-width depth the reference engines use.
-        // The gate mirrors reverse futility and null move: non-PV, out of check,
-        // and disabled while a singular verification excludes a move at this ply.
         if probcut_trigger_allowed(ply, pv_node, in_check, exclusion_active, depth, beta) {
-            match self.probcut(
-                position,
-                depth,
-                beta,
-                ply,
-                static_eval,
-                tt_move,
-                tt_score,
-                tt_key,
-            ) {
-                ProbcutOutcome::Interrupted => return None,
-                ProbcutOutcome::Cutoff(score) => return Some(score),
-                ProbcutOutcome::Continue => {}
-            }
+            return self.probcut(position, node, tt_score);
         }
+        PruneOutcome::Continue
+    }
 
-        // A restricted root withholds its TT bound. The missing move there
-        // says nothing about search depth, which the root driver reports.
-        if depth >= IIR_MIN_DEPTH
-            && !in_check
-            && tt_move.is_none()
-            && (ply > 0 || self.root_moves.is_none())
-        {
-            depth -= 1;
-        }
-
+    /// Prepare a scored list only for nodes that survive pruning.
+    fn generate_and_search_moves(
+        &mut self,
+        position: &mut Position,
+        node: &mut MoveSearch,
+        tt_hit: Option<TtHit>,
+        tt_score: Option<i32>,
+    ) -> Option<i32> {
+        let MoveSearch { ply, tt_move, .. } = *node;
         // Same-ply singular verification may borrow its own row while this
         // node holds its ordered list. Restore the enclosing row on every exit.
         #[cfg(janus_search_stats)]
@@ -812,32 +902,9 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             checks.legal_moves_into(&mut moves);
         }
         let mut ordered = std::mem::take(&mut self.order_scratch[ply]);
-        self.order_moves(position, &moves, tt_move, ply, &mut ordered);
+        node.ordering_threats = self.score_moves(position, &moves, tt_move, ply, &mut ordered);
         self.move_scratch[ply] = moves;
-        let result = self.search_generated_moves(
-            position,
-            &ordered,
-            &MoveSearch {
-                depth,
-                ply,
-                alpha,
-                beta,
-                tablebase_bound,
-                pv_node,
-                tt_pv,
-                in_check,
-                excluded,
-                tt_key,
-                tt_move,
-                static_eval,
-                correction_keys,
-                improving,
-                #[cfg(janus_search_stats)]
-                lmr_correction_cp,
-            },
-            tt_hit,
-            tt_score,
-        );
+        let result = self.search_generated_moves(position, &mut ordered, node, tt_hit, tt_score);
         self.order_scratch[ply] = ordered;
         result
     }
@@ -847,7 +914,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     fn search_generated_moves(
         &mut self,
         position: &mut Position,
-        moves: &[OrderedMove],
+        moves: &mut [OrderedMove],
         node: &MoveSearch,
         tt_hit: Option<TtHit>,
         tt_score: Option<i32>,
@@ -913,194 +980,134 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         result
     }
 
-    /// Searches the ordered legal moves and commits the completed node's
-    /// bound. Cancellation propagates only after the current move is unmade.
-    // Keep move application, undo and the alpha/heuristic updates together.
-    #[allow(clippy::too_many_lines)]
+    /// After at least one move, try cheaper pruning rules before a quiet exchange.
+    #[inline]
+    fn quiet_prune_decision(
+        &mut self,
+        position: &Position,
+        node: &MoveSearch,
+        mv: Move,
+        alpha: i32,
+        searched: u16,
+        geometry: &mut QuietGeometry,
+    ) -> QuietPrune {
+        let MoveSearch {
+            pv_node,
+            in_check,
+            ply,
+            depth,
+            static_eval,
+            ..
+        } = *node;
+        if !allows_selective_move_pruning(pv_node, in_check, alpha) || self.is_killer(ply, mv) {
+            return QuietPrune::Search;
+        }
+        debug_assert!(searched > 0);
+        debug_assert_ne!(static_eval, NO_STATIC_SCORE);
+        let bound = static_eval + FUTILITY_MARGIN * depth;
+        let below_alpha = bound <= alpha;
+        let futility_margin_met = below_alpha && depth <= FUTILITY_MAX_DEPTH;
+        // A direct check bypasses shallow futility. The remaining rules
+        // still apply, including the move-count limit.
+        if futility_margin_met
+            && !position.piece_at(mv.from()).is_some_and(|moving| {
+                geometry
+                    .checks
+                    .get_or_insert_with(|| CheckSquares::new(position, moving.color))
+                    .gives_direct_check(mv, moving.kind)
+            })
+        {
+            return QuietPrune::Futility(bound);
+        }
+        if below_alpha
+            && depth <= LATE_MOVE_PRUNING_MAX_DEPTH
+            && searched >= late_move_prune_threshold(u8::try_from(depth.max(0)).unwrap_or(u8::MAX))
+            && self.history[history_index(mv)] <= depth * depth
+        {
+            return QuietPrune::Skip;
+        }
+        if depth > 0
+            && depth <= QUIET_SEE_PRUNE_MAX_DEPTH
+            && geometry
+                .threats
+                .get_or_insert_with(|| QuietThreats::new(position, node.ordering_threats))
+                .below(position, mv, -QUIET_SEE_PRUNE_MARGIN * depth * depth)
+        {
+            return QuietPrune::Skip;
+        }
+        #[cfg(test)]
+        if futility_margin_met {
+            self.quiet_check_futility_exemptions =
+                self.quiet_check_futility_exemptions.saturating_add(1);
+        }
+        QuietPrune::Search
+    }
+
+    /// Search the surviving moves and commit the completed node's bound.
     fn search_ordered_moves(
         &mut self,
         position: &mut Position,
-        moves: &[OrderedMove],
+        moves: &mut [OrderedMove],
         node: &MoveSearch,
         singular_extension: i32,
         tried_quiets: &mut Vec<u16>,
         tried_captures: &mut Vec<usize>,
     ) -> Option<i32> {
-        let MoveSearch {
-            depth,
-            ply,
-            alpha: alpha_original,
-            beta,
-            pv_node,
-            tt_pv,
-            in_check,
-            excluded,
-            tt_move,
-            static_eval,
-            improving,
-            #[cfg(janus_search_stats)]
-            lmr_correction_cp,
-            ..
-        } = *node;
-        let exclusion_active = excluded != NO_MOVE;
+        let ply = node.ply;
+        let exclusion_active = node.excluded != NO_MOVE;
         let mut alpha = match node.tablebase_bound {
-            Some((Bound::Lower, floor)) => alpha_original.max(floor),
-            _ => alpha_original,
+            Some((Bound::Lower, floor)) => node.alpha.max(floor),
+            _ => node.alpha,
         };
         let mut best_score = -INFINITY;
         let mut best_move = None;
         let mut best_capture = None;
         let mut searched = 0_u16;
-        // Traced at most once per node, and only once some quiet meets the
-        // futility margin: every cheaper term of that predicate short-circuits
-        // ahead of it. No move of the node is applied while it is read, so the
-        // one trace serves the whole loop.
-        let mut check_squares: Option<CheckSquares> = None;
-        for entry in moves {
+        let mut geometry = QuietGeometry::default();
+        for entry in OrderedMove::best_first(moves) {
             let mv = entry.mv;
-            if exclusion_active && mv.raw() == excluded {
+            if exclusion_active && mv.raw() == node.excluded {
                 continue;
             }
-            let capture_index = capture_history_index(position, mv);
-            let is_capture = capture_index.is_some();
+            let is_capture = entry.exchange.is_capture(position, mv);
             let tactical = is_capture || mv.promotion().is_some();
-            let quiet_target = (!tactical).then(|| continuation_target(position, mv));
-            let history_score = self.history[history_index(mv)];
-            let continuation_score =
-                quiet_target.map_or(0, |target| self.continuation_score(ply, target));
-            let prune_quiet = !tactical
-                && allows_selective_move_pruning(pv_node, in_check, alpha)
-                && !self.is_killer(ply, mv);
-            let futility_margin_met = prune_quiet
-                && static_eval != NO_STATIC_SCORE
-                && searched > 0
-                && depth <= FUTILITY_MAX_DEPTH
-                && static_eval + FUTILITY_MARGIN * depth <= alpha;
-            // A direct check bypasses shallow futility because the static
-            // evaluation predates the check and its forced reply.
-            // Move-count and quiet-exchange pruning still apply.
-            let futility = futility_margin_met
-                && !position.piece_at(mv.from()).is_some_and(|moving| {
-                    check_squares
-                        .get_or_insert_with(|| CheckSquares::new(position, moving.color))
-                        .gives_direct_check(mv, moving.kind)
-                });
-            let late_move_prune = prune_quiet
-                && static_eval != NO_STATIC_SCORE
-                && depth <= LATE_MOVE_PRUNING_MAX_DEPTH
-                && searched
-                    >= late_move_prune_threshold(u8::try_from(depth.max(0)).unwrap_or(u8::MAX))
-                && history_score <= depth * depth
-                && static_eval + FUTILITY_MARGIN * depth <= alpha;
-            // The exchange simulation is the most expensive term here, so it
-            // is last: every cheap gate short-circuits ahead of it.
-            let quiet_see_prune = prune_quiet
-                && searched > 0
-                && depth > 0
-                && depth <= QUIET_SEE_PRUNE_MAX_DEPTH
-                && quiet_exchange_eval::<false>(position, mv)
-                    < -QUIET_SEE_PRUNE_MARGIN * depth * depth;
-            if futility {
-                // The pruned quiet is taken to be worth no more than the
-                // futility bound, so a node that fails low reports that bound
-                // rather than only the moves it searched: a less pessimistic
-                // upper bound for the table and the parent. Stockfish 19 and
-                // Reckless both raise the best score this way when futility
-                // prunes a quiet.
-                let futility_bound = static_eval + FUTILITY_MARGIN * depth;
-                if best_score < futility_bound && !is_decisive(best_score) {
-                    best_score = futility_bound;
-                }
-                continue;
-            }
-            if late_move_prune || quiet_see_prune {
-                continue;
-            }
-            #[cfg(test)]
-            if futility_margin_met {
-                // Reaching here with the margin met means the exemption, and
-                // only the exemption, kept the move alive.
-                self.quiet_check_futility_exemptions =
-                    self.quiet_check_futility_exemptions.saturating_add(1);
-            }
-
-            let move_context = quiet_target.unwrap_or_else(|| continuation_target(position, mv));
-            let prune_losing_capture = is_capture
-                && main_search_losing_capture_pruning_allowed(
-                    depth, ply, pv_node, in_check, searched, alpha, beta,
-                )
-                && entry.exchange.is_losing(position, mv);
-            #[allow(clippy::expect_used)] // Invariant: Legal generator emitted an applicable move.
-            let undo = position
-                .make_move(mv)
-                .expect("legal generator emitted an applicable move");
-            let gives_check = position.in_check_cached();
-            if prune_losing_capture && !gives_check {
-                position.unmake_move(mv, undo);
-                #[cfg(test)]
+            if !tactical && searched > 0 {
+                match self.quiet_prune_decision(position, node, mv, alpha, searched, &mut geometry)
                 {
-                    self.losing_capture_prunes = self.losing_capture_prunes.saturating_add(1);
+                    QuietPrune::Futility(bound) => {
+                        if !is_decisive(best_score) {
+                            best_score = best_score.max(bound);
+                        }
+                        continue;
+                    }
+                    QuietPrune::Skip => continue,
+                    QuietPrune::Search => {}
                 }
-                continue;
             }
+            let candidate = Candidate {
+                alpha,
+                searched,
+                is_capture,
+                singular_extension,
+            };
+            let CandidateResult::Scored {
+                score,
+                target,
+                victim,
+            } = self.search_candidate(position, node, entry, candidate)?
+            else {
+                continue;
+            };
+            let quiet_target = (!tactical).then_some(target);
             if let Some(target) = quiet_target {
                 tried_quiets.push(target);
             }
+            let capture_index = victim.map(|kind| capture_bucket(target, kind));
             if let Some(index) = capture_index {
-                if tried_captures.len() < 32 && !tried_captures.contains(&index) {
+                if tried_captures.len() < MAX_TRIED_CAPTURES && !tried_captures.contains(&index) {
                     tried_captures.push(index);
                 }
             }
-            if self.incremental_evaluator {
-                self.evaluator.move_played(position, mv, undo, ply + 1);
-            }
-            self.path_context[ply + 1] = move_context;
-            self.first_quiet_predecessor[ply + 1] = !tactical && searched == 0;
-            if ply == 0 {
-                self.note_root_move(mv, searched);
-            }
-            // Two plies at most: a checking singular move already reached
-            // that before the double extension existed.
-            let extension = (i32::from(gives_check)
-                + if Some(mv) == tt_move {
-                    singular_extension
-                } else {
-                    0
-                })
-            .min(2);
-            let child_depth = depth - 1 + extension;
-
-            let score = self.search_child(
-                position,
-                ply,
-                alpha,
-                beta,
-                pv_node,
-                LateMoveReductionContext {
-                    min_searched: RELEASED_LMR_MIN_SEARCHED,
-                    node: if pv_node || tt_pv {
-                        LmrNode::PrincipalVariation
-                    } else {
-                        LmrNode::Cut
-                    },
-                    in_check,
-                    move_kind: if tactical {
-                        LmrMove::Tactical
-                    } else {
-                        LmrMove::Quiet
-                    },
-                    depth,
-                    searched,
-                    history_score,
-                    improving,
-                    continuation_score,
-                    child_depth,
-                },
-                #[cfg(janus_search_stats)]
-                lmr_correction_cp,
-            );
-            position.unmake_move(mv, undo);
-            let score = score?;
             searched = searched.saturating_add(1);
 
             // The previous iteration's move is ordered first and is the only
@@ -1125,13 +1132,13 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                     self.partial_root = Some((mv, score));
                 }
             }
-            if alpha >= beta {
+            if alpha >= node.beta {
                 #[cfg(janus_search_stats)]
-                search_stats::record_cutoff(searched, tt_move.is_some(), !tactical);
+                search_stats::record_cutoff(searched, node.tt_move.is_some(), !tactical);
                 if !tactical {
                     self.record_killer(ply, mv);
-                    self.update_history(mv, depth);
-                    self.update_continuation(ply, quiet_target, tried_quiets, depth);
+                    self.update_history(mv, node.depth);
+                    self.update_continuation(ply, quiet_target, tried_quiets, node.depth);
                 }
                 break;
             }
@@ -1143,6 +1150,27 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         if exclusion_active && searched == 0 {
             return Some(alpha);
         }
+        Some(self.finish_moves(
+            position,
+            node,
+            best_move,
+            best_score,
+            best_capture,
+            tried_captures,
+        ))
+    }
+
+    /// Enforce tablebase bounds before committing history and a search score.
+    fn finish_moves(
+        &mut self,
+        position: &Position,
+        node: &MoveSearch,
+        best_move: Option<Move>,
+        best_score: i32,
+        best_capture: Option<usize>,
+        tried_captures: &[usize],
+    ) -> i32 {
+        let MoveSearch { ply, depth, .. } = *node;
         if let Some((bound, score)) = node.tablebase_bound {
             if (bound == Bound::Lower && best_score <= score)
                 || (bound == Bound::Upper && best_score >= score)
@@ -1151,16 +1179,112 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                 // raised alpha need not prove a win, even on a fail-low tie.
                 self.pv[ply].clear();
                 self.store_tablebase_bound(node.tt_key, depth, ply, bound, score);
-                return Some(score);
+                return score;
             }
         }
-        if best_score > alpha_original {
+        if best_score > node.alpha {
             self.update_capture_history(best_capture, tried_captures, depth);
         }
         #[allow(clippy::expect_used)] // Invariant: Nonterminal node searched at least one move.
         let best_move = best_move.expect("nonterminal node searched at least one move");
         self.store_completed_node(position, node, best_move, best_score);
-        Some(best_score)
+        best_score
+    }
+
+    /// Apply a candidate, check for a losing non-checking capture, and
+    /// restore the board even when the child is interrupted.
+    #[inline]
+    fn search_candidate(
+        &mut self,
+        position: &mut Position,
+        node: &MoveSearch,
+        entry: &OrderedMove,
+        candidate: Candidate,
+    ) -> Option<CandidateResult> {
+        let MoveSearch {
+            depth,
+            ply,
+            pv_node,
+            in_check,
+            beta,
+            ..
+        } = *node;
+        let Candidate {
+            is_capture,
+            searched,
+            alpha,
+            singular_extension,
+        } = candidate;
+        let mv = entry.mv;
+        let tactical = is_capture || mv.promotion().is_some();
+        let prune_losing_capture = is_capture
+            && main_search_losing_capture_pruning_allowed(
+                depth, ply, pv_node, in_check, searched, alpha, beta,
+            )
+            && entry.exchange.is_losing(position, mv);
+        #[allow(clippy::expect_used)] // Invariant: Legal generator emitted an applicable move.
+        let undo = position
+            .make_move(mv)
+            .expect("legal generator emitted an applicable move");
+        let gives_check = position.in_check_cached();
+        if prune_losing_capture && !gives_check {
+            position.unmake_move(mv, undo);
+            #[cfg(test)]
+            {
+                self.losing_capture_prunes = self.losing_capture_prunes.saturating_add(1);
+            }
+            return Some(CandidateResult::Pruned);
+        }
+        if self.incremental_evaluator {
+            self.evaluator.move_played(position, mv, undo, ply + 1);
+        }
+        let target = piece_square_target(undo.moved_piece(), mv);
+        let victim = undo.captured().map(|(piece, _)| piece.kind);
+        debug_assert_eq!(is_capture, victim.is_some());
+        self.path_context[ply + 1] = target;
+        self.first_quiet_predecessor[ply + 1] = !tactical && searched == 0;
+        if ply == 0 {
+            self.note_root_move(mv, searched);
+        }
+        let singular = if Some(mv) == node.tt_move {
+            singular_extension
+        } else {
+            0
+        };
+        let extension = (i32::from(gives_check) + singular).min(2);
+        let child_depth = depth - 1 + extension;
+        let reduction = late_move_reduction_for(
+            LateMoveReductionContext {
+                node: if pv_node || node.tt_pv {
+                    LmrNode::PrincipalVariation
+                } else {
+                    LmrNode::Cut
+                },
+                in_check,
+                move_kind: if tactical {
+                    LmrMove::Tactical
+                } else {
+                    LmrMove::Quiet
+                },
+                depth,
+                searched,
+                improving: node.improving,
+                child_depth,
+            },
+            || {
+                (
+                    self.history[history_index(mv)],
+                    self.continuation_score(ply, target),
+                )
+            },
+        );
+        let score = self.search_child(position, node, alpha, searched, child_depth, reduction);
+        position.unmake_move(mv, undo);
+        score.map(|score| CandidateResult::Scored {
+            score,
+            target,
+            victim,
+        })
     }
 
     /// Publishes the bound and any valid correction-history sample only
@@ -1247,33 +1371,35 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     /// Searches the applied child. Later moves start with a reduced null
     /// window and are re-searched only when the existing bounds warrant it.
     /// The caller owns the undo even when this method reports interruption.
-    // The child window and the parent reduction inputs have distinct roles.
-    #[allow(clippy::too_many_arguments)]
     fn search_child(
         &mut self,
         position: &mut Position,
-        ply: usize,
+        node: &MoveSearch,
         alpha: i32,
-        beta: i32,
-        pv_node: bool,
-        reduction_context: LateMoveReductionContext,
-        #[cfg(janus_search_stats)] lmr_correction_cp: u32,
+        searched: u16,
+        child_depth: i32,
+        reduction: i32,
     ) -> Option<i32> {
-        let child_depth = reduction_context.child_depth;
-        if reduction_context.searched == 0 {
+        let MoveSearch {
+            ply,
+            beta,
+            pv_node,
+            #[cfg(janus_search_stats)]
+            lmr_correction_cp,
+            ..
+        } = *node;
+        if searched == 0 {
             return self
                 .negamax(
                     position,
                     child_depth,
-                    -beta,
-                    -alpha,
+                    (-beta, -alpha),
                     ply + 1,
                     pv_node,
                     false,
                 )
                 .map(|value| -value);
         }
-        let reduction = late_move_reduction_for(reduction_context);
         // A zero-depth reduced probe enters quiescence.
         let reduced_depth = (child_depth - reduction).max(0);
         #[cfg(janus_search_stats)]
@@ -1291,8 +1417,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             .negamax(
                 position,
                 reduced_depth,
-                -alpha - 1,
-                -alpha,
+                (-alpha - 1, -alpha),
                 ply + 1,
                 false,
                 false,
@@ -1315,8 +1440,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                     .negamax(
                         position,
                         child_depth,
-                        -alpha - 1,
-                        -alpha,
+                        (-alpha - 1, -alpha),
                         ply + 1,
                         false,
                         false,
@@ -1345,7 +1469,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         if let Some(value) = candidate {
             if value > alpha && value < beta {
                 candidate = self
-                    .negamax(position, child_depth, -beta, -alpha, ply + 1, true, false)
+                    .negamax(position, child_depth, (-beta, -alpha), ply + 1, true, false)
                     .map(|full| -full);
             }
         }
@@ -1386,7 +1510,8 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             self.null_move_verifications = self.null_move_verifications.saturating_add(1);
         }
 
-        let verification = self.negamax(position, reduced_depth, beta - 1, beta, ply, false, false);
+        let verification =
+            self.negamax(position, reduced_depth, (beta - 1, beta), ply, false, false);
         self.null_move_pruning_min_ply = previous_min_ply;
         verification.map(|value| value >= beta)
     }
@@ -1433,14 +1558,23 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             self.singular_verifications = self.singular_verifications.saturating_add(1);
         }
 
+        // The parent is still iterating its ordered moves. A deeper ply
+        // can verify another exclusion while this one is active.
+        std::mem::swap(
+            &mut self.order_scratch[ply],
+            &mut self.verification_scratch[ply],
+        );
         let verification = self.negamax(
             position,
             verification_depth,
-            singular_beta - 1,
-            singular_beta,
+            (singular_beta - 1, singular_beta),
             ply,
             false,
             false,
+        );
+        std::mem::swap(
+            &mut self.order_scratch[ply],
+            &mut self.verification_scratch[ply],
         );
         self.excluded_moves[ply] = previous_excluded;
         verification
@@ -1473,72 +1607,53 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     /// # Arguments
     ///
     /// * `position` - position to probe, restored before returning
-    /// * `depth` - remaining full-width depth at the node
-    /// * `beta` - upper search bound from the moving side's view
-    /// * `ply` - distance from the search root
-    /// * `static_eval` - static evaluation at the node (never a sentinel here)
-    /// * `tt_move` - transposition best move used only for candidate ordering
+    /// * `node` - full-depth node before internal iterative reduction
     /// * `tt_score` - decoded transposition score, if any
-    /// * `tt_key` - transposition key used to store a confirmed cutoff bound
-    ///
-    /// # Returns
-    ///
-    /// [`ProbcutOutcome::Cutoff`] when a `ProbCut` cutoff prunes the node,
-    /// [`ProbcutOutcome::Continue`] when no cutoff applies and the ordinary
-    /// search must continue, or [`ProbcutOutcome::Interrupted`] when the search
-    /// was interrupted.
-    // Each argument is a per-node value the negamax caller already has in hand; a struct
-    // would only be built per node to be unpacked again here.
-    #[allow(clippy::too_many_arguments)]
     fn probcut(
         &mut self,
         position: &mut Position,
-        depth: i32,
-        beta: i32,
-        ply: usize,
-        static_eval: i32,
-        tt_move: Option<Move>,
+        node: &MoveSearch,
         tt_score: Option<i32>,
-        tt_key: u64,
-    ) -> ProbcutOutcome {
+    ) -> PruneOutcome {
+        let MoveSearch {
+            beta,
+            ply,
+            static_eval,
+            tt_move,
+            ..
+        } = *node;
         debug_assert_ne!(static_eval, NO_STATIC_SCORE);
         let probcut_beta = beta + PROBCUT_MARGIN;
         // A trusted transposition score below the raised bound means the node is
         // unlikely to reach probcut_beta, so skip the attempt entirely.
         if tt_score.is_some_and(|score| score < probcut_beta) {
-            return ProbcutOutcome::Continue;
+            return PruneOutcome::Continue;
         }
         let mut moves = std::mem::take(&mut self.move_scratch[ply]);
         let mut ordered = std::mem::take(&mut self.order_scratch[ply]);
         position.legal_tactical_moves_into(&mut moves);
         self.order_moves(position, &moves, tt_move, ply, &mut ordered);
         self.move_scratch[ply] = moves;
-        let outcome = self.search_probcut_candidates(
-            position,
-            depth,
-            beta,
-            ply,
-            static_eval,
-            tt_key,
-            &ordered,
-        );
+        let outcome = self.search_probcut_candidates(position, node, &ordered);
         self.order_scratch[ply] = ordered;
         outcome
     }
 
     /// Searches the ordered tactical list to confirm a `ProbCut` bound.
-    // The bound and depth parameters are the same values used by the caller.
-    #[allow(clippy::too_many_arguments)]
     fn search_probcut_candidates(
         &mut self,
         position: &mut Position,
-        depth: i32,
-        beta: i32,
-        ply: usize,
-        static_eval: i32,
-        tt_key: u64,
+        node: &MoveSearch,
         candidates: &[OrderedMove],
-    ) -> ProbcutOutcome {
+    ) -> PruneOutcome {
+        let MoveSearch {
+            depth,
+            beta,
+            ply,
+            static_eval,
+            tt_key,
+            ..
+        } = *node;
         let probcut_beta = beta + PROBCUT_MARGIN;
         let probcut_depth = (depth - PROBCUT_REDUCTION).max(0);
         // A capture must plausibly recover probcut_beta from the static eval.
@@ -1549,7 +1664,6 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             if exchange < see_threshold {
                 continue;
             }
-            let move_context = continuation_target(position, mv);
             #[allow(clippy::expect_used)] // Invariant: Legal generator emitted an applicable move.
             let undo = position
                 .make_move(mv)
@@ -1557,7 +1671,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             if self.incremental_evaluator {
                 self.evaluator.move_played(position, mv, undo, ply + 1);
             }
-            self.path_context[ply + 1] = move_context;
+            self.path_context[ply + 1] = piece_square_target(undo.moved_piece(), mv);
             self.first_quiet_predecessor[ply + 1] = false;
             #[cfg(test)]
             {
@@ -1571,9 +1685,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                     -probcut_beta + 1,
                     ply + 1,
                     0,
-                    true,
                     false,
-                    None,
                 )
                 .map(|score| -score);
             if let Some(score) = value {
@@ -1582,8 +1694,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                         .negamax(
                             position,
                             probcut_depth,
-                            -probcut_beta,
-                            -probcut_beta + 1,
+                            (-probcut_beta, -probcut_beta + 1),
                             ply + 1,
                             false,
                             false,
@@ -1593,7 +1704,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
             }
             position.unmake_move(mv, undo);
             let Some(value) = value else {
-                return ProbcutOutcome::Interrupted;
+                return PruneOutcome::Interrupted;
             };
             if value >= probcut_beta && !is_decisive(value) {
                 let store_depth = depth_u16(probcut_depth + 1);
@@ -1612,10 +1723,10 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
                 {
                     self.probcut_cutoffs = self.probcut_cutoffs.saturating_add(1);
                 }
-                return ProbcutOutcome::Cutoff(value - (probcut_beta - beta));
+                return PruneOutcome::Cutoff(value - (probcut_beta - beta));
             }
         }
-        ProbcutOutcome::Continue
+        PruneOutcome::Continue
     }
 
     /// Used for comparing a static score with the nearest valid same-side

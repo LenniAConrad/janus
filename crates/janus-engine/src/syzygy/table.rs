@@ -6,7 +6,7 @@
 //! table, validating every offset against the file length before reading
 //! and every structural size against fixed bounds, and leaves behind owned
 //! decoding vectors and validated offsets for the sparse index, block lengths
-//! and compressed data. Those regions are read only when probing.
+//! and compressed data. Only the header prefix is read ahead on disk.
 
 // Bytes from table files and the helper process are untrusted: parse errors
 // are `Err`, never a panic. Tests keep their unwraps.
@@ -178,15 +178,38 @@ impl LoadedTable {
     }
 }
 
+/// A transient prefix covers most disk headers, including the symbol trees.
+const HEADER_PREFIX_BYTES: usize = 64 * 1024;
+
 /// Cursor performing bounded sequential reads over a table file.
 struct Reader<'a> {
     /// Used for issuing validated positional reads.
     file: &'a BoundedFile,
+    /// Full borrowed memory backing or one bounded disk read.
+    prefix: Cow<'a, [u8]>,
     /// Used for tracking the absolute offset of the next read.
     pos: u64,
 }
 
 impl<'a> Reader<'a> {
+    fn new(file: &'a BoundedFile) -> Result<Self, SyzygyError> {
+        let length = usize::try_from(file.byte_len()).unwrap_or(usize::MAX);
+        let prefix = match file.memory_slice(0, length) {
+            Some(bytes) => Cow::Borrowed(bytes),
+            None => Cow::Owned(file.read_vec_at(0, length.min(HEADER_PREFIX_BYTES))?),
+        };
+        Ok(Self {
+            file,
+            prefix,
+            pos: 0,
+        })
+    }
+
+    fn buffered(prefix: &[u8], offset: u64, length: usize) -> Option<&[u8]> {
+        let start = usize::try_from(offset).ok()?;
+        prefix.get(start..start.checked_add(length)?)
+    }
+
     /// Used for reading a fixed-width stack buffer and advancing only after success.
     /// The file validates the entire range before reading; an invalid range
     /// or I/O failure leaves the cursor unchanged.
@@ -196,7 +219,11 @@ impl<'a> Reader<'a> {
     /// Returns [`SyzygyError`] when fewer than `N` bytes remain or I/O fails.
     fn array<const N: usize>(&mut self) -> Result<[u8; N], SyzygyError> {
         let mut bytes = [0; N];
-        self.file.read_exact_at(self.pos, &mut bytes)?;
+        if let Some(source) = Self::buffered(&self.prefix, self.pos, N) {
+            bytes.copy_from_slice(source);
+        } else {
+            self.file.read_exact_at(self.pos, &mut bytes)?;
+        }
         self.pos += N as u64;
         Ok(bytes)
     }
@@ -226,9 +253,7 @@ impl<'a> Reader<'a> {
 
     /// Used for reading a checked byte run and advancing only after a successful read.
     ///
-    /// Buffered tables lend their immutable bytes directly to the decoder;
-    /// disk tables retain the bounded, fallibly allocated positional read.
-    /// The borrow is tied to the file, so further cursor reads remain possible.
+    /// Reads beyond the prefix still use a bounded, fallible positional read.
     ///
     /// # Arguments
     ///
@@ -242,8 +267,8 @@ impl<'a> Reader<'a> {
     ///
     /// Returns [`SyzygyError`] for an invalid range, allocation refusal or I/O
     /// failure, with the cursor unchanged.
-    fn bytes(&mut self, length: usize) -> Result<Cow<'a, [u8]>, SyzygyError> {
-        let bytes = match self.file.memory_slice(self.pos, length) {
+    fn bytes(&mut self, length: usize) -> Result<Cow<'_, [u8]>, SyzygyError> {
+        let bytes = match Self::buffered(&self.prefix, self.pos, length) {
             Some(bytes) => Cow::Borrowed(bytes),
             None => Cow::Owned(self.file.read_vec_at(self.pos, length)?),
         };
@@ -350,10 +375,7 @@ pub(crate) fn load_table(
     if file.byte_len() % 64 != 16 {
         return Err(SyzygyError::new("table length is not 64k+16 bytes"));
     }
-    let mut reader = Reader {
-        file: &file,
-        pos: 0,
-    };
+    let mut reader = Reader::new(&file)?;
     check_magic_and_layout(&mut reader, kind, meta)?;
 
     let shape = Shape::of(kind, meta);
@@ -392,6 +414,34 @@ pub(crate) fn load_table(
         pairs,
         map,
     })
+}
+
+/// Fields spanning the prefix boundary must be read as a whole. A failed
+/// fallback must leave the cursor in place and never try a disk read.
+#[cfg(test)]
+#[test]
+#[allow(clippy::unwrap_used)]
+fn disk_header_fields_crossing_the_prefix_are_bounded() {
+    use super::file::HandlePool;
+    use std::sync::Arc;
+    let dir = super::tests::Directory::new("header-boundary");
+    let path = dir.0.join("header");
+    let mut bytes = vec![0; HEADER_PREFIX_BYTES - 2];
+    bytes.extend_from_slice(&[11, 12, 13, 14, 15, 16]);
+    std::fs::write(&path, bytes).unwrap();
+    let pool = Arc::new(HandlePool::default());
+    let file = BoundedFile::open(&path.into(), 1, &pool, 0).unwrap();
+    let mut reader = Reader::new(&file).unwrap();
+    reader.pos = HEADER_PREFIX_BYTES as u64 - 2;
+    assert_eq!(reader.array::<4>().unwrap(), [11, 12, 13, 14]);
+    assert_eq!(reader.u16_le().unwrap(), u16::from_le_bytes([15, 16]));
+    reader.pos = HEADER_PREFIX_BYTES as u64 - 1;
+    assert_eq!(&*reader.bytes(4).unwrap(), &[12, 13, 14, 15]);
+    let before = reader.pos;
+    assert!(reader.u16_le().is_err());
+    assert!(reader.bytes(usize::MAX).is_err());
+    assert_eq!(reader.pos, before);
+    assert_eq!(pool.read_count(), 4);
 }
 
 /// Used for checking the four magic bytes and the layout byte against the
@@ -572,7 +622,13 @@ fn read_dtz_map(
     }
     let map_length = usize::try_from(reader.pos - map_start)
         .map_err(|_| SyzygyError::new("DTZ map exceeds address space"))?;
-    let map = reader.file.read_vec_at(map_start, map_length)?;
+    let map = if let Some(bytes) = Reader::buffered(&reader.prefix, map_start, map_length) {
+        let mut map = super::file::zeroed_read_buffer(map_length)?;
+        map.copy_from_slice(bytes);
+        map
+    } else {
+        reader.file.read_vec_at(map_start, map_length)?
+    };
     reader.align_even();
     Ok(map)
 }

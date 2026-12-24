@@ -168,10 +168,10 @@ choose a different working directory from your terminal, so use an absolute
 path. `Eval File` loads the network while `setoption` is handled, so a large
 network delays the following `readyok` until it has been read; wait for it
 rather than assuming the engine has hung. `readyok` is an acknowledgement,
-**not a model-load success flag**. Read the `info string` load messages. A
-Stockfish-format network is also reported with its SHA-256
-(`info string Eval File sha256 ...`), and a file whose `nn-<digits>` name does
-not match that digest draws a warning; see [NETWORKS.md](NETWORKS.md). The
+**not a model-load success flag**. Read the `info string` load messages.
+All four NNUE families report the file's SHA-256 after a successful load
+(`info string Eval File sha256 ...`). A mismatch between an `nn-<digits>`
+name and that digest draws a warning. See [NETWORKS.md](NETWORKS.md). The
 developer command `eval` reports a static score with the active evaluator name
 when the position and evaluator request are valid; it refuses to score an
 unresolved request.

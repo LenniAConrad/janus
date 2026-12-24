@@ -119,7 +119,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
     ) -> i32 {
         let entry = if self.cache_position_scores {
             let entry = self.eval_cache.entry(key);
-            if let Some(score) = entry.score(key) {
+            if let Some(score) = entry.score() {
                 return score;
             }
             Some(entry)
@@ -133,7 +133,7 @@ impl<E: SearchEvaluator> SearchContext<'_, E> {
         };
         let score = clamp_static_score(raw);
         if let Some(entry) = entry {
-            entry.store(key, score);
+            entry.store(score);
         }
         score
     }

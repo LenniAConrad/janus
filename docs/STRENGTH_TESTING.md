@@ -18,10 +18,9 @@ Nothing else counts. In particular:
   both sides do the same work, but it never establishes a gain: a change that
   adds nodes per second or spends time differently looks identical there.
   Fixed-node screens may rank and may close an idea; they never promote one.
-- A **speed-only** change whose output is byte-identical needs no match. It
-  needs the `bench` signature to be unchanged (`go perft` and `bench` are
-  specified in [COMMANDS.md](COMMANDS.md)) and a timed A/B comparison of
-  nodes per second.
+- A **speed-only** change needs a [maintenance match](#maintenance-matches),
+  unchanged [`bench` results](COMMANDS.md#bench) and a timed A/B comparison
+  of nodes per second.
 - A number nobody has audited is not evidence. Before quoting a result, count
   the **distinct games and distinct openings** in the PGN, and read the options
   each engine really ran with out of the recorded command line. A harness once
@@ -32,6 +31,28 @@ Nothing else counts. In particular:
 - **No peeking.** A fixed game budget is read once, at the end. A sequential
   test is read at the boundaries it was designed for. Stopping a fixed-budget
   run the first time it looks good inflates the false-positive rate.
+
+## Maintenance matches
+
+Before changing the engine, reproduce the issue or measure the cost on
+the current build. Write down what would count as an improvement and
+what would cause rejection. Build a separate candidate and repeat the
+measurement under the same conditions. For example, count allocation
+requests for an allocator change. A claim about peak memory needs a
+peak memory measurement.
+
+Before adopting the candidate, play at least **200 clocked games** against
+the previous build. Use at least **100 distinct openings**, each played
+with both colours. Declare the game budget, book range, settings, clock
+and rejection criteria before starting. Keep the binaries or their
+digests, commands and PGN. Verify the openings, moves and results. Report
+wins, draws, losses, any crashes or clock losses, and an interval that
+keeps opening pairs together.
+
+This match screens for regressions. An inconclusive score cannot establish
+a benefit or prove equal strength. Require independent evidence for the
+maintenance change. Changes to playing strength still follow the reference
+control below.
 
 ## The reference control
 

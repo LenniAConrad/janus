@@ -42,17 +42,17 @@ impl Position {
         if target.file() == mv.from().file() {
             return true;
         }
-        let delta = if target.file() > mv.from().file() {
-            1
-        } else {
-            -1
-        };
-        let mut file = mv.from().file() as i8 + delta;
+        let mut file = mv.from().file();
         // The final square is checked after the complete castle is made. Here
         // we test only genuinely traversed intermediate squares with the king's
         // source vacated and the rook still on its source when possible.
-        while file != target.file() as i8 {
-            let Some(transit) = Square::from_file_row(file as u8, mv.from().row()) else {
+        while file.abs_diff(target.file()) > 1 {
+            if file < target.file() {
+                file += 1;
+            } else {
+                file -= 1;
+            }
+            let Some(transit) = Square::from_file_row(file, mv.from().row()) else {
                 return false;
             };
             let mut probe = self.clone();
@@ -67,7 +67,6 @@ impl Position {
             if probe.is_square_attacked(transit, moving.color.opposite()) {
                 return false;
             }
-            file += delta;
         }
         true
     }
@@ -396,15 +395,7 @@ impl Position {
 
     /// Visits the side's pieces of this kind in ascending square order.
     fn piece_squares(&self, color: Color, kind: PieceKind) -> impl Iterator<Item = Square> {
-        let mut pieces = self.piece_bitboard(Piece::new(color, kind));
-        std::iter::from_fn(move || {
-            if pieces == 0 {
-                return None;
-            }
-            let square = Square::new(pieces.trailing_zeros() as u8).unwrap();
-            pieces &= pieces - 1;
-            Some(square)
-        })
+        Square::in_bitboard(self.piece_bitboard(Piece::new(color, kind)))
     }
 
     /// Used for appending pawn pushes, captures, en passant, and all

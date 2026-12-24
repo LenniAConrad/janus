@@ -20,7 +20,7 @@ import package_release as packager
 
 DATE = "2026-10-04"
 EPOCH = 1791072000  # 2026-10-04T00:00:00Z
-# The exported README's sentence the packer reads the release date from.
+# The historical README is part of the fixed input for the pinned archive digests.
 README = f"# Janus\n\nThis source snapshot is release `{DATE}`. Janus releases are dated.\n"
 X86_64_ELF, AARCH64_ELF = 62, 183
 X86_64_PE, ARM64_PE = 0x8664, 0xAA64
@@ -221,6 +221,11 @@ class PackageTest(unittest.TestCase):
                 packager.architectures(truncated, system)
         with self.assertRaisesRegex(packager.PackageError, "no PE signature"):
             packager.architectures(b"MZ" + bytes(0x3A) + (2).to_bytes(4, "little"), "windows")
+
+    def test_candidate_readme_names_the_source_date(self) -> None:
+        candidate = README.replace("This source snapshot is", "Source for")
+        (self.tree / "README.md").write_text(candidate, encoding="utf-8")
+        self.pack("out", linux_x86_64_avx2=self.linux)
 
     def test_a_tree_of_another_release_date_is_refused(self) -> None:
         (self.tree / "README.md").write_text(README.replace(DATE, "2026-10-05"), encoding="utf-8")

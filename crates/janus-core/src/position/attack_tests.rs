@@ -759,3 +759,32 @@ fn castle_transit_check_on_an_empty_source_panics_in_debug_builds() {
     let to = Square::from_file_row(4, 3).unwrap();
     let _ = position.castle_transit_is_safe(Move::new(from, to, None));
 }
+
+/// Test the placement primitive independently of move legality. Each piece
+/// kind of each color should match separate removal and placement, including
+/// the pawn key and cached king locations, in both directions.
+#[test]
+fn relocation_matches_remove_and_place_for_each_piece_and_empty_square() {
+    let root = Position::start();
+    for index in 0..64 {
+        let from = Square::new(index).unwrap();
+        let Some(piece) = root.piece_at(from) else {
+            continue;
+        };
+        for target in 0..64 {
+            let to = Square::new(target).unwrap();
+            if root.piece_at(to).is_some() {
+                continue;
+            }
+            let mut reference = root.clone();
+            assert_eq!(reference.take(from), Some(piece));
+            reference.put(piece, to);
+
+            let mut actual = root.clone();
+            actual.relocate(piece, from, to);
+            assert_eq!(actual, reference, "{from} to {to}");
+            actual.relocate(piece, to, from);
+            assert_eq!(actual, root, "{to} back to {from}");
+        }
+    }
+}

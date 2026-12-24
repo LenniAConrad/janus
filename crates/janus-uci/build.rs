@@ -103,8 +103,34 @@ fn development_revision() -> String {
     revision
 }
 
+/// Select the optional SMALLNNUE input. Cargo runs this script in the
+/// package directory, while Make paths start at the workspace root.
+fn embedded_network() {
+    println!("cargo:rustc-check-cfg=cfg(janus_embedded_nnue)");
+    println!("cargo:rerun-if-env-changed=JANUS_EMBED_NNUE");
+    let Some(name) = env::var_os("JANUS_EMBED_NNUE").filter(|s| !s.is_empty()) else {
+        return;
+    };
+    println!("cargo:rerun-if-env-changed=JANUS_DEFAULT_EVAL_FILE");
+    assert!(
+        env::var_os("JANUS_DEFAULT_EVAL_FILE")
+            .unwrap_or_default()
+            .is_empty(),
+        "choose either an embedded network or a runtime default path"
+    );
+    let package = env::current_dir().expect("cannot resolve package directory");
+    let file = package.join("../..").join(name);
+    let path = file.to_str().expect("EMBED_NNUE path must be UTF-8");
+    assert!(!path.contains(['\r', '\n']), "invalid EMBED_NNUE path");
+    assert!(file.is_file(), "EMBED_NNUE must name a regular file");
+    println!("cargo:rerun-if-changed={path}");
+    println!("cargo:rustc-env=JANUS_EMBEDDED_PATH={path}");
+    println!("cargo:rustc-cfg=janus_embedded_nnue");
+}
+
 /// Emits compile-time identity and watches the inputs for the next Cargo invocation.
 fn main() {
+    embedded_network();
     println!("cargo:rustc-check-cfg=cfg(janus_uci_tuning)");
     if env::var_os("CARGO_FEATURE_RESEARCH_UCI_TUNING").is_some() {
         // Public snapshots omit the tuning directory. Watch its parent so

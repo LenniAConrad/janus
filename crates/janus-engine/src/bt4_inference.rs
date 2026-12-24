@@ -16,7 +16,7 @@
 //!
 //! This file holds the public surface: the model metadata and prediction types,
 //! the [`Bt4Network`] handle with its backend selection, GPU admission and
-//! `Evaluator` implementation, and the fixed architecture dimensions. The typed
+//! `MctsEvaluator` implementation, and the fixed architecture dimensions. The typed
 //! parameter set and its loader are in `weights`, the slice-level dense,
 //! activation, normalization and attention kernels in `kernels`, and the
 //! activation workspace with the body, policy and value passes in `forward`.
@@ -43,7 +43,7 @@ use crate::bt4_gpu::{Bt4Backend, Bt4BackendStatus};
 use crate::bt4_gpu::{
     Bt4GpuClient, Bt4GpuError, INPUT_FLOATS as GPU_INPUT_FLOATS, POLICY_FLOATS as GPU_POLICY_FLOATS,
 };
-use crate::evaluator::{Evaluator, PolicyValue};
+use crate::evaluator::{Evaluator, MctsEvaluator, PolicyValue};
 use crate::history_window::HistoryWindow;
 use crate::loader_error::try_filled_vec;
 use forward::{run_body, run_policy, run_value, Workspace};
@@ -267,41 +267,6 @@ impl Bt4Network {
             prediction_failures: 0,
             first_prediction_failure: None,
         })
-    }
-
-    /// Used for opening the pinned model and selecting CPU or persistent
-    /// `OpenCL` execution.
-    ///
-    /// `Auto` attempts the helper and records an observable CPU fallback reason
-    /// if process startup, model upload, or numerical admission fails. An
-    /// explicit NVIDIA, AMD, or Intel request returns an error instead of
-    /// silently changing backend. Every GPU candidate must agree with scalar CPU
-    /// inference on complete zero-input and start-position policy/WDL predictions
-    /// before it is admitted.
-    ///
-    /// # Arguments
-    ///
-    /// * `path` - model container path
-    /// * `backend` - execution backend selection policy
-    /// * `device` - zero-based vendor-local device index
-    ///
-    /// # Returns
-    ///
-    /// Network whose backend status reports the admitted execution backend.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Bt4Error`] for the same model failures as [`Self::load`]. An
-    /// explicitly selected GPU also returns [`Bt4ErrorKind::Backend`] when its
-    /// helper is unavailable, malformed, times out, or fails admission.
-    pub fn load_with_backend(
-        path: impl AsRef<Path>,
-        backend: Bt4Backend,
-        device: usize,
-    ) -> Result<Self, Bt4Error> {
-        let mut network = Self::load(path)?;
-        network.configure_backend(backend, device)?;
-        Ok(network)
     }
 
     /// Used for retrieving validated executable model metadata.
@@ -563,37 +528,6 @@ impl Bt4Network {
             .map_err(|error| encoding_error(&error))?;
         let wdl = self.run_workspace()?;
         self.owned_prediction(wdl)
-    }
-
-    /// Used for evaluating one position and extracting logits for only its
-    /// legal moves.
-    ///
-    /// This is the normal MCTS entry point. It avoids allocating or copying the
-    /// full 1,858-entry compressed policy.
-    ///
-    /// # Arguments
-    ///
-    /// * `position` - position to encode and evaluate
-    /// * `legal_moves` - legal moves whose logits are gathered
-    ///
-    /// # Returns
-    ///
-    /// Shared MCTS policy/value output built from the WDL head and the
-    /// gathered legal-move logits.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Bt4Error`] if encoding or legal-policy gathering fails, or
-    /// inference produces a non-finite policy logit or WDL probability.
-    pub fn predict_policy_value(
-        &mut self,
-        position: &Position,
-        legal_moves: &[Move],
-    ) -> Result<PolicyValue, Bt4Error> {
-        encode_lc0_fen_position_into(position, &mut self.workspace.encoded)
-            .map_err(|error| encoding_error(&error))?;
-        let wdl = self.run_workspace()?;
-        self.policy_value(position, legal_moves, wdl)
     }
 
     /// Used for validating encoded planes and running the shared body plus
@@ -964,7 +898,9 @@ impl Evaluator for Bt4Network {
         self.predict_position(position)
             .map_or(0, |prediction| value_to_centipawns(prediction.value))
     }
+}
 
+impl MctsEvaluator for Bt4Network {
     /// Used for returning full BT4 policy/value output for MCTS expansion.
     ///
     /// # Arguments

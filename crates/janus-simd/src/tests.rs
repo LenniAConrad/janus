@@ -30,6 +30,10 @@ use super::QUAD_OUTPUTS;
 /// `avx2`, and no vector vocabulary at all for `scalar`.
 #[test]
 fn active_backend_name_matches_compiled_lane_width() {
+    assert_eq!(
+        super::Active::PREFERS_PADDED_INPUT,
+        super::ACTIVE_BACKEND_NAME != "scalar"
+    );
     #[cfg(all(target_arch = "x86_64", target_feature = "avx2"))]
     {
         let expected = match super::LANES {
@@ -284,6 +288,38 @@ fn acc16_kernels_equal_the_i32_kernels_inside_the_i16_range() {
             products,
             "combined, length {length}"
         );
+    }
+}
+
+/// Exercise both saturation directions, the clip boundaries and every
+/// possible product, including products that exceed signed 16-bit range.
+#[test]
+fn combined_bytes_match_wide_sums_at_saturation_and_clip_boundaries() {
+    let mut pairs: Vec<_> = (0_i16..=255).map(|v| (v, 0)).collect();
+    pairs.extend([
+        (i16::MIN, i16::MIN),
+        (i16::MAX, i16::MAX),
+        (i16::MIN, i16::MAX),
+        (i16::MAX, 1),
+        (i16::MIN, -1),
+        (255, 1),
+        (-1, 256),
+    ]);
+    let (a, b): (Vec<_>, Vec<_>) = pairs.iter().copied().unzip();
+    let mut actual = vec![0; pairs.len()];
+    for &(x, y) in &pairs {
+        let low = (i32::from(x) + i32::from(y)).clamp(0, 255);
+        super::Active::acc16_combined_clipped_bytes_into(
+            &vec![x; pairs.len()],
+            &vec![y; pairs.len()],
+            &a,
+            &b,
+            &mut actual,
+        );
+        for (&byte, &(u, v)) in actual.iter().zip(&pairs) {
+            let high = (i32::from(u) + i32::from(v)).clamp(0, 255);
+            assert_eq!(i32::from(byte), low * high / 512, "{x}+{y}, {u}+{v}");
+        }
     }
 }
 

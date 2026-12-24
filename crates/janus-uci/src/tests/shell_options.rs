@@ -1080,6 +1080,33 @@ fn eval_auto_selects_a_loaded_compact_file_in_both_orders() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[test]
+fn compact_digest_covers_validated_bytes_only() {
+    let path =
+        std::env::temp_dir().join(format!("janus-compact-digest-{}.nnue", std::process::id()));
+    write_option_admission_model(&path);
+    let script = format!(
+        "setoption name Eval File value {}\nisready\nquit\n",
+        path.display()
+    );
+    let bytes = option_admission_model_bytes();
+    let digest = janus_engine::sha256::hex(&janus_engine::sha256::digest(&bytes));
+    let loaded = run_script(&script);
+    assert_eq!(
+        loaded
+            .matches(&format!("info string Eval File sha256 {digest}\n"))
+            .count(),
+        1,
+        "{loaded}"
+    );
+
+    std::fs::write(&path, &bytes[..bytes.len() - 1]).unwrap();
+    let refused = run_script(script);
+    std::fs::remove_file(path).unwrap();
+    assert!(refused.contains("failed to load Eval File"), "{refused}");
+    assert!(!refused.contains("Eval File sha256"), "{refused}");
+}
+
 /// Used for verifying the optional CURRENT/BIG integration; an explicit
 /// override must name a real file.
 ///
@@ -1348,6 +1375,58 @@ fn option_failures_distinguish_evaluator_selection_from_model_file_recovery() {
     std::fs::remove_file(path).unwrap();
 }
 
+#[cfg(not(janus_embedded_nnue))]
+#[test]
+fn unconfigured_binary_starts_on_classical() {
+    if !crate::options::DEFAULT_EVAL_FILE.is_empty() {
+        return;
+    }
+    let mut output = Vec::new();
+    crate::cli::run(std::io::Cursor::new(b"isready\neval\nquit\n"), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.starts_with("readyok\ninfo string eval "), "{text}");
+    assert!(text.ends_with("evaluator Classical\n"), "{text}");
+}
+
+#[cfg(janus_embedded_nnue)]
+#[test]
+fn embedded_network_is_lazy_and_can_be_cleared_and_restored() {
+    let bytes = include_bytes!(env!("JANUS_EMBEDDED_PATH"));
+    let digest = janus_engine::sha256::hex(&janus_engine::sha256::digest(bytes));
+    let script = "uci\nsetoption name Eval value Classical\nisready\neval\n\
+         setoption name Eval value Auto\nisready\neval\nucinewgame\neval\n\
+         setoption name Eval File value <empty>\neval\n\
+         setoption name Eval File value <embedded>\neval\nquit\n";
+    let mut output = Vec::new();
+    crate::cli::run(std::io::Cursor::new(script.as_bytes()), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.contains("option name Eval File type string default <embedded>\n"));
+    let first = text.split_once("evaluator Classical\n").unwrap().0;
+    assert!(!first.contains("Eval File sha256"), "{text}");
+    assert_eq!(
+        text.matches(&format!("info string Eval File sha256 {digest}\n"))
+            .count(),
+        2,
+        "{text}"
+    );
+    let evaluators: Vec<_> = text
+        .lines()
+        .filter_map(|line| line.strip_prefix("info string eval "))
+        .map(|line| line.split_whitespace().next_back().unwrap())
+        .collect();
+    assert_eq!(
+        evaluators,
+        [
+            "Classical",
+            "SMALLNNUE",
+            "SMALLNNUE",
+            "Classical",
+            "SMALLNNUE"
+        ],
+        "{text}"
+    );
+}
+
 #[test]
 fn default_eval_file_is_loaded_once_and_explicit_options_take_precedence() {
     let path =
@@ -1443,4 +1522,34 @@ fn disabled_model_formats_name_the_required_build_feature() {
         assert!(text.contains("readyok"), "{text}");
     }
     std::fs::remove_file(path).unwrap();
+}
+
+/// Shared compact weights must produce the engine's integer score even when
+/// adding 0.5 in single precision would round across an integer boundary.
+#[test]
+fn compact_uci_scores_match_the_model_at_rounding_boundaries() {
+    let position = Position::default();
+    let mut bytes = option_admission_model_bytes();
+    let bias = bytes.len() - 4;
+    for (raw, expected) in [
+        (f32::from_bits(0.5_f32.to_bits() - 1), 0),
+        (0.5, 1),
+        (-0.5, 0),
+        (8_388_609.0, 8_388_609),
+        (-8_388_609.0, -8_388_609),
+    ] {
+        // All weights are zero and the scale is one, so only the bias contributes.
+        bytes[bias..].copy_from_slice(&raw.to_le_bytes());
+        let mut model = CompactNnue::from_bytes(&bytes).unwrap();
+        assert_eq!(
+            janus_engine::Evaluator::evaluate(&mut model, &position),
+            expected
+        );
+        let mut evaluator = JanusEvaluator::CompactNnue(Arc::new(model));
+        assert_eq!(
+            evaluator.evaluate_with_raw(&position),
+            (expected, expected),
+            "{raw}"
+        );
+    }
 }

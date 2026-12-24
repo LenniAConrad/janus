@@ -11,7 +11,8 @@
 // Production code in this file has no panicking unwrap or expect; tests keep theirs.
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-use super::{FILE_A, FILE_H};
+use super::FILE_A;
+pub(super) use janus_core::non_sliding_attacks::{knight_attacks, pawn_attack_mask};
 use janus_core::{Color, Square};
 
 /// Used for converting a square to a zero-based rank increasing toward
@@ -43,10 +44,25 @@ pub(super) fn relative_rank(color: Color, square: Square) -> i32 {
 ///
 /// Maximum of the file and row distances.
 pub(super) fn king_distance(first: Square, second: Square) -> i32 {
-    (i32::from(first.file()) - i32::from(second.file()))
-        .abs()
-        .max((i32::from(first.row()) - i32::from(second.row())).abs())
+    i32::from(KING_DISTANCE[usize::from(first.index())][usize::from(second.index())])
 }
+
+/// One row per king square, shared by minor activity and passed pawns.
+static KING_DISTANCE: [[u8; 64]; 64] = {
+    let mut distances = [[0; 64]; 64];
+    let mut from = 0_u8;
+    while from < 64 {
+        let mut to = 0_u8;
+        while to < 64 {
+            let dx = (from % 8).abs_diff(to % 8);
+            let dy = (from / 8).abs_diff(to / 8);
+            distances[from as usize][to as usize] = if dx > dy { dx } else { dy };
+            to += 1;
+        }
+        from += 1;
+    }
+    distances
+};
 
 /// Used for testing whether two squares lie on the same broad board flank.
 ///
@@ -91,32 +107,6 @@ pub(super) fn king_ring(king: Square) -> u64 {
     adjacent
 }
 
-/// Used for building every pseudo-legal knight destination from one square.
-///
-/// # Arguments
-///
-/// * `square` - knight's square
-///
-/// # Returns
-///
-/// Bitboard of the up to eight knight-move targets on the board.
-pub(super) fn knight_attacks(square: Square) -> u64 {
-    /// Used for enumerating the eight file/row offsets of a knight move.
-    const OFFSETS: [(i8, i8); 8] = [
-        (-2, -1),
-        (-2, 1),
-        (-1, -2),
-        (-1, 2),
-        (1, -2),
-        (1, 2),
-        (2, -1),
-        (2, 1),
-    ];
-    OFFSETS.iter().fold(0, |bits, &(file, row)| {
-        bits | square_offset(square, file, row).map_or(0, Square::bit)
-    })
-}
-
 /// Used for building diagonal slider attacks through the first occupied
 /// square per ray.
 ///
@@ -130,7 +120,7 @@ pub(super) fn knight_attacks(square: Square) -> u64 {
 /// Bitboard of attacked squares on all four diagonals, including each ray's
 /// first blocker.
 pub(super) fn diagonal_attacks(square: Square, occupancy: u64) -> u64 {
-    janus_core::sliding_attacks::bishop_attacks(square.index(), occupancy)
+    janus_core::sliding_attacks::bishop_attacks(square, occupancy)
 }
 
 /// Used for building diagonal slider attacks by walking each ray by hand.
@@ -167,7 +157,7 @@ pub(super) fn ray_walk_diagonal_attacks(square: Square, occupancy: u64) -> u64 {
 /// Bitboard of attacked squares on the file and rank, including each ray's
 /// first blocker.
 pub(super) fn orthogonal_attacks(square: Square, occupancy: u64) -> u64 {
-    janus_core::sliding_attacks::rook_attacks(square.index(), occupancy)
+    janus_core::sliding_attacks::rook_attacks(square, occupancy)
 }
 
 /// Used for building orthogonal slider attacks by walking each ray by hand.
@@ -215,26 +205,6 @@ fn ray_attacks(square: Square, occupancy: u64, directions: &[(i8, i8)]) -> u64 {
         }
     }
     attacks
-}
-
-/// Used for building all pawn attacks for a bitboard of one color's pawns.
-///
-/// Shifts the whole pawn set at once, masking the a- and h-files so captures
-/// never wrap around the board edge.
-///
-/// # Arguments
-///
-/// * `color` - color owning the pawns, defining the attack direction
-/// * `pawns` - bitboard of the color's pawns
-///
-/// # Returns
-///
-/// Bitboard of every square the pawns attack.
-pub(super) fn pawn_attack_mask(color: Color, pawns: u64) -> u64 {
-    match color {
-        Color::White => ((pawns & !FILE_A) >> 9) | ((pawns & !FILE_H) >> 7),
-        Color::Black => ((pawns & !FILE_A) << 7) | ((pawns & !FILE_H) << 9),
-    }
 }
 
 /// Used for building empty one- and two-step pawn-push destinations for one
@@ -355,6 +325,7 @@ pub(super) const fn rank_mask(rank: u8) -> u64 {
 /// # Returns
 ///
 /// Bitboard of the d4, e4, d5, and e5 bit indices.
+#[cfg(test)]
 pub(super) const fn center_squares() -> u64 {
     (1_u64 << 27) | (1_u64 << 28) | (1_u64 << 35) | (1_u64 << 36)
 }

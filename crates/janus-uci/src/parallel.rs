@@ -15,7 +15,7 @@ use janus_engine::{
 use std::io;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::SyncSender as Sender;
+use std::sync::mpsc::SyncSender;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -77,9 +77,9 @@ pub(super) struct HelperSpawnFailure {
 }
 
 /// Search result and count of helpers that could not admit their workspace.
-pub(super) struct ParallelSearchOutcome<T> {
+pub(super) struct ParallelSearchOutcome {
     /// Authoritative search result or search-start failure.
-    pub(super) result: Result<T, SearchError>,
+    pub(super) result: Result<Vec<SearchResult>, SearchError>,
     /// Count of helpers whose workspace was refused.
     pub(super) helper_workspace_refusals: usize,
 }
@@ -346,12 +346,12 @@ fn begin_generation(workers: &[AlphaBeta<JanusEvaluator>]) -> bool {
 /// * `workers` - pool whose first worker is the authoritative main
 /// * `helpers` - admitted, parked helper threads
 /// * `request` - root, limits, history, and root restrictions
-/// * `observer` - callback receiving completed-depth lines and, from the main
+/// * `observer` - callback receiving ranked batches and, from the main
 ///   worker, the in-iteration progress reports of [`PROGRESS_INTERVAL`]
 ///
 /// # Returns
 ///
-/// Main worker's result with aggregate telemetry and workspace refusals.
+/// The main worker's ranked lines with aggregate telemetry and workspace refusals.
 ///
 /// # Errors
 ///
@@ -366,112 +366,7 @@ pub(super) fn search_alpha_beta_parallel<F>(
     helpers: &HelperThreads,
     request: &SearchRequest<'_>,
     mut observer: F,
-) -> ParallelSearchOutcome<SearchResult>
-where
-    F: FnMut(&SearchInfo),
-{
-    if !begin_generation(workers) {
-        return ParallelSearchOutcome {
-            result: Err(SearchError::InvalidLimits),
-            helper_workspace_refusals: 0,
-        };
-    }
-    let limits = &request.limits;
-    let worker_count = active_worker_count(workers.len(), limits);
-    let started = limits.started_at();
-    // Only the main worker's limits opt in; the helpers are cloned from the
-    // aggregate limits and run through entry points that never report.
-    let main_limits = per_worker_limits(limits.clone(), 0, worker_count)
-        .with_progress_interval(PROGRESS_INTERVAL);
-    let (main_result, helper_summary) = run_with_helpers(
-        workers,
-        helpers,
-        worker_count,
-        request,
-        |main, helper_nodes, syzygy_root| {
-            main.search_request_with_syzygy_root(
-                SearchRequest {
-                    limits: main_limits,
-                    ..*request
-                },
-                syzygy_root,
-                |batch| {
-                    let info = &batch[0];
-                    if worker_count == 1 {
-                        observer(info);
-                    } else {
-                        let published = helper_nodes.load(Ordering::Relaxed);
-                        let mut report = info.clone();
-                        report.nodes = report.nodes.saturating_add(published);
-                        observer(&report);
-                    }
-                },
-            )
-            .map(|mut lines| lines.remove(0))
-        },
-    );
-
-    let result = match (main_result, helper_summary.fatal_error) {
-        (Err(error), _) | (_, Some(error)) => Err(error),
-        (Ok(main_result), None) if worker_count == 1 => Ok(main_result),
-        (Ok(main_result), None) => {
-            let mut selected = main_result;
-            selected.nodes = selected.nodes.saturating_add(helper_summary.nodes);
-            selected.tb_hits = selected.tb_hits.saturating_add(helper_summary.tb_hits);
-            selected.elapsed = started.elapsed();
-            selected.hashfull_per_mille = workers[0].current_hashfull_per_mille();
-            if !is_unsearched_fallback(&selected) {
-                observer(&search_info_from_result(&selected));
-            }
-            Ok(selected)
-        }
-    };
-    ParallelSearchOutcome {
-        result,
-        helper_workspace_refusals: helper_summary.workspace_refusals,
-    }
-}
-
-/// Used for running authoritative ranked `MultiPV` batches with
-/// shared-table helpers.
-///
-/// The main worker's complete batch remains authoritative. Helpers diversify
-/// the table contents only; their node counts are included in telemetry, as a
-/// published lower bound in every report before the final batch and exactly
-/// in it, the same rule as [`search_alpha_beta_parallel`]. As there, helpers
-/// poll a search-local token that the main worker's return raises through
-/// [`HelperRelease`]. A single active worker forwards borrowed batches directly;
-/// multiworker reports borrow adjusted copies from one search-local buffer.
-/// Its capacity is reused across progress, completed-depth and final batches;
-/// intermediate copies also reuse each retained rank's PV allocation. Each
-/// callback receives only the current batch in its original rank order.
-///
-/// # Arguments
-///
-/// * `workers` - pool whose first worker is the authoritative main
-/// * `helpers` - admitted, parked helper threads
-/// * `request` - root, limits, history, and root restrictions
-/// * `observer` - callback receiving complete ranked batches and, from the main
-///   worker, one-element progress batches every [`PROGRESS_INTERVAL`]
-///
-/// # Returns
-///
-/// Main worker's ranked batch with aggregate telemetry and workspace refusals.
-///
-/// # Errors
-///
-/// The outcome contains [`SearchError::InvalidLimits`] when no worker is
-/// active, a main-worker error, or the first non-resource helper error.
-///
-/// # Panics
-///
-/// Re-raises any helper thread panic.
-pub(super) fn search_alpha_beta_parallel_multi<F>(
-    workers: &mut Vec<AlphaBeta<JanusEvaluator>>,
-    helpers: &HelperThreads,
-    request: &SearchRequest<'_>,
-    mut observer: F,
-) -> ParallelSearchOutcome<Vec<SearchResult>>
+) -> ParallelSearchOutcome
 where
     F: FnMut(&[SearchInfo]),
 {
@@ -632,7 +527,7 @@ fn same_search_info_except_elapsed(info: &SearchInfo, cached: &mut SearchInfo) -
 /// * `infos` - ranked snapshots in `MultiPV` order
 /// * `last_infos` - previous wire-equivalent batch for this search only
 pub(super) fn send_alpha_beta_infos(
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     search_id: u64,
     infos: &[SearchInfo],
     last_infos: &mut Vec<SearchInfo>,
@@ -694,7 +589,7 @@ pub(super) fn send_alpha_beta_infos(
 /// * `lines` - final ranked search results
 /// * `last_infos` - previous wire-equivalent batch for this search only
 pub(super) fn send_final_alpha_beta_infos(
-    sender: &Sender<CoordinatorEvent>,
+    sender: &SyncSender<CoordinatorEvent>,
     search_id: u64,
     lines: &[SearchResult],
     last_infos: &mut Vec<SearchInfo>,

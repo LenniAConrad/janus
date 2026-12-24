@@ -2,6 +2,7 @@
 //! rejection of malformed or foreign model files.
 
 use super::*;
+use crate::evaluator::{PolicyValue, SearchEvaluator};
 use crate::loader_error::mutation::{sweep, Shape};
 
 /// Used for appending one little-endian signed 32-bit value to a test
@@ -84,6 +85,65 @@ fn one_pawn_fixture(position: &Position) -> Vec<u8> {
     push_f32_vector(&mut bytes, &[1.0, 0.0]);
     push_f32(&mut bytes, 0.0);
     bytes
+}
+
+/// Independent two-pass reference for the ordered floating-point calculation.
+fn reference_score(model: &CompactNnue, position: &Position) -> f32 {
+    let width = model.hidden_size;
+    let accumulate = |side| {
+        let mut sums = model.feature_bias.clone();
+        for feature in active_features(position, side) {
+            for (lane, sum) in sums.iter_mut().enumerate() {
+                *sum += model.feature_weights[feature * width + lane];
+            }
+        }
+        sums
+    };
+    let us = accumulate(position.side_to_move());
+    let them = accumulate(position.side_to_move().opposite());
+    let mut raw = model.output_bias;
+    for lane in 0..width {
+        raw += model.output_weights[lane] * clipped_relu(us[lane]);
+        raw += model.output_weights[width + lane] * clipped_relu(them[lane]);
+    }
+    raw * model.output_scale
+}
+
+#[test]
+fn paired_accumulation_preserves_float_bits_across_storage_boundaries() {
+    let positions = [
+        Position::start(),
+        Position::from_fen("2k5/2p2r2/8/1P3n2/6B1/3Q4/1P6/6K1 b - - 0 1").unwrap(),
+        Position::from_fen("4k3/8/8/8/8/8/8/4K3 w - - 0 1").unwrap(),
+    ];
+    let mut state = 17_u32;
+    let mut weight = || {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        f32::from(state.to_le_bytes()[3]) / 997.0 - 0.125
+    };
+    for width in [1, 31, 32, 33, 64, 128, 255, 256, 257] {
+        let mut model = CompactNnue {
+            hidden_size: width,
+            feature_bias: (0..width).map(|_| weight()).collect(),
+            feature_weights: vec![0.0; FEATURE_COUNT * width],
+            output_weights: (0..2 * width).map(|_| weight()).collect(),
+            output_bias: 0.003,
+            output_scale: 120.0,
+        };
+        for position in &positions {
+            for side in [Color::White, Color::Black] {
+                for feature in active_features(position, side) {
+                    model.feature_weights[feature * width..(feature + 1) * width]
+                        .fill_with(&mut weight);
+                }
+            }
+            assert_eq!(
+                model.evaluate_centipawns(position).to_bits(),
+                reference_score(&model, position).to_bits(),
+                "width {width}, {position:?}"
+            );
+        }
+    }
 }
 
 /// Used for verifying that a valid compact fixture parses, reports its
@@ -181,9 +241,14 @@ fn loaded_compact_models_round_without_changing_raw_scores() {
         );
         assert_eq!(network.evaluate(&position), expected, "raw score {raw}");
         assert_eq!(
-            crate::evaluator::SearchEvaluator::evaluate(&mut network, &position),
+            network.evaluate_at(&position, 0),
             expected,
             "search raw score {raw}"
+        );
+        assert_eq!(
+            network.evaluate_policy_value(&position, &[]),
+            PolicyValue::from_centipawns(expected),
+            "MCTS raw score {raw}"
         );
     }
 }

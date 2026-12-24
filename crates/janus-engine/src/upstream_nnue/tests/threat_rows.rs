@@ -63,7 +63,7 @@ fn pairwise_threat_rows_match_scalar_accumulation_for_empty_even_and_odd_lists()
         let mut delta_accumulation = initial_accumulation.map(|lane| lane as i16);
         let mut delta_psqt = initial_psqt;
         for &feature in features {
-            apply_i8_feature_delta(
+            apply_feature_delta(
                 &mut delta_accumulation,
                 &mut delta_psqt,
                 feature,
@@ -79,7 +79,7 @@ fn pairwise_threat_rows_match_scalar_accumulation_for_empty_even_and_odd_lists()
         );
         assert_eq!(delta_psqt, expected_psqt, "{features:?}");
         for &feature in features.iter().rev() {
-            apply_i8_feature_delta(
+            apply_feature_delta(
                 &mut delta_accumulation,
                 &mut delta_psqt,
                 feature,
@@ -97,13 +97,14 @@ fn pairwise_threat_rows_match_scalar_accumulation_for_empty_even_and_odd_lists()
     }
 }
 
-/// Used for verifying bitset-indexed threat enumeration against scalar
-/// board scanning on the corpus and a deterministic walk.
+/// Account for the shared move dependency as well as both threat sums.
 #[test]
 fn lazy_threat_slots_stay_within_worker_memory_bound() {
     const MAX_SEARCH_PLIES: usize = 128;
     const MAX_ADDED_BYTES: usize = 3 * 1024 * 1024 / 2;
-    assert!(std::mem::size_of::<ThreatSlot>() * MAX_SEARCH_PLIES <= MAX_ADDED_BYTES);
+    let slot_bytes =
+        std::mem::size_of::<ThreatSlot>() + std::mem::size_of::<Option<search_state::PlyLink>>();
+    assert!(slot_bytes * MAX_SEARCH_PLIES <= MAX_ADDED_BYTES);
 }
 
 /// Used for verifying the mask enumerator contacts exactly the squares the
@@ -127,18 +128,18 @@ fn the_mask_enumerator_contacts_the_same_squares_as_the_ray_visitor() {
     let mut compared = 0_usize;
     let mut contacts = 0_usize;
     for board_index in 0..512 {
-        let mut board = [0_usize; 64];
+        let mut board = StockfishBoard::EMPTY;
         // Densities from sparse to nearly full, so blockers vary.
         let fill = 4 + (board_index % 29);
         for _ in 0..fill * 2 {
             let square = (next() % 64) as usize;
             // Stockfish codes: 1..=6 White, 9..=14 Black.
             let piece = 1 + (next() % 6) as usize + 8 * (next() % 2) as usize;
-            board[square] = piece;
+            board.codes[square] = u8::try_from(piece).unwrap();
         }
         let placement = Placement::of(&board);
         for from in 0..64 {
-            let attacker = board[from];
+            let attacker = board.piece(from);
             if attacker == 0 || type_of(attacker) == KING {
                 continue;
             }
@@ -147,7 +148,7 @@ fn the_mask_enumerator_contacts_the_same_squares_as_the_ray_visitor() {
             visit_threat_contacts_from(placement, attacker, from, |instance| {
                 assert_eq!(instance.from(), from);
                 assert_eq!(instance.attacker(), attacker);
-                assert_eq!(instance.victim(), board[instance.to()]);
+                assert_eq!(instance.victim(), board.piece(instance.to()));
                 walked |= 1_u64 << instance.to();
                 walked_count += 1;
             });
@@ -195,20 +196,20 @@ fn reverse_attacks_cover_every_forward_contact() {
     };
     let mut contacts = 0_u64;
     for board_index in 0..400 {
-        let mut board = [0_usize; 64];
+        let mut board = StockfishBoard::EMPTY;
         let fill = 4 + (board_index % 28);
         for _ in 0..fill * 2 {
             let square = usize::try_from(next() % 64).unwrap();
             let piece =
                 1 + usize::try_from(next() % 6).unwrap() + 8 * usize::try_from(next() % 2).unwrap();
-            board[square] = piece;
+            board.codes[square] = u8::try_from(piece).unwrap();
         }
         let placement = Placement::of(&board);
         let context = ReverseContext::of(&board);
         let reverse: Vec<u64> = (0..64)
             .map(|target| contact_attackers_of(&board, placement.occupied, context, target))
             .collect();
-        for (from, &attacker) in board.iter().enumerate() {
+        for (from, attacker) in board.pieces().enumerate() {
             if attacker == 0 || type_of(attacker) == KING {
                 continue;
             }
@@ -243,12 +244,12 @@ struct ReverseContext {
 
 impl ReverseContext {
     /// Used for building the masks from one board in a single pass.
-    fn of(board: &[usize; 64]) -> Self {
+    fn of(board: &StockfishBoard) -> Self {
         let mut context = Self {
             knights: 0,
             pawns: [0; 2],
         };
-        for (square, &occupant) in board.iter().enumerate() {
+        for (square, occupant) in board.pieces().enumerate() {
             if occupant == 0 {
                 continue;
             }
@@ -284,7 +285,7 @@ impl ReverseContext {
 ///
 /// A mask of origin squares, kings excluded.
 fn contact_attackers_of(
-    board: &[usize; 64],
+    board: &StockfishBoard,
     occupied: u64,
     context: ReverseContext,
     target: usize,
@@ -301,7 +302,7 @@ fn contact_attackers_of(
         } else {
             blockers.ilog2() as usize
         };
-        let kind = type_of(board[from]);
+        let kind = type_of(board.piece(from));
         let diagonal = direction < 4;
         if kind == QUEEN || (diagonal && kind == BISHOP) || (!diagonal && kind == ROOK) {
             sources |= 1_u64 << from;
@@ -440,7 +441,7 @@ fn assert_delta_rebuild(
 ) {
     let child_board = stockfish_board(child);
     let expected = active_threat_instances(&child_board);
-    let rebuilt: Vec<ThreatInstance> = if let Some(step) = threat_step(mv, undo) {
+    let rebuilt: Vec<ThreatInstance> = if let Some(step) = move_step(mv, undo) {
         let mut scratch = child_board;
         let mut occupied = stockfish_occupancy_of(&child_board);
         delta.clear();
@@ -470,7 +471,7 @@ fn assert_delta_rebuild(
         assert!(undo.was_castle(), "only castling has no step");
         let placement = Placement::of(&child_board);
         let mut contacts = Vec::new();
-        for (from, &attacker) in child_board.iter().enumerate() {
+        for (from, attacker) in child_board.pieces().enumerate() {
             if attacker == 0 || type_of(attacker) == KING {
                 continue;
             }
@@ -478,7 +479,12 @@ fn assert_delta_rebuild(
             while mask != 0 {
                 let to = mask.trailing_zeros() as usize;
                 mask &= mask - 1;
-                contacts.push(ThreatInstance::new(attacker, from, child_board[to], to));
+                contacts.push(ThreatInstance::new(
+                    attacker,
+                    from,
+                    child_board.piece(to),
+                    to,
+                ));
             }
         }
         contacts
@@ -677,7 +683,7 @@ fn assert_step_difference(position: &Position, mv: Move, delta: &mut StepDelta) 
     let parent_contacts = active_threat_instances(&parent_board);
     let mut child = position.clone();
     let undo = child.make_move(mv).unwrap();
-    let Some(step) = threat_step(mv, undo) else {
+    let Some(step) = move_step(mv, undo) else {
         assert!(undo.was_castle(), "only castling has no step: {mv}");
         return false;
     };

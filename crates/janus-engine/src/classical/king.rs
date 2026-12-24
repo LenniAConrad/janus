@@ -1,7 +1,7 @@
 //! King-safety terms of the hand-crafted evaluator.
 //!
-//! Castled placement and pawn shelter ([`king_term`], with the shelter-mask
-//! table), the endgame king-to-pawn-file proximity term, the released
+//! Castled placement and pawn shelter ([`king_term`]), the endgame
+//! king-to-pawn-file proximity term, the released
 //! king-zone pressure with safe checks and weak squares, and the king-line
 //! exposure term. [`KingDangerFeatures`] is the hidden STR-280 research feature
 //! vector, which also reports pawn-storm proximity. The weights and limits these functions read
@@ -12,10 +12,12 @@
 
 #[cfg(test)]
 use super::game_phase;
+#[cfg(test)]
+use super::geometry::file_mask;
 use super::geometry::{
-    bit_count, camp_mask, diagonal_attacks, file_mask, king_flank_mask, knight_attacks,
-    orthogonal_attacks,
+    bit_count, camp_mask, diagonal_attacks, king_flank_mask, knight_attacks, orthogonal_attacks,
 };
+use super::pawns::occupied_pawn_files;
 use super::trace::{NoTrace, Trace};
 use super::weights::{slot, Release, Weights};
 use super::{
@@ -101,21 +103,28 @@ pub(super) fn king_pawn_file_proximity_term(position: &Position, phase: i32) -> 
     )
 }
 
-/// Used for collapsing a pawn bitboard into an eight-bit occupied-file mask.
-///
-/// # Arguments
-///
-/// * `pawns` - union of both colors' pawn bitboards
-///
-/// # Returns
-///
-/// Bit `f` set exactly when file `f` contains at least one pawn.
-pub(super) fn occupied_pawn_files(pawns: u64) -> u8 {
-    let mut files = pawns | (pawns >> 32);
-    files |= files >> 16;
-    files |= files >> 8;
-    u8::try_from(files & 0xff).unwrap_or(u8::MAX)
-}
+/// Minimum file distance for every pawn-file mask and king file. The
+/// empty mask retains the original fallback distance of seven.
+static PAWN_FILE_DISTANCE: [[u8; 8]; 256] = {
+    let mut table = [[7; 8]; 256];
+    let mut mask = 1;
+    while mask < table.len() {
+        let mut king = 0_u8;
+        while king < 8 {
+            let mut file = 0_u8;
+            while file < 8 {
+                let distance = king.abs_diff(file);
+                if mask & (1 << file) != 0 && distance < table[mask][king as usize] {
+                    table[mask][king as usize] = distance;
+                }
+                file += 1;
+            }
+            king += 1;
+        }
+        mask += 1;
+    }
+    table
+};
 
 /// Used for measuring one king file against a nonempty pawn-file mask.
 ///
@@ -129,13 +138,7 @@ pub(super) fn occupied_pawn_files(pawns: u64) -> u8 {
 /// Smallest absolute file distance in `0..=7`; seven is also the defensive
 /// fallback for an empty mask supplied by a research caller.
 pub(super) fn nearest_occupied_file_distance(occupied_files: u8, king_file: u8) -> i32 {
-    let king = 1_u8 << king_file;
-    for distance in 0_u8..8 {
-        if occupied_files & ((king << distance) | (king >> distance)) != 0 {
-            return i32::from(distance);
-        }
-    }
-    7
+    i32::from(PAWN_FILE_DISTANCE[usize::from(occupied_files)][usize::from(king_file)])
 }
 
 /// Used for scoring castled placement and nearby pawn shelter, tapered out
@@ -213,61 +216,14 @@ pub(super) fn is_castled_king_square(color: Color, king: Square) -> bool {
 /// Number of sheltered files in `0..=3`.
 pub(super) fn shelter_file_count(position: &Position, color: Color, king: Square) -> i32 {
     let pawns = position.piece_bitboard(Piece::new(color, PieceKind::Pawn));
-    let sheltered = pawns & SHELTER_MASKS[color.index()][usize::from(king.index())];
-    i32::from(Square::count_in(u64::from(occupied_pawn_files(sheltered))))
+    sheltered_files(pawns, color, king)
 }
 
-/// Used for the squares a shelter pawn may occupy, per colour and king square.
-///
-/// Both halves of the released predicate -- the king-adjacent file window and
-/// "one to three ranks ahead in the colour's own direction" -- read ONLY the
-/// colour, the king square and the pawn square. No occupancy, no other piece.
-/// So the accepted set is fixed per `(colour, king)` and the per-pawn loop was
-/// re-deriving a constant on every evaluation.
-///
-/// Counting each FILE once, rather than each pawn, is preserved by folding the
-/// masked pawns through [`occupied_pawn_files`] before the population count.
-pub(super) static SHELTER_MASKS: [[u64; 64]; 2] = build_shelter_masks();
-
-/// Used for materialising [`SHELTER_MASKS`] at compile time.
-///
-/// # Returns
-///
-/// Accepted-pawn bitboards indexed by colour then king square.
-const fn build_shelter_masks() -> [[u64; 64]; 2] {
-    let mut masks = [[0_u64; 64]; 2];
-    let mut color = 0_usize;
-    while color < 2 {
-        let mut king = 0_usize;
-        while king < 64 {
-            let king_file = king & 7;
-            let king_rank = 8 - (king >> 3);
-            let mut pawn = 0_usize;
-            while pawn < 64 {
-                let pawn_file = pawn & 7;
-                let pawn_rank = 8 - (pawn >> 3);
-                // `saturating_sub` reproduces the released `king_file
-                // .saturating_sub(1)` window exactly on the a-file.
-                let file_ok =
-                    pawn_file >= king_file.saturating_sub(1) && pawn_file <= king_file + 1;
-                // White shelters ahead of the king in increasing rank, Black in
-                // decreasing rank; equal ranks are rejected on both sides, as
-                // `plausible_shelter_pawn`'s guard arms do.
-                let ahead = if color == 0 {
-                    pawn_rank > king_rank && pawn_rank - king_rank <= 3
-                } else {
-                    pawn_rank < king_rank && king_rank - pawn_rank <= 3
-                };
-                if file_ok && ahead {
-                    masks[color][king] |= 1_u64 << pawn;
-                }
-                pawn += 1;
-            }
-            king += 1;
-        }
-        color += 1;
-    }
-    masks
+/// Placement counts files covered within three ranks. King danger also
+/// uses the fourth rank, so both scores can read the same forward fill.
+pub(super) fn sheltered_files(pawns: u64, color: Color, king: Square) -> i32 {
+    let cover = PawnCover::new(pawns, color, king);
+    bit_count(cover.filled & 0x00ff_0000)
 }
 
 /// Used for testing whether a pawn lies one to three ranks in front of its
@@ -540,6 +496,7 @@ pub(super) fn safe_check_destinations(
 /// # Returns
 ///
 /// Smallest positive rank distance on the file, or `None` when absent.
+#[cfg(test)]
 fn nearest_forward_pawn_distance(
     pawns: u64,
     king_color: Color,
@@ -565,26 +522,43 @@ fn nearest_forward_pawn_distance(
     i32::try_from((nearest_index / 8).abs_diff(u32::from(king.row()))).ok()
 }
 
-/// Extract missing and advanced shelter on the king's flank files.
-///
-/// A pawn within four forward ranks supplies cover. Steps beyond the
-/// nearest protective rank contribute advanced-cover exposure.
-fn king_pawn_cover_features(position: &Position, king_color: Color, king: Square) -> (i32, i32) {
-    let own_pawns = position.piece_bitboard(Piece::new(king_color, PieceKind::Pawn));
-    let mut missing = 0;
-    let mut advanced = 0;
-    for file in king_flank_files(king) {
-        match nearest_forward_pawn_distance(own_pawns, king_color, king, file) {
-            Some(distance) if distance <= 4 => advanced += distance - 1,
-            Some(_) | None => missing += 1,
-        }
-    }
-    (missing, advanced)
+/// Pawn cover on the king's file and its neighbours. Byte n of `filled`
+/// marks files with a pawn at most n + 1 ranks ahead, for n in 0..4.
+struct PawnCover {
+    files: u64,
+    filled: u64,
 }
 
-/// Return the king file and its immediate neighbours, clipped at the edges.
-fn king_flank_files(king: Square) -> std::ops::RangeInclusive<u8> {
-    king.file().saturating_sub(1)..=(king.file() + 1).min(7)
+impl PawnCover {
+    fn new(pawns: u64, color: Color, king: Square) -> Self {
+        // Orient both sides toward higher bit indices. Discard the king
+        // rank separately so even a king on the last rank shifts by < 64.
+        let (pawns, row) = match color {
+            Color::White => (pawns.swap_bytes(), 7 - king.row()),
+            Color::Black => (pawns, king.row()),
+        };
+        let forward = (pawns >> 8) >> (row * 8);
+        let pair = forward | (forward << 8);
+        let files = ((0b111_u64 << king.file()) >> 1) & 0xff;
+        let filled = (pair | (pair << 16)) & (files * 0x0101_0101);
+        Self { files, filled }
+    }
+
+    /// A file whose nearest pawn is d ranks ahead has 5 - d bits set.
+    /// On each covered file the remaining d - 1 bits count exposed ranks.
+    fn exposure(&self) -> (i32, i32) {
+        let covered = bit_count(self.filled >> 24);
+        (
+            bit_count(self.files) - covered,
+            4 * covered - bit_count(self.filled),
+        )
+    }
+}
+
+/// Missing files and advanced shelter steps within four ranks of the king.
+fn king_pawn_cover_features(position: &Position, king_color: Color, king: Square) -> (i32, i32) {
+    let own_pawns = position.piece_bitboard(Piece::new(king_color, PieceKind::Pawn));
+    PawnCover::new(own_pawns, king_color, king).exposure()
 }
 
 /// Sum the research pawn-storm contribution, `5 - distance` for the nearest
@@ -593,10 +567,7 @@ fn king_flank_files(king: Square) -> std::ops::RangeInclusive<u8> {
 fn king_storm_proximity(position: &Position, king_color: Color) -> i32 {
     let king = position.king_square(king_color);
     let enemy_pawns = position.piece_bitboard(Piece::new(king_color.opposite(), PieceKind::Pawn));
-    king_flank_files(king)
-        .filter_map(|file| nearest_forward_pawn_distance(enemy_pawns, king_color, king, file))
-        .map(|distance| (5 - distance).max(0))
-        .sum()
+    bit_count(PawnCover::new(enemy_pawns, king_color, king).filled)
 }
 
 /// Used for scoring king danger with the gate and clamp applied per defender.
@@ -943,6 +914,57 @@ pub(super) fn king_line_exposure_term(position: &Position, phase: i32, weight: (
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// Enumerate every subset of the four ranks on the king's three files,
+    /// clipped to the board. Pawns everywhere else must make no difference.
+    #[test]
+    fn pawn_cover_matches_every_local_pawn_pattern() {
+        for king in Square::in_bitboard(u64::MAX) {
+            for color in [Color::White, Color::Black] {
+                let files = king.file().saturating_sub(1)..=(king.file() + 1).min(7);
+                let mut window = 0_u64;
+                for square in Square::in_bitboard(u64::MAX) {
+                    let distance = if color == Color::White {
+                        square.rank().saturating_sub(king.rank())
+                    } else {
+                        king.rank().saturating_sub(square.rank())
+                    };
+                    if files.contains(&square.file()) && (1..=4).contains(&distance) {
+                        window |= square.bit();
+                    }
+                }
+                let mut subset = window;
+                loop {
+                    let (mut missing, mut advanced, mut storm, mut sheltered) = (0, 0, 0, 0);
+                    for file in files.clone() {
+                        if let Some(d) = nearest_forward_pawn_distance(subset, color, king, file) {
+                            advanced += d - 1;
+                            storm += 5 - d;
+                            sheltered += i32::from(d <= 3);
+                        } else {
+                            missing += 1;
+                        }
+                    }
+                    for pawns in [subset, subset | !window] {
+                        let cover = PawnCover::new(pawns, color, king);
+                        assert_eq!(
+                            (
+                                cover.exposure(),
+                                bit_count(cover.filled),
+                                sheltered_files(pawns, color, king)
+                            ),
+                            ((missing, advanced), storm, sheltered),
+                            "{color:?} {king:?} {pawns:#018x}"
+                        );
+                    }
+                    if subset == 0 {
+                        break;
+                    }
+                    subset = (subset - 1) & window;
+                }
+            }
+        }
+    }
 
     #[test]
     fn forward_pawn_distance_matches_rank_scan() {

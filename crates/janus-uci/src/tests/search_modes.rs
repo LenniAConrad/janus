@@ -28,9 +28,7 @@ use crate::limits::{alpha_beta_limits, deadline_budgets, ponder_state};
 use crate::memory::TT_ENTRIES_PER_MB;
 #[cfg(any(feature = "bt4", feature = "cnn"))]
 use crate::options::handle_set_option;
-use crate::parallel::{
-    per_worker_limits, search_alpha_beta_parallel, search_alpha_beta_parallel_multi, HelperThreads,
-};
+use crate::parallel::{per_worker_limits, search_alpha_beta_parallel, HelperThreads};
 #[cfg(feature = "mcts")]
 use crate::protocol::Command;
 use crate::protocol::{GoOptions, PositionSource, PositionSpec};
@@ -1330,7 +1328,9 @@ fn node_limits_are_partitioned_across_search_workers() {
     let request = SearchRequest::new(&position, limits, &stop);
     let outcome = search_alpha_beta_parallel(&mut workers, &helpers, &request, |_| {});
     assert_eq!(outcome.helper_workspace_refusals, 0);
-    let result = outcome.result.unwrap();
+    let lines = outcome.result.unwrap();
+    assert_eq!(lines.len(), 1);
+    let result = &lines[0];
     assert!(result.nodes <= 101);
     assert!(position.legal_moves().contains(&result.best_move.unwrap()));
 }
@@ -1381,7 +1381,7 @@ fn small_node_budget_keeps_a_searched_move_at_four_threads() {
     }
 }
 
-/// Both aggregate observers suppress fallbacks when helpers actually run.
+/// Suppress fallback scores at both rank counts when helpers actually run.
 #[test]
 fn parallel_search_stopped_before_depth_one_does_not_report_a_score() {
     // This root has 48 legal moves, more than the leader's 32 nodes can search.
@@ -1394,21 +1394,16 @@ fn parallel_search_stopped_before_depth_one_does_not_report_a_score() {
     let limits = SearchLimits::depth(2).with_nodes(64);
     let mut request = SearchRequest::new(&position, limits, &stop);
 
-    // The budget keeps both workers active. Exercise both observation paths
-    // before the final wire emission.
-    request.multi_pv = 2;
-    let outcome = search_alpha_beta_parallel_multi(&mut workers, &helpers, &request, |info| {
-        panic!("unsearched MultiPV report: {info:?}")
-    });
-    assert_eq!(outcome.helper_workspace_refusals, 0);
-    assert_eq!(outcome.result.unwrap()[0].depth, 0);
-
-    request.multi_pv = 1;
-    let outcome = search_alpha_beta_parallel(&mut workers, &helpers, &request, |info| {
-        panic!("unsearched single-PV report: {info:?}")
-    });
-    assert_eq!(outcome.helper_workspace_refusals, 0);
-    assert_eq!(outcome.result.unwrap().depth, 0);
+    for ranks in [2, 1] {
+        request.multi_pv = ranks;
+        let outcome = search_alpha_beta_parallel(&mut workers, &helpers, &request, |infos| {
+            panic!("unsearched report at MultiPV {ranks}: {infos:?}")
+        });
+        assert_eq!(outcome.helper_workspace_refusals, 0);
+        let lines = outcome.result.unwrap();
+        assert_eq!(lines.len(), ranks);
+        assert!(lines.iter().all(|line| line.depth == 0));
+    }
 }
 
 /// Used for verifying the stop race of the shared-table search: a coordinator
@@ -1463,9 +1458,11 @@ fn parallel_search_answers_legally_and_joins_promptly_after_a_stop_at_any_moment
                 position.to_fen()
             );
             assert_eq!(outcome.helper_workspace_refusals, 0, "{context}");
-            let result = outcome
+            let lines = outcome
                 .result
                 .unwrap_or_else(|error| panic!("{error:?}: {context}"));
+            assert_eq!(lines.len(), 1, "{context}");
+            let result = &lines[0];
             // The corpus holds one stalemate, whose only correct answer is none.
             let legal = position.legal_moves();
             match result.best_move {

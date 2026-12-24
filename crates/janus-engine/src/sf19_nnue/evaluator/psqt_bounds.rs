@@ -17,14 +17,7 @@ fn psqt_network() -> Sf19Nnue {
         half_ka_weights: vec![0; HALF_KA_WEIGHT_COUNT],
         half_ka_psqt_weights: vec![0; HALF_KA_PSQT_COUNT],
         stacks: (0..BUCKET_COUNT)
-            .map(|_| Sf19LayerStack {
-                fc0_biases: vec![0; FC0_OUTPUTS],
-                fc0_weights: vec![0; FC0_WEIGHT_COUNT],
-                fc1_biases: vec![0; FC1_OUTPUTS],
-                fc1_weights: vec![0; FC1_WEIGHT_COUNT],
-                fc2_biases: vec![0; FC2_OUTPUTS],
-                fc2_weights: vec![0; FC2_WEIGHT_COUNT],
-            })
+            .map(|_| super::super::tests::zero_stack())
             .collect(),
     };
     for weights in [
@@ -44,6 +37,76 @@ fn psqt_network() -> Sf19Nnue {
         }
     }
     network
+}
+
+#[test]
+fn cached_root_still_supplies_sibling_accumulators() {
+    let network = Arc::new(psqt_network());
+    let mut evaluator = Sf19NnueEvaluator::new(Arc::clone(&network));
+    let root = Position::start();
+    evaluator.begin_search(&root, 8).unwrap();
+    // A cached root score skips evaluate_at(0).
+    for mv in root.legal_moves() {
+        let mut child = root.clone();
+        let undo = child.make_move(mv).unwrap();
+        evaluator.move_played(&child, mv, undo, 1);
+        assert_eq!(
+            evaluator.evaluate_at(&child, 1),
+            network.predict(&child).internal_units()
+        );
+    }
+    assert_eq!(evaluator.rebuild_materializations, 0);
+    assert_eq!(evaluator.forward_materializations, 20);
+}
+
+#[test]
+fn cached_path_materializes_a_reusable_parent_for_deep_siblings() {
+    let network = Arc::new(psqt_network());
+    let mut evaluator = Sf19NnueEvaluator::new(Arc::clone(&network));
+    let mut position = Position::start();
+    evaluator.begin_search(&position, 12).unwrap();
+    evaluator.evaluate_at(&position, 0);
+    for (ply, text) in [
+        "e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let mv = position.parse_uci_move(text).unwrap();
+        let undo = position.make_move(mv).unwrap();
+        evaluator.move_played(&position, mv, undo, ply + 1);
+    }
+    for mv in position.legal_moves().into_iter().take(3) {
+        let mut child = position.clone();
+        let undo = child.make_move(mv).unwrap();
+        evaluator.move_played(&child, mv, undo, 9);
+        assert_eq!(
+            evaluator.evaluate_at(&child, 9),
+            network.predict(&child).internal_units()
+        );
+        assert!(evaluator.search[8].accurate);
+    }
+    assert!(evaluator.rebuild_materializations <= 1);
+}
+
+#[test]
+fn reopening_invalidates_children_without_zeroing_their_storage() {
+    let network = Arc::new(psqt_network());
+    let mut evaluator = Sf19NnueEvaluator::new(Arc::clone(&network));
+    let root = Position::start();
+    evaluator.begin_search(&root, 8).unwrap();
+    evaluator.search[1].lanes[0][0] = 123;
+    evaluator.search[1].recorded = true;
+    evaluator.search[1].accurate = true;
+    evaluator.begin_search(&root, 8).unwrap();
+    assert!(!evaluator.search[1].recorded && !evaluator.search[1].accurate);
+    assert_eq!(evaluator.search[1].lanes[0][0], 123);
+    evaluator.null_move_played(1);
+    assert_eq!(evaluator.search[1].board, stockfish_board(&root));
+    assert_eq!(
+        evaluator.evaluate_at(&root, 1),
+        network.predict(&root).internal_units()
+    );
 }
 
 /// Used for verifying that signed-limit rows retain an overflowing prefix and cancel on removal.
@@ -138,9 +201,9 @@ fn dense_signed_limits_reach_the_public_output_without_narrowing_early() {
         (-27, 0, 0),
     ] {
         let stack = &mut network.stacks[0];
-        stack.fc0_biases[FC0_OUTPUTS - 2] = left;
-        stack.fc0_biases[FC0_OUTPUTS - 1] = right;
-        stack.fc2_biases[0] = final_bias;
+        stack.fc0.biases[FC0_OUTPUTS - 2] = left;
+        stack.fc0.biases[FC0_OUTPUTS - 1] = right;
+        stack.fc2.biases[0] = final_bias;
         let forward = i128::from(left) - i128::from(right) + i128::from(final_bias);
         let expected = ((forward * 600 * 16) / (128 * 64 * 2)) / 16;
         let prediction = network.propagate_bucket(&state, 0);
@@ -166,12 +229,12 @@ fn psqt_limits_survive_full_seeded_and_incremental_rebuilds() {
         for perspective in [0, 1] {
             let king = find_king(&board, perspective);
             let half: Vec<_> = board
-                .iter()
+                .pieces()
                 .enumerate()
-                .filter(|&(_, &p)| p != 0)
-                .map(|(s, &p)| half_ka_index(perspective, s, p, king))
+                .filter(|&(_, p)| p != 0)
+                .map(|(s, p)| half_ka_index(perspective, s, p, king))
                 .collect();
-            let pairs = active_pawn_pairs(&enumerate_pawn_pairs(&board), perspective, king);
+            let pairs: Vec<_> = Pawns::from_board(&board).rows(perspective, king).collect();
             let threats = active_full_threats(&board, perspective, sf19_threat_tables());
             for bucket in 0..BUCKET_COUNT {
                 let mut expected = 0_i64;
@@ -207,6 +270,29 @@ fn psqt_limits_survive_full_seeded_and_incremental_rebuilds() {
             }
         }
         assert_child_updates(&network, &position);
+    }
+}
+
+/// The two boards can differ on many squares when the caller resumes a
+/// different line. Each king can move independently of the other.
+#[test]
+fn changed_squares_match_rebuilds_between_unrelated_positions() {
+    let network = psqt_network();
+    let mut parent = Sf19HalfKaSlot::new();
+    let mut child = Sf19HalfKaSlot::new();
+    let mut rebuilt = Sf19HalfKaSlot::new();
+    for from in parity_positions() {
+        network.refresh_half_ka(&stockfish_board(&from), &mut parent);
+        for to in parity_positions() {
+            let board = stockfish_board(&to);
+            network.advance_half_ka(&parent, &board, &mut child);
+            network.refresh_half_ka(&board, &mut rebuilt);
+            assert_eq!(child.psqt, rebuilt.psqt);
+            assert_eq!(child.pair_psqt, rebuilt.pair_psqt);
+            assert_eq!(child.pair_orientation, rebuilt.pair_orientation);
+            assert_eq!(child.lanes, rebuilt.lanes);
+            assert_eq!(child.pair_lanes, rebuilt.pair_lanes);
+        }
     }
 }
 

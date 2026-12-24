@@ -32,7 +32,7 @@ gpu = ["bt4", "janus-engine/gpu"]
 # PUCT Monte Carlo tree search behind the UCI `Search` combo option.
 mcts = ["janus-engine/mcts"]
 # Exposes experimental alpha-beta clock and re-search controls over UCI.
-research-uci-tuning = []
+research-uci-tuning = ["janus-engine/research-tools"]
 
 [lints]
 workspace = true

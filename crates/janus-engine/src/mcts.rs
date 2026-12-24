@@ -6,10 +6,10 @@
 //! Exact simulation budgets remain deterministic; optional wall-clock limits
 //! make the same search usable through timed UCI commands. Neural evaluators
 //! can replace handcrafted move priors through the shared
-//! [`Evaluator`](crate::evaluator::Evaluator) contract.
+//! [`MctsEvaluator`](crate::evaluator::MctsEvaluator) contract.
 
 use crate::alpha_beta::static_exchange_eval;
-use crate::evaluator::{Evaluator, PolicyValue};
+use crate::evaluator::{MctsEvaluator, PolicyValue};
 use janus_core::{Move, Position};
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant};
@@ -215,7 +215,7 @@ impl SimulationCosts {
 ///
 /// One instance can run any number of sequential searches; every invocation
 /// builds a fresh arena while the evaluator persists across calls.
-pub struct Mcts<E: Evaluator> {
+pub struct Mcts<E: MctsEvaluator> {
     /// Used for the position evaluator and optional policy provider owned by
     /// this searcher.
     ///
@@ -227,7 +227,7 @@ pub struct Mcts<E: Evaluator> {
     config: MctsConfig,
 }
 
-impl<E: Evaluator> Mcts<E> {
+impl<E: MctsEvaluator> Mcts<E> {
     /// Used for creating a search with the current Janus PUCT settings.
     ///
     /// # Arguments

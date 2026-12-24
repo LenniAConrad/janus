@@ -7,14 +7,15 @@ use super::negamax::{
     main_search_losing_capture_pruning_allowed, null_move_verification_min_ply,
     probcut_trigger_allowed, requires_null_move_verification, singular_trigger_allowed,
     LateMoveReductionContext, LmrMove, LmrNode, FUTILITY_MAX_DEPTH,
-    NULL_MOVE_VERIFICATION_MIN_DEPTH, PROBCUT_MIN_DEPTH, PROBCUT_REDUCTION,
-    RELEASED_LMR_MIN_SEARCHED, SINGULAR_MIN_DEPTH, SINGULAR_TT_DEPTH_MARGIN,
+    NULL_MOVE_VERIFICATION_MIN_DEPTH, PROBCUT_MIN_DEPTH, PROBCUT_REDUCTION, SINGULAR_MIN_DEPTH,
+    SINGULAR_TT_DEPTH_MARGIN,
 };
 use super::params::SINGULAR_MARGIN;
 use super::root::{
     accepted_partial_root, helper_skips_iteration, HELPER_SKIP_PHASE, HELPER_SKIP_SIZE,
 };
 use super::*;
+use crate::evaluator::Evaluator;
 use janus_core::Square;
 
 /// Root drivers: warm-state ablations, mate probes, root whitelists, MultiPV and exchange-policy checks.
@@ -365,7 +366,7 @@ fn ray_is_clear(
 /// search mechanics without evaluation noise.
 struct NeutralEvaluator;
 
-impl SearchEvaluator for NeutralEvaluator {
+impl Evaluator for NeutralEvaluator {
     /// Used for returning a constant zero score for every position.
     ///
     /// # Arguments
@@ -380,6 +381,8 @@ impl SearchEvaluator for NeutralEvaluator {
     }
 }
 
+impl SearchEvaluator for NeutralEvaluator {}
+
 /// Position-independent evaluator scoring White as a fixed number of
 /// centipawns better.
 ///
@@ -388,7 +391,7 @@ impl SearchEvaluator for NeutralEvaluator {
 /// force non-mate fail-high search values without evaluation noise.
 struct WhiteAdvantageEvaluator(i32);
 
-impl SearchEvaluator for WhiteAdvantageEvaluator {
+impl Evaluator for WhiteAdvantageEvaluator {
     /// Used for returning a constant White advantage from the side to
     /// move's perspective.
     ///
@@ -409,6 +412,8 @@ impl SearchEvaluator for WhiteAdvantageEvaluator {
     }
 }
 
+impl SearchEvaluator for WhiteAdvantageEvaluator {}
+
 /// Zero-scoring evaluator that records every move notification it
 /// receives and can refuse one move.
 ///
@@ -424,7 +429,7 @@ struct NotificationEvaluator {
     notifications: Vec<Move>,
 }
 
-impl SearchEvaluator for NotificationEvaluator {
+impl Evaluator for NotificationEvaluator {
     /// Used for returning a constant zero score for every position.
     ///
     /// # Arguments
@@ -437,7 +442,9 @@ impl SearchEvaluator for NotificationEvaluator {
     fn evaluate(&mut self, _position: &Position) -> i32 {
         0
     }
+}
 
+impl SearchEvaluator for NotificationEvaluator {
     /// Used for opting into per-move notifications.
     ///
     /// # Returns
@@ -477,7 +484,7 @@ struct RefusingSearchStateEvaluator {
     evaluations: usize,
 }
 
-impl SearchEvaluator for RefusingSearchStateEvaluator {
+impl Evaluator for RefusingSearchStateEvaluator {
     /// Used for recording any leaf evaluation that escaped the admission
     /// guard.
     ///
@@ -492,7 +499,9 @@ impl SearchEvaluator for RefusingSearchStateEvaluator {
         self.evaluations += 1;
         0
     }
+}
 
+impl SearchEvaluator for RefusingSearchStateEvaluator {
     /// Used for deterministically refusing per-search evaluator state.
     ///
     /// # Arguments
@@ -751,7 +760,9 @@ fn attacked_by_lesser_matches_the_mailbox_attack_reference() {
                         target.index()
                     );
                     assert_eq!(
-                        super::exchange::LesserThreats::new(&position, enemy).attacks(target, kind),
+                        super::exchange::LesserThreats::new(&position, enemy).mask(kind)
+                            & target.bit()
+                            != 0,
                         reference,
                         "{fen}: per-list sets, {kind:?} on {} against {enemy:?}",
                         target.index()

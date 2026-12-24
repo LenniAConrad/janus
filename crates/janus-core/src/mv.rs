@@ -48,14 +48,14 @@ impl Move {
     /// Encoded move value.
     #[inline]
     pub const fn new(from: Square, to: Square, promotion: Option<PieceKind>) -> Self {
-        let promotion = match promotion {
+        let promotion: u16 = match promotion {
             Some(PieceKind::Knight) => 1,
             Some(PieceKind::Bishop) => 2,
             Some(PieceKind::Rook) => 3,
             Some(PieceKind::Queen) => 4,
             _ => 0,
         };
-        Self(from.index() as u16 | ((to.index() as u16) << 6) | ((promotion as u16) << 12))
+        Self(from.index() as u16 | ((to.index() as u16) << 6) | (promotion << 12))
     }
 
     /// Used for decoding the source square from bits `0..=5`.

@@ -2,10 +2,14 @@
 //! transposition-table storage switch, and the fallible allocation helpers
 //! both use.
 
-use super::history::{CAPTURE_HISTORY_BUCKETS, CONTINUATION_BUCKETS};
+use super::history::{
+    OrderedMove, CAPTURE_HISTORY_BUCKETS, CONTINUATION_BUCKETS, CONTINUATION_TARGETS,
+};
 #[cfg(janus_search_stats)]
 use super::search_stats;
+use super::MAX_SEARCH_PLY;
 use super::{Move, SearchError, SharedTranspositionTable, TranspositionTable, TtHit, TtPayload};
+use crate::score::MAX_STATIC_SCORE;
 use crate::tt::LineHit;
 use std::sync::Arc;
 
@@ -19,15 +23,11 @@ const EVAL_CACHE_ENTRIES: usize = 1 << 16;
 /// same exact score that a hit returns.
 pub(super) const EVAL_CACHE_ENTRIES_LARGE: usize = 1 << 20;
 
-/// Used for the thread count above which the evaluation cache is shrunk.
-///
-/// The cache is **per worker**, so a flat large size becomes gigabytes at
-/// competition thread counts: 2^20 buckets occupy 16 MiB, which is 16 GiB
-/// across 1024 threads. Above this many workers the size is halved for each
-/// doubling of the thread count, down to [`EVAL_CACHE_ENTRIES`].
-const EVAL_CACHE_FULL_SIZE_THREADS: usize = 16;
+/// Sixteen full-size caches. This budget covers static evaluations only.
+const EVAL_CACHE_POOL_BYTES: usize = 16 * EVAL_CACHE_ENTRIES_LARGE * std::mem::size_of::<u64>();
 
-/// Used for choosing the evaluation-cache size for a worker pool.
+/// Choose the largest power-of-two cache that fits each worker's share
+/// of 128 MiB. Keep at least 65,536 buckets (1 MiB) even above 128 workers.
 ///
 /// # Arguments
 ///
@@ -38,12 +38,22 @@ const EVAL_CACHE_FULL_SIZE_THREADS: usize = 16;
 /// Bucket count for each worker's evaluation cache.
 #[must_use]
 pub fn eval_cache_size_for_threads(threads: usize) -> usize {
-    let workers = threads.max(1);
-    if workers <= EVAL_CACHE_FULL_SIZE_THREADS {
-        return EVAL_CACHE_ENTRIES_LARGE;
+    let budget = EVAL_CACHE_POOL_BYTES / threads.max(1);
+    let mut entries = EVAL_CACHE_ENTRIES_LARGE;
+    while entries > EVAL_CACHE_ENTRIES {
+        // The first step below COMPACT_BUCKETS doubles the slot size,
+        // so halving the entry count there saves no memory.
+        let bytes = if entries >= COMPACT_BUCKETS {
+            std::mem::size_of::<u64>()
+        } else {
+            std::mem::size_of::<EvaluationCacheEntry>()
+        };
+        if entries * bytes <= budget {
+            break;
+        }
+        entries /= 2;
     }
-    let shrink = (workers / EVAL_CACHE_FULL_SIZE_THREADS).next_power_of_two();
-    (EVAL_CACHE_ENTRIES_LARGE / shrink).max(EVAL_CACHE_ENTRIES)
+    entries
 }
 
 /// Rounds a requested bucket count to a representable power of two.
@@ -64,51 +74,78 @@ pub(super) struct EvaluationCacheEntry {
     occupied: bool,
 }
 
-impl EvaluationCacheEntry {
-    /// Used for retrieving the cached score only when the bucket contains the
-    /// exact key.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - clock-free position key to look up
-    ///
-    /// # Returns
-    ///
-    /// The cached score, or `None` on an empty or colliding bucket.
-    pub(super) fn score(&self, key: u64) -> Option<i32> {
-        let hit = self.occupied && self.key == key;
+/// The mixed index provides 18 bits of the key on tables this large.
+/// The remaining 46 bits and a biased static score fit in one word.
+const COMPACT_BUCKETS: usize = 1 << 18;
+const SCORE_MASK: u64 = (COMPACT_BUCKETS - 1) as u64;
+const SCORE_BIAS: i32 = MAX_STATIC_SCORE + 1;
+const _: () = assert!((MAX_STATIC_SCORE + SCORE_BIAS) as u64 <= SCORE_MASK);
+
+/// One direct-mapped bucket per position index in either representation.
+enum EvaluationBuckets {
+    Compact(Vec<u64>),
+    Full(Vec<EvaluationCacheEntry>),
+}
+
+/// A borrowed bucket paired with the key that selected it. Keeping them
+/// together prevents a lookup or store with a different index.
+pub(super) enum EvaluationSlot<'a> {
+    Compact(&'a mut u64, u64),
+    Full(&'a mut EvaluationCacheEntry, u64),
+}
+
+impl EvaluationSlot<'_> {
+    /// Return the exact cached score. Biasing the compact score by one
+    /// more than its maximum magnitude leaves the all-zero word empty.
+    #[inline]
+    pub(super) fn score(&self) -> Option<i32> {
+        let result = match *self {
+            Self::Compact(ref word, tag) => {
+                let value = **word;
+                let score = i32::try_from(value & SCORE_MASK).unwrap_or(0) - SCORE_BIAS;
+                (value != 0 && value & !SCORE_MASK == tag).then_some(score)
+            }
+            Self::Full(ref entry, key) => {
+                (entry.occupied && entry.key == key).then_some(entry.score)
+            }
+        };
         #[cfg(janus_search_stats)]
-        search_stats::record_eval_probe(hit);
-        hit.then_some(self.score)
+        search_stats::record_eval_probe(result.is_some());
+        result
     }
 
-    /// Used for replacing the key and score in the key's direct-mapped
-    /// bucket.
-    ///
-    /// # Arguments
-    ///
-    /// * `key` - clock-free position key to store
-    /// * `score` - static score associated with `key`
-    pub(super) fn store(&mut self, key: u64, score: i32) {
-        *self = Self {
-            key,
-            score,
-            occupied: true,
-        };
+    /// Cache the clamped evaluator output before correction history.
+    #[inline]
+    pub(super) fn store(self, score: i32) {
+        match self {
+            Self::Compact(word, tag) => {
+                // Out-of-range scores must never overwrite tag bits.
+                *word = if (-MAX_STATIC_SCORE..=MAX_STATIC_SCORE).contains(&score) {
+                    tag | u64::from((score + SCORE_BIAS).unsigned_abs())
+                } else {
+                    0
+                };
+            }
+            Self::Full(entry, key) => {
+                *entry = EvaluationCacheEntry {
+                    key,
+                    score,
+                    occupied: true,
+                }
+            }
+        }
     }
 }
 
 /// Exact-key, direct-mapped cache with evaluator-declared reuse lifetime.
 ///
-/// Alpha-beta treats
-/// [`SearchEvaluator::evaluate`](crate::evaluator::SearchEvaluator::evaluate)
-/// as position-pure during a search; its mutable receiver may hold inference
-/// scratch, but the returned score must depend only on the position. Every
-/// bucket carries an explicit occupancy bit and the complete key, so key zero
-/// and every `i32` score remain representable and cache-index collisions are
-/// detected by exact key checks.
+/// Alpha-beta caches only clamped, position-pure static evaluations.
+/// Evaluators whose scores depend on history bypass this cache. The index
+/// fixes the low bits of key XOR (key >> 32). Matching the high 46 bits of
+/// the key therefore fixes all 64 bits, including for the zero key. Smaller
+/// tables keep the complete key and a separate occupancy bit.
 pub(super) struct EvaluationCache {
-    entries: Vec<EvaluationCacheEntry>,
+    entries: EvaluationBuckets,
     /// Masks a mixed key into the power-of-two bucket count.
     mask: usize,
 }
@@ -141,8 +178,55 @@ pub(super) fn try_filled_vec<T: Clone>(length: usize, value: T) -> Result<Vec<T>
     Ok(values)
 }
 
-/// Move-ordering allocations owned by one worker. Every root context zeros
-/// the cells before use, independently of the worker's learned corrections.
+/// Initial capacities, not limits on legal moves or variation length.
+const PV_CAPACITY: usize = 16;
+const MOVE_CAPACITY: usize = 64;
+const TRIED_CAPACITY: usize = 32;
+
+/// A continuation table has one row per colored piece and destination.
+/// Record writes at row granularity so a short search never has to zero
+/// three entire 768 by 384 tables. Reads need no generation checks.
+#[derive(Default)]
+pub(super) struct ContinuationTable {
+    cells: Vec<i16>,
+    dirty: [u64; CONTINUATION_BUCKETS.div_ceil(64)],
+}
+
+impl ContinuationTable {
+    fn try_new() -> Result<Self, SearchError> {
+        Ok(Self {
+            cells: try_filled_vec(CONTINUATION_BUCKETS * CONTINUATION_TARGETS, 0)?,
+            ..Self::default()
+        })
+    }
+
+    pub(super) fn cells(&self) -> &[i16] {
+        &self.cells
+    }
+
+    /// The only mutable access to cells also schedules the row for reset.
+    pub(super) fn row_mut(&mut self, context: u16) -> &mut [i16] {
+        let row = usize::from(context);
+        self.dirty[row / 64] |= 1_u64 << (row % 64);
+        let start = row * CONTINUATION_TARGETS;
+        &mut self.cells[start..start + CONTINUATION_TARGETS]
+    }
+
+    fn clear(&mut self) {
+        for (group, mask) in self.dirty.iter_mut().enumerate() {
+            let mut rows = std::mem::take(mask);
+            while rows != 0 {
+                let row = group * 64 + rows.trailing_zeros() as usize;
+                let start = row * CONTINUATION_TARGETS;
+                self.cells[start..start + CONTINUATION_TARGETS].fill(0);
+                rows &= rows - 1;
+            }
+        }
+    }
+}
+
+/// Move-ordering tables and temporary rows owned by one worker. Each root
+/// resets their contents independently of the worker's learned corrections.
 #[derive(Default)]
 pub(super) struct OrderingHistory {
     /// Butterfly history indexed by source and destination squares.
@@ -150,42 +234,56 @@ pub(super) struct OrderingHistory {
     /// Capture history indexed by colored mover, target, and victim kind.
     pub(super) captures: Vec<i16>,
     /// Piece-square continuation history one ply back.
-    pub(super) one: Vec<i16>,
+    pub(super) one: ContinuationTable,
     /// Piece-square continuation history two plies back.
-    pub(super) two: Vec<i16>,
+    pub(super) two: ContinuationTable,
     /// Piece-square continuation history four plies back.
-    pub(super) four: Vec<i16>,
+    pub(super) four: ContinuationTable,
+    pub(super) pv: Vec<Vec<Move>>,
+    pub(super) moves: Vec<Vec<Move>>,
+    pub(super) ordered: Vec<Vec<OrderedMove>>,
+    pub(super) verification: Vec<Vec<OrderedMove>>,
+    pub(super) quiets: Vec<Vec<u16>>,
+    pub(super) tried_captures: Vec<Vec<usize>>,
 }
 
 impl OrderingHistory {
-    /// Admits all five allocations, returning a resource error on refusal.
+    /// Admit the whole workspace before installing any part of it.
     pub(super) fn try_new() -> Result<Self, SearchError> {
-        let continuation_cells = CONTINUATION_BUCKETS * CONTINUATION_BUCKETS;
         Ok(Self {
             butterfly: try_filled_vec(64 * 64, 0)?,
             captures: try_filled_vec(CAPTURE_HISTORY_BUCKETS, 0)?,
-            one: try_filled_vec(continuation_cells, 0)?,
-            two: try_filled_vec(continuation_cells, 0)?,
-            four: try_filled_vec(continuation_cells, 0)?,
+            one: ContinuationTable::try_new()?,
+            two: ContinuationTable::try_new()?,
+            four: ContinuationTable::try_new()?,
+            pv: try_empty_rows(MAX_SEARCH_PLY, PV_CAPACITY)?,
+            moves: try_empty_rows(MAX_SEARCH_PLY + 1, MOVE_CAPACITY)?,
+            ordered: try_empty_rows(MAX_SEARCH_PLY + 1, MOVE_CAPACITY)?,
+            // Only plies that actually verify an exclusion need a second list.
+            verification: try_empty_rows(MAX_SEARCH_PLY, 0)?,
+            quiets: try_empty_rows(MAX_SEARCH_PLY + 1, TRIED_CAPACITY)?,
+            tried_captures: try_empty_rows(MAX_SEARCH_PLY + 1, TRIED_CAPACITY)?,
         })
     }
 
-    /// Admits the tables on first use. The empty default is replaced only
-    /// after all five allocations succeed.
+    /// Later searches reuse all capacity, including rows that grew during play.
     pub(super) fn prepare(&mut self) -> Result<(), SearchError> {
         if self.butterfly.is_empty() {
             *self = Self::try_new()?;
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// Resets the ordering heuristics without releasing their backing storage.
-    pub(super) fn clear(&mut self) {
         self.butterfly.fill(0);
         self.captures.fill(0);
-        self.one.fill(0);
-        self.two.fill(0);
-        self.four.fill(0);
+        self.one.clear();
+        self.two.clear();
+        self.four.clear();
+        self.pv.iter_mut().for_each(Vec::clear);
+        self.moves.iter_mut().for_each(Vec::clear);
+        self.ordered.iter_mut().for_each(Vec::clear);
+        self.verification.iter_mut().for_each(Vec::clear);
+        self.quiets.iter_mut().for_each(Vec::clear);
+        self.tried_captures.iter_mut().for_each(Vec::clear);
+        Ok(())
     }
 }
 
@@ -273,6 +371,7 @@ impl TableStorage {
     /// # Returns
     ///
     /// The stored hit for `key`, or `None` when no entry matches.
+    #[inline]
     pub(super) fn probe(&self, key: u64) -> Option<TtHit> {
         match self {
             Self::Local(table) => table.probe(key),
@@ -432,7 +531,14 @@ impl EvaluationCache {
             "evaluation-cache size must be a power of two"
         );
         Ok(Self {
-            entries: try_filled_vec(entry_count, EvaluationCacheEntry::default())?,
+            entries: if entry_count >= COMPACT_BUCKETS {
+                EvaluationBuckets::Compact(try_filled_vec(entry_count, 0)?)
+            } else {
+                EvaluationBuckets::Full(try_filled_vec(
+                    entry_count,
+                    EvaluationCacheEntry::default(),
+                )?)
+            },
             mask: entry_count - 1,
         })
     }
@@ -459,32 +565,49 @@ impl EvaluationCache {
 
     /// Counts the buckets in the resident allocation.
     pub(super) fn len(&self) -> usize {
-        self.entries.len()
+        self.mask + 1
     }
 
     /// Invalidates every bucket while keeping the allocation.
     pub(super) fn clear(&mut self) {
-        for entry in &mut self.entries {
-            entry.occupied = false;
+        match &mut self.entries {
+            EvaluationBuckets::Compact(words) => words.fill(0),
+            EvaluationBuckets::Full(slots) => {
+                for entry in slots {
+                    entry.occupied = false;
+                }
+            }
         }
     }
 
     /// Counts the entries that can participate in a lookup.
     #[cfg(test)]
     pub(super) fn occupied_count(&self) -> usize {
-        self.entries.iter().filter(|entry| entry.occupied).count()
+        match &self.entries {
+            EvaluationBuckets::Compact(words) => words.iter().filter(|word| **word != 0).count(),
+            EvaluationBuckets::Full(slots) => slots.iter().filter(|entry| entry.occupied).count(),
+        }
     }
 
     /// Reports the capacity retained across searches and clears.
     #[cfg(test)]
     pub(super) fn capacity(&self) -> usize {
-        self.entries.capacity()
+        match &self.entries {
+            EvaluationBuckets::Compact(words) => words.capacity(),
+            EvaluationBuckets::Full(slots) => slots.capacity(),
+        }
     }
 
     /// Returns the direct-mapped bucket for the position key.
-    pub(super) fn entry(&mut self, key: u64) -> &mut EvaluationCacheEntry {
+    #[inline]
+    pub(super) fn entry(&mut self, key: u64) -> EvaluationSlot<'_> {
         let index = self.index(key);
-        &mut self.entries[index]
+        match &mut self.entries {
+            EvaluationBuckets::Compact(words) => {
+                EvaluationSlot::Compact(&mut words[index], key & !SCORE_MASK)
+            }
+            EvaluationBuckets::Full(slots) => EvaluationSlot::Full(&mut slots[index], key),
+        }
     }
 
     /// Used for mixing a 64-bit key and mapping it into the cache's bucket
@@ -510,10 +633,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn worker_cache_budget_uses_resident_bytes_across_layouts() {
+        // Inspect the actual allocation at each tier, including the two
+        // different bucket counts that occupy exactly the same space.
+        let tiers = (16..=20)
+            .rev()
+            .map(|bits| {
+                let count = 1 << bits;
+                let cache = EvaluationCache::new(count);
+                let bytes = match &cache.entries {
+                    EvaluationBuckets::Compact(words) => std::mem::size_of_val(words.as_slice()),
+                    EvaluationBuckets::Full(slots) => std::mem::size_of_val(slots.as_slice()),
+                };
+                (count, bytes)
+            })
+            .collect::<Vec<_>>();
+        for workers in (0..=1024).chain([usize::MAX]) {
+            let budget = (128 << 20) / workers.max(1);
+            let expected = tiers
+                .iter()
+                .find(|(_, bytes)| *bytes <= budget)
+                .map_or(1 << 16, |&(count, _)| count);
+            assert_eq!(eval_cache_size_for_threads(workers), expected, "{workers}");
+        }
+    }
+
+    #[test]
     fn fallible_evaluation_cache_admission_preserves_initial_state() {
         let cache = EvaluationCache::new(4);
         assert_eq!(std::mem::size_of::<EvaluationCacheEntry>(), 16);
-        assert_eq!(cache.entries, vec![EvaluationCacheEntry::default(); 4]);
+        let EvaluationBuckets::Full(entries) = &cache.entries else {
+            panic!("expected full keys")
+        };
+        assert_eq!(*entries, vec![EvaluationCacheEntry::default(); 4]);
         assert_eq!(cache.mask, 3);
     }
 
@@ -521,18 +673,87 @@ mod tests {
     fn clearing_cache_keeps_the_allocation_and_invalidates_every_record() {
         let mut cache = EvaluationCache::new(4);
         for (key, score) in [(0, i32::MIN), (1, i32::MAX), (2, 0), (3, -1)] {
-            cache.entry(key).store(key, score);
-            assert_eq!(cache.entry(key).score(key), Some(score));
+            cache.entry(key).store(score);
+            assert_eq!(cache.entry(key).score(), Some(score));
         }
-        let allocation = cache.entries.as_ptr();
-        let prior = cache.entries.clone();
+        let EvaluationBuckets::Full(entries) = &cache.entries else {
+            panic!("expected full keys")
+        };
+        let allocation = entries.as_ptr();
+        let prior = entries.clone();
         cache.clear();
-        assert_eq!(cache.entries.as_ptr(), allocation);
-        for (entry, old) in cache.entries.iter().zip(prior) {
+        let EvaluationBuckets::Full(entries) = &cache.entries else {
+            panic!("expected full keys")
+        };
+        assert_eq!(entries.as_ptr(), allocation);
+        for (entry, old) in entries.iter().zip(&prior) {
             assert_eq!(entry.key, old.key);
             assert_eq!(entry.score, old.score);
             assert!(!entry.occupied);
-            assert_eq!(entry.score(entry.key), None);
+        }
+        for old in prior {
+            assert_eq!(cache.entry(old.key).score(), None);
+        }
+    }
+
+    #[test]
+    fn compact_cache_round_trips_every_static_score_and_rejects_bad_scores() {
+        let mut cache = EvaluationCache::new(COMPACT_BUCKETS);
+        for key in [0, u64::MAX] {
+            assert_eq!(cache.entry(key).score(), None);
+            for score in -MAX_STATIC_SCORE..=MAX_STATIC_SCORE {
+                cache.entry(key).store(score);
+                assert_eq!(cache.entry(key).score(), Some(score));
+            }
+            for bad in [
+                i32::MIN,
+                -MAX_STATIC_SCORE - 1,
+                MAX_STATIC_SCORE + 1,
+                i32::MAX,
+            ] {
+                cache.entry(key).store(0);
+                cache.entry(key).store(bad);
+                assert_eq!(cache.entry(key).score(), None);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_cache_checks_all_tag_bits_and_clears_in_place() {
+        for size in [COMPACT_BUCKETS, EVAL_CACHE_ENTRIES_LARGE] {
+            let mut cache = EvaluationCache::new(size);
+            let EvaluationBuckets::Compact(words) = &cache.entries else {
+                panic!("expected compact buckets")
+            };
+            let allocation = words.as_ptr();
+            assert_eq!(std::mem::size_of_val(words.as_slice()), 8 * size);
+            // These keys have the same tag but select different buckets.
+            cache.entry(0).store(0);
+            cache.entry(1).store(1);
+            assert_eq!(cache.entry(0).score(), Some(0));
+            assert_eq!(cache.entry(1).score(), Some(1));
+            assert_eq!(cache.entry(2).score(), None);
+            assert_eq!(cache.entry(COMPACT_BUCKETS as u64).score(), None);
+            for key in [0, 1, u64::MAX, 0x1020_3040_5060_7080] {
+                cache.entry(key).store(-MAX_STATIC_SCORE);
+                for bit in size.trailing_zeros()..64 {
+                    let change = 1_u64 << bit;
+                    // Cancel the high half's contribution to the index.
+                    let other = key ^ change ^ (change >> 32);
+                    assert_eq!(cache.index(other), cache.index(key));
+                    assert_eq!(cache.entry(other).score(), None);
+                    cache.entry(other).store(MAX_STATIC_SCORE);
+                    assert_eq!(cache.entry(key).score(), None);
+                    cache.entry(key).store(-MAX_STATIC_SCORE);
+                    assert_eq!(cache.entry(other).score(), None);
+                }
+            }
+            cache.clear();
+            assert_eq!(cache.occupied_count(), 0);
+            let EvaluationBuckets::Compact(words) = &cache.entries else {
+                panic!("expected compact buckets")
+            };
+            assert_eq!(words.as_ptr(), allocation);
         }
     }
 }

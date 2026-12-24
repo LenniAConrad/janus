@@ -1,7 +1,8 @@
-//! Construction of the Stockfish `FullThreats` feature tables: the per-piece
-//! pseudo-attack target lists, the flattened target-order lookup, and the
-//! reachable-row support that decides which of the 60,720 threat dimensions a
-//! stored network can address.
+//! Stockfish `FullThreats` tables shared by CURRENT/BIG and SF19.
+//! Each format supplies its own class map, target counts and row limit.
+//! Both number targets in ascending Stockfish square order.
+
+use janus_core::Square;
 
 use super::{
     color_of, file, on_board, rank, reserve_exact, square, type_of, visit_slider_targets,
@@ -11,14 +12,14 @@ use super::{
 
 /// Lookup tables reproducing Stockfish `FullThreats` feature ordering.
 ///
-/// Invalid attacker/target combinations map to the sentinel
-/// [`THREAT_DIMENSIONS`]. Valid indices are assembled from an attacker/target
+/// Invalid pairs use the format's row count as a sentinel.
+/// Valid indices are assembled from an attacker/target
 /// class base, an origin-square prefix, and a deterministic target order.
-pub(super) struct ThreatTables {
+pub(crate) struct ThreatTables<const DIMENSIONS: usize = THREAT_DIMENSIONS> {
     /// Used for the per-class feature stride of each attacker piece code:
     /// its pseudo-target total over valid origin squares (pawn back ranks
     /// excluded).
-    pub(super) helper_piece_offsets: [usize; 16],
+    pub(crate) helper_piece_offsets: [usize; 16],
     /// Used for the global feature-space base per attacker piece code.
     pub(super) helper_global_offsets: [usize; 16],
     /// Used for the prefix offset for each attacker piece code and origin
@@ -26,7 +27,7 @@ pub(super) struct ThreatTables {
     offsets: [[usize; 64]; 16],
     /// Used for the base selected by oriented attacker, attacked piece,
     /// and square ordering.
-    index_lut1: [[[usize; 2]; 16]; 16],
+    pub(crate) index_lut1: [[[usize; 2]; 16]; 16],
     /// Used for the target-order rank indexed by piece code, origin, and
     /// destination.
     index_lut2: Vec<u8>,
@@ -56,43 +57,67 @@ impl ThreatTables {
             "FullThreats target-order table",
         )?;
         index_lut2.resize(index_lut2_length, 0);
+        Ok(Self::build(&NUM_VALID_TARGETS, &THREAT_MAP, index_lut2))
+    }
+}
+
+impl<const DIMENSIONS: usize> ThreatTables<DIMENSIONS> {
+    /// Build the origin prefixes, target ranks and class offsets once.
+    /// The caller supplies storage so CURRENT/BIG can report allocation
+    /// failure and SF19 can keep its process-wide lazy table.
+    ///
+    /// # Arguments
+    ///
+    /// * `target_counts` - number of classes for each attacker code
+    /// * `class_map` - victim classes by piece type, negative for excluded pairs
+    /// * `index_lut2` - zeroed storage for each piece, origin and destination
+    pub(crate) fn build(
+        target_counts: &[usize; 16],
+        class_map: &[[i32; 6]; 6],
+        index_lut2: Vec<u8>,
+    ) -> Self {
+        debug_assert_eq!(index_lut2.len(), 16 * 64 * 64);
         let mut tables = Self {
             helper_piece_offsets: [0; 16],
             helper_global_offsets: [0; 16],
             offsets: [[0; 64]; 16],
-            index_lut1: [[[THREAT_DIMENSIONS; 2]; 16]; 16],
+            index_lut1: [[[DIMENSIONS; 2]; 16]; 16],
             index_lut2,
         };
+        // Only CURRENT/BIG has a pawn-on-pawn class. Its ordering
+        // includes the forward square as well as both diagonals.
+        let pawn_push = class_map[PAWN - 1][PAWN - 1] >= 0;
         let mut cumulative_offset = 0;
         for piece in ALL_PIECES {
             let mut cumulative_piece_offset = 0;
             for from in 0..64 {
                 tables.offsets[piece][from] = cumulative_piece_offset;
-                let targets = pseudo_targets(type_of(piece), color_of(piece), from);
-                for (order, &target) in targets.iter().enumerate() {
-                    tables.index_lut2[target_order_offset(piece, from, target)] =
-                        u8::try_from(order).unwrap_or(u8::MAX);
+                let targets = pseudo_targets(type_of(piece), color_of(piece), from, pawn_push);
+                let count = targets.len();
+                // At most 27 targets (a queen on an empty board).
+                for (order, target) in (0_u8..).zip(targets) {
+                    tables.index_lut2[target_order_offset(piece, from, target)] = order;
                 }
                 if type_of(piece) != PAWN || (8..=55).contains(&from) {
-                    cumulative_piece_offset += targets.len();
+                    cumulative_piece_offset += count;
                 }
             }
             tables.helper_piece_offsets[piece] = cumulative_piece_offset;
             tables.helper_global_offsets[piece] = cumulative_offset;
-            cumulative_offset += NUM_VALID_TARGETS[piece] * cumulative_piece_offset;
+            cumulative_offset += target_counts[piece] * cumulative_piece_offset;
         }
-        debug_assert_eq!(cumulative_offset, THREAT_DIMENSIONS);
+        debug_assert_eq!(cumulative_offset, DIMENSIONS);
 
         for attacker in ALL_PIECES {
             for attacked in ALL_PIECES {
                 let attacker_type = type_of(attacker);
                 let attacked_type = type_of(attacked);
-                let mapped = THREAT_MAP[attacker_type - 1][attacked_type - 1];
-                if mapped < 0 {
+                let Ok(mapped) = usize::try_from(class_map[attacker_type - 1][attacked_type - 1])
+                else {
                     continue;
-                }
+                };
                 let feature = tables.helper_global_offsets[attacker]
-                    + (color_of(attacked) * (NUM_VALID_TARGETS[attacker] / 2) + mapped as usize)
+                    + (color_of(attacked) * (target_counts[attacker] / 2) + mapped)
                         * tables.helper_piece_offsets[attacker];
                 tables.index_lut1[attacker][attacked][0] = feature;
                 let enemy = (attacker ^ attacked) == 8;
@@ -103,7 +128,7 @@ impl ThreatTables {
                 }
             }
         }
-        Ok(tables)
+        tables
     }
 
     /// Maps one occupied attack to a king-oriented row or sentinel.
@@ -123,9 +148,9 @@ impl ThreatTables {
     ///
     /// # Returns
     ///
-    /// A row below [`THREAT_DIMENSIONS`], or a sentinel value no smaller than
-    /// it for unsupported combinations.
-    pub(super) fn threat_index(
+    /// A row below the format's dimension, or a value at least that large
+    /// for unsupported combinations.
+    pub(crate) fn threat_index(
         &self,
         perspective: usize,
         attacker: usize,
@@ -134,7 +159,7 @@ impl ThreatTables {
         attacked: usize,
         king_square: usize,
     ) -> usize {
-        let orientation = (if file(king_square) < 4 { 0 } else { 7 }) ^ (56 * perspective);
+        let orientation = threat_orientation(king_square, perspective);
         let from_oriented = from ^ orientation;
         let to_oriented = to ^ orientation;
         let swap = 8 * perspective;
@@ -187,7 +212,7 @@ pub(super) fn threat_row_support(tables: &ThreatTables) -> ThreatRowSupport {
             if type_of(attacker) == PAWN && !(8..=55).contains(&from) {
                 continue;
             }
-            for to in pseudo_targets(type_of(attacker), color_of(attacker), from) {
+            for to in pseudo_targets(type_of(attacker), color_of(attacker), from, true) {
                 for attacked in ALL_PIECES {
                     let index = tables.threat_index(WHITE, attacker, from, to, attacked, 0);
                     highest = highest.max(index);
@@ -220,30 +245,33 @@ const fn target_order_offset(piece: usize, from: usize, to: usize) -> usize {
     piece * 64 * 64 + from * 64 + to
 }
 
-/// Used for producing the sorted pseudo-legal target squares behind
-/// Stockfish feature ordering.
-///
-/// # Arguments
-///
-/// * `piece_type` - Stockfish type component
-/// * `color` - Stockfish color selector, deciding pawn direction
-/// * `from` - Stockfish origin square
-///
-/// # Returns
-///
-/// Ascending target squares reachable on an empty board.
-pub(super) fn pseudo_targets(piece_type: usize, color: usize, from: usize) -> Vec<usize> {
-    let mut targets = Vec::with_capacity(32);
+/// Orient both `FullThreats` and SF19 pawn pairs relative to the observing king.
+pub(crate) const fn threat_orientation(king_square: usize, perspective: usize) -> usize {
+    (if file(king_square) < 4 { 0 } else { 7 }) ^ (56 * perspective)
+}
+
+/// Enumerate empty-board targets by increasing Stockfish square number.
+/// The mask stores Stockfish indices directly. Use the raw bit indices
+/// without converting between board orientations.
+fn pseudo_targets(
+    piece_type: usize,
+    color: usize,
+    from: usize,
+    pawn_push: bool,
+) -> impl ExactSizeIterator<Item = usize> {
+    let mut targets = 0_u64;
     match piece_type {
         PAWN => {
             let next_rank = rank(from) as i32 + if color == WHITE { 1 } else { -1 };
             if (0..8).contains(&next_rank) {
-                targets.push(square(file(from), next_rank as usize));
+                if pawn_push {
+                    targets |= 1_u64 << square(file(from), next_rank as usize);
+                }
                 if file(from) > 0 {
-                    targets.push(square(file(from) - 1, next_rank as usize));
+                    targets |= 1_u64 << square(file(from) - 1, next_rank as usize);
                 }
                 if file(from) < 7 {
-                    targets.push(square(file(from) + 1, next_rank as usize));
+                    targets |= 1_u64 << square(file(from) + 1, next_rank as usize);
                 }
             }
         }
@@ -257,18 +285,55 @@ pub(super) fn pseudo_targets(piece_type: usize, color: usize, from: usize) -> Ve
                 let target_file = file(from) as i32 + file_delta;
                 let target_rank = rank(from) as i32 + rank_delta;
                 if on_board(target_file, target_rank) {
-                    targets.push(square(target_file as usize, target_rank as usize));
+                    targets |= 1_u64 << square(target_file as usize, target_rank as usize);
                 }
             }
         }
         BISHOP | ROOK | QUEEN => {
             visit_slider_targets(piece_type, from, |to| {
-                targets.push(to);
+                targets |= 1_u64 << to;
                 true
             });
         }
         _ => {}
     }
-    targets.sort_unstable();
-    targets
+    Square::in_bitboard(targets).map(|target| usize::from(target.index()))
+}
+
+/// Recompute target order independently of the ray walker and jump tables.
+/// The two formats differ only in pawn pushes.
+#[test]
+fn empty_board_targets_match_every_origin_in_stockfish_order() {
+    for piece in ALL_PIECES {
+        let kind = type_of(piece);
+        let color = color_of(piece);
+        for from in 0..64 {
+            for pawn_push in [false, true] {
+                let expected = (0..64).filter(|&to| {
+                    let dx = file(from).abs_diff(file(to));
+                    let dy = rank(from).abs_diff(rank(to));
+                    let diagonal = dx == dy;
+                    let straight = dx == 0 || dy == 0;
+                    from != to
+                        && match kind {
+                            PAWN => {
+                                dy == 1
+                                    && (to > from) == (color == WHITE)
+                                    && (dx == 1 || (pawn_push && dx == 0))
+                            }
+                            KNIGHT => dx * dy == 2,
+                            BISHOP => diagonal,
+                            ROOK => straight,
+                            QUEEN => straight || diagonal,
+                            KING => dx.max(dy) == 1,
+                            _ => unreachable!(),
+                        }
+                });
+                assert!(
+                    pseudo_targets(kind, color, from, pawn_push).eq(expected),
+                    "piece {piece}, from {from}, pawn push {pawn_push}"
+                );
+            }
+        }
+    }
 }

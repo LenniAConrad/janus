@@ -62,11 +62,22 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
     }
     validate_promotion(moving, encoded_to, mv)?;
 
-    let castle_right = position.castle_right_for_move(moving, encoded_to);
-    let castle = prepare_castle(position, moving, from, castle_right)?;
-    let actual_to = castle.map_or(encoded_to, |record| record.king_to);
-    let en_passant_capture = castle.is_none()
-        && moving.kind == PieceKind::Pawn
+    if let Some(right) = position.castle_right_for_move(moving, encoded_to) {
+        return make_castle(position, moving, from, right);
+    }
+
+    // A non-pawn move to an empty square can no longer be a capture,
+    // a promotion or a double push. Only king and rook moves affect rights.
+    if moving.kind != PieceKind::Pawn && position.piece_at(encoded_to).is_none() {
+        let undo = begin_move(position, moving, from, None);
+        relocate(position, moving, from, encoded_to);
+        position.double_push_history = None;
+        position.en_passant = None;
+        finish_turn(position, false);
+        return Ok(undo);
+    }
+
+    let en_passant_capture = moving.kind == PieceKind::Pawn
         && position.en_passant == Some(encoded_to)
         && position.piece_at(encoded_to).is_none()
         && from.file() != encoded_to.file();
@@ -75,15 +86,79 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
             .offset(0, if moving.color == Color::White { 1 } else { -1 })
             .ok_or_else(|| CoreError::new("en-passant capture leaves the board"))?
     } else {
-        actual_to
+        encoded_to
     };
-    let captured = if castle.is_none() {
-        validate_capture(position, moving, capture_square, en_passant_capture)?
+    let captured = validate_capture(position, moving, capture_square, en_passant_capture)?;
+    let undo = begin_move(position, moving, from, captured);
+    if let Some((piece, square)) = captured {
+        position
+            .take(square)
+            .expect("validated captured square remains occupied");
+        position.update_structure_key(piece, square.bit());
+    }
+    if let Some(kind) = mv.promotion() {
+        let placed = Piece::new(moving.color, kind);
+        position
+            .take(from)
+            .expect("validated move source remains occupied");
+        position.put(placed, encoded_to);
+        position.update_structure_key(moving, from.bit());
+        position.update_structure_key(placed, encoded_to.bit());
     } else {
-        None
-    };
+        relocate(position, moving, from, encoded_to);
+    }
 
-    let undo = Undo {
+    // Only a double pawn push can leave an en-passant target. All other
+    // moves expire both the capture right and the history hint.
+    (position.double_push_history, position.en_passant) =
+        if moving.kind == PieceKind::Pawn && from.row().abs_diff(encoded_to.row()) == 2 {
+            let target = Square::from_file_row(from.file(), (from.row() + encoded_to.row()) / 2);
+            super::movegen::en_passant_targets(position, moving.color.opposite(), target)
+        } else {
+            (None, None)
+        };
+    finish_turn(
+        position,
+        moving.kind == PieceKind::Pawn || captured.is_some(),
+    );
+    Ok(undo)
+}
+
+/// Save the pre-move state and revoke any rights lost by this move.
+#[inline]
+fn begin_move(
+    position: &mut Position,
+    moving: Piece,
+    from: Square,
+    captured: Option<(Piece, Square)>,
+) -> Undo {
+    let undo = snapshot(position, moving, captured, None);
+
+    if position.castling_rights.bits() != 0 {
+        position
+            .castling_rights
+            .retain(castling_keep_mask(position, moving, from, captured));
+    }
+    undo
+}
+
+/// Move a piece without promotion and update its structure contribution.
+/// Undo restores the previous structure keys directly from the snapshot.
+#[inline]
+fn relocate(position: &mut Position, moving: Piece, from: Square, to: Square) {
+    position.relocate(moving, from, to);
+    position.update_structure_key(moving, from.bit() ^ to.bit());
+}
+
+/// Save the reversible fields after validation and before any board writes.
+#[inline]
+fn snapshot(
+    position: &Position,
+    moving: Piece,
+    captured: Option<(Piece, Square)>,
+    castle: Option<CastleUndo>,
+) -> Undo {
+    Undo {
         checkers: position.checkers,
         structure_keys: position.structure_keys,
         moved: moving,
@@ -94,52 +169,13 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
         double_push_history: position.double_push_history,
         halfmove_clock: position.halfmove_clock,
         fullmove_number: position.fullmove_number,
-    };
+    }
+}
 
-    if position.castling_rights.bits() != 0 {
-        position
-            .castling_rights
-            .retain(castling_keep_mask(position, from, encoded_to));
-    }
-    position
-        .take(from)
-        .expect("validated move source remains occupied");
-    if let Some((_, square)) = captured {
-        position
-            .take(square)
-            .expect("validated captured square remains occupied");
-    }
-    if let Some(record) = castle {
-        position
-            .take(record.rook_from)
-            .expect("validated castling rook remains occupied");
-        position.put(record.rook, record.rook_to);
-    }
-    let placed = Piece::new(moving.color, mv.promotion().unwrap_or(moving.kind));
-    position.put(placed, actual_to);
-
-    // Each changed bitboard contributes once, with both ends of a relocation
-    // folded together. Castling can leave either piece on its original square.
-    if placed == moving {
-        position.update_structure_key(moving, from.bit() ^ actual_to.bit());
-    } else {
-        position.update_structure_key(moving, from.bit());
-        position.update_structure_key(placed, actual_to.bit());
-    }
-    if let Some((piece, square)) = captured {
-        position.update_structure_key(piece, square.bit());
-    }
-    if let Some(record) = castle {
-        position.update_structure_key(record.rook, record.rook_from.bit() ^ record.rook_to.bit());
-    }
-
-    position.double_push_history = position.double_push_hint(moving, from, actual_to);
-    position.en_passant = super::movegen::legal_en_passant(
-        position,
-        moving.color.opposite(),
-        position.double_push_history,
-    );
-    if moving.kind == PieceKind::Pawn || captured.is_some() {
+/// Advance the clocks and invalidate the checker mask for the new side.
+#[inline]
+fn finish_turn(position: &mut Position, reset_clock: bool) {
+    if reset_clock {
         position.halfmove_clock = 0;
     } else {
         position.halfmove_clock = position.halfmove_clock.saturating_add(1);
@@ -149,6 +185,36 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
     }
     position.side_to_move = position.side_to_move.opposite();
     position.checkers = CHECKERS_UNKNOWN;
+}
+
+/// Keep the two-piece transition separate from ordinary moves. In Chess960
+/// either piece can stay put or land on the other piece's starting square.
+#[allow(clippy::expect_used)] // Invariant: the validated king and rook occupy distinct squares.
+#[cold]
+fn make_castle(
+    position: &mut Position,
+    king: Piece,
+    from: Square,
+    right: CastlingRight,
+) -> Result<Undo, CoreError> {
+    let castle = prepare_castle(position, king, from, right)?;
+    let undo = snapshot(position, king, None, Some(castle));
+    position
+        .castling_rights
+        .retain(!CastlingRights::color_mask(king.color));
+    position
+        .take(from)
+        .expect("validated castling king remains occupied");
+    position
+        .take(castle.rook_from)
+        .expect("validated castling rook remains occupied");
+    position.put(castle.rook, castle.rook_to);
+    position.put(king, castle.king_to);
+    position.update_structure_key(king, from.bit() ^ castle.king_to.bit());
+    position.update_structure_key(castle.rook, castle.rook_from.bit() ^ castle.rook_to.bit());
+    position.double_push_history = None;
+    position.en_passant = None;
+    finish_turn(position, false);
     Ok(undo)
 }
 
@@ -170,8 +236,8 @@ pub(super) fn make_move(position: &mut Position, mv: Move) -> Result<Undo, CoreE
 ///
 /// # Panics
 ///
-/// Panics if a square recorded by the undo pair is unexpectedly empty, which
-/// would indicate the LIFO move/undo discipline was violated.
+/// Panics if a recorded square is unexpectedly empty or an ordinary
+/// move's destination no longer contains the piece being returned.
 // Not an error path: `unmake_move` has no result, and continuing after a
 // broken LIFO discipline would corrupt the board silently.
 #[allow(clippy::expect_used)] // Invariant: the undo pair names occupied squares.
@@ -192,10 +258,14 @@ pub(super) fn unmake_move(position: &mut Position, mv: Move, undo: Undo) {
         position.put(undo.moved, mv.from());
         position.put(castle.rook, castle.rook_from);
     } else {
-        position
-            .take(mv.to())
-            .expect("moved piece remains on its undo square");
-        position.put(undo.moved, mv.from());
+        if mv.promotion().is_none() {
+            position.relocate(undo.moved, mv.to(), mv.from());
+        } else {
+            position
+                .take(mv.to())
+                .expect("promoted piece remains on its undo square");
+            position.put(undo.moved, mv.from());
+        }
         if let Some((piece, square)) = undo.captured {
             position.put(piece, square);
         }
@@ -352,13 +422,11 @@ fn validate_capture(
 /// * `position` - position queried before any mutation
 /// * `moving` - castling king piece
 /// * `king_from` - king's current square
-/// * `right` - resolved castling-right bit, or `None` for a non-castling move
+/// * `right` - resolved castling-right bit
 ///
 /// # Returns
 ///
-/// `Some(CastleUndo)` carrying the rook piece, both rook squares, and the
-/// king's destination when the move castles, or `None` when `right` is
-/// `None`.
+/// The rook, both rook squares and the king's destination.
 ///
 /// # Errors
 ///
@@ -369,11 +437,8 @@ fn prepare_castle(
     position: &Position,
     moving: Piece,
     king_from: Square,
-    right: Option<CastlingRight>,
-) -> Result<Option<CastleUndo>, CoreError> {
-    let Some(right) = right else {
-        return Ok(None);
-    };
+    right: CastlingRight,
+) -> Result<CastleUndo, CoreError> {
     let kingside = right.is_kingside();
     let rook_from = position
         .castling_rook(right)
@@ -389,61 +454,43 @@ fn prepare_castle(
             return Err(CoreError::new("castling destination is occupied"));
         }
     }
-    Ok(Some(CastleUndo {
+    Ok(CastleUndo {
         rook,
         rook_from,
         rook_to,
         king_to,
-    }))
+    })
 }
 
-/// Used for computing the castling permissions retained after two relevant
-/// squares change.
-///
-/// Intersects [`castling_square_keep_mask`] for the move's source and encoded
-/// destination so rights are stripped whether a king or rook departs or a
-/// rook is captured on its identity square.
-///
-/// # Arguments
-///
-/// * `position` - position supplying king and castling-rook identity squares
-/// * `first` - move source square
-/// * `second` - encoded move destination square
-///
-/// # Returns
-///
-/// Bit mask to AND with the current castling-rights bits.
-fn castling_keep_mask(position: &Position, first: Square, second: Square) -> u8 {
-    castling_square_keep_mask(position, first) & castling_square_keep_mask(position, second)
-}
-
-/// Used for computing the permissions retained after one king/rook identity
-/// square changes.
-///
-/// A change on a king's square strips both rights of that color; a change on a castling rook's square strips
-/// only the single right bound to that rook.
-///
-/// # Arguments
-///
-/// * `position` - position supplying king and castling-rook identity squares
-/// * `square` - square whose occupant changes during the move
-///
-/// # Returns
-///
-/// Bit mask of castling rights that survive the change on `square`.
-fn castling_square_keep_mask(position: &Position, square: Square) -> u8 {
-    let mut keep =
-        CastlingRights::color_mask(Color::White) | CastlingRights::color_mask(Color::Black);
-    if position.king_square(Color::White) == square {
-        keep &= !CastlingRights::color_mask(Color::White);
-    }
-    if position.king_square(Color::Black) == square {
-        keep &= !CastlingRights::color_mask(Color::Black);
-    }
-    for right in CastlingRight::ALL {
-        if position.castling_rook(right) == Some(square) {
-            keep &= !right.bit();
+/// Only a king move, a rook move or a rook capture can revoke a
+/// permission. Both sides can lose rights on the same move.
+fn castling_keep_mask(
+    position: &Position,
+    moving: Piece,
+    from: Square,
+    captured: Option<(Piece, Square)>,
+) -> u8 {
+    let mut lost = match moving.kind {
+        PieceKind::King => CastlingRights::color_mask(moving.color),
+        PieceKind::Rook => rook_permission(position, moving.color, from),
+        _ => 0,
+    };
+    if let Some((victim, square)) = captured {
+        if victim.kind == PieceKind::Rook {
+            lost |= rook_permission(position, victim.color, square);
         }
     }
-    keep
+    !lost
+}
+
+/// A rook may be promoted or share a wing with another rook. Match
+/// its recorded square, including the original Chess960 rook file.
+fn rook_permission(position: &Position, color: Color, square: Square) -> u8 {
+    let kingside = square.file() > position.king_square(color).file();
+    let right = CastlingRight::for_side(color, kingside);
+    if position.castling_rook(right) == Some(square) {
+        right.bit()
+    } else {
+        0
+    }
 }

@@ -20,7 +20,7 @@
 use crate::threading::spawn_scoped_or_run;
 use janus_core::{Move, NO_MOVE};
 use std::mem::MaybeUninit;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// Used for locating the two-bit [`Bound`] field in a packed payload word.
 ///
@@ -38,6 +38,8 @@ const SCORE_SHIFT: u32 = 32;
 ///
 /// Depth values are stored modulo `2^13`; no search depth approaches that.
 const DEPTH_BITS: u32 = 13;
+/// Depth occupies the low 13 bits after shifting out the move and bound.
+const DEPTH_MASK: u64 = (1 << DEPTH_BITS) - 1;
 /// Used for locating the was-PV flag, the bit above the depth field.
 ///
 /// Set when the stored position was searched as a principal-variation node,
@@ -48,11 +50,11 @@ const PV_SHIFT: u32 = DEPTH_SHIFT + DEPTH_BITS;
 /// Sampling at most 1,000 buckets keeps the occupancy estimate's cost
 /// independent of the configured hash size.
 const HASHFULL_SAMPLE_BUCKETS: usize = 1_000;
-/// Used for marking occupancy in a shared entry's generation metadata word.
-///
-/// The flag sits above the low 16 generation bits, so an all-zero metadata
-/// word always reads as unoccupied.
-const SHARED_OCCUPIED: u32 = 1 << 16;
+/// Shared entries keep a nonzero reset epoch above the 16 generation bits.
+/// Epoch zero denotes untouched or physically cleared storage.
+const EPOCH_STEP: u32 = 1 << u16::BITS;
+/// Extract just the reset epoch, independent of the search generation.
+const EPOCH_MASK: u32 = !(EPOCH_STEP - 1);
 /// Used for limiting non-blocking writer-lock attempts on the search hot
 /// path.
 ///
@@ -84,6 +86,19 @@ fn bucket_index(key: u64, mask: usize) -> usize {
     (mixed as usize) & mask
 }
 
+/// Extract a packed move or generation, discarding the fields above it.
+#[allow(clippy::cast_possible_truncation)] // Only the low 16 bits belong to this field.
+const fn low_u16(word: u64) -> u16 {
+    word as u16
+}
+
+/// Both tables sample at most 1,000 buckets from a nonempty allocation.
+#[allow(clippy::cast_possible_truncation)] // The fraction scaled by 1,000 fits in u16.
+fn occupancy_per_mille(current: usize, sample_size: usize) -> u16 {
+    debug_assert!((1..=HASHFULL_SAMPLE_BUCKETS).contains(&sample_size) && current <= sample_size);
+    (current * 1_000 / sample_size) as u16
+}
+
 /// Alpha-beta bound represented by a table entry.
 ///
 /// The variant is packed into two bits of a [`TtPayload`]; the fourth bit
@@ -100,30 +115,9 @@ pub enum Bound {
 }
 
 impl Bound {
-    /// Used for obtaining the two-bit packed representation of the bound.
-    ///
-    /// # Returns
-    ///
-    /// The value `0`, `1`, or `2` matching the payload encoding.
-    const fn bits(self) -> u8 {
-        match self {
-            Self::Exact => 0,
-            Self::Lower => 1,
-            Self::Upper => 2,
-        }
-    }
-
-    /// Used for decoding a two-bit bound, rejecting the reserved value `3`.
-    ///
-    /// # Arguments
-    ///
-    /// * `bits` - two-bit packed bound representation
-    ///
-    /// # Returns
-    ///
-    /// The decoded bound, or `None` for the reserved bit pattern.
-    const fn from_bits(bits: u8) -> Option<Self> {
-        match bits {
+    /// Read the two bound bits from a payload, rejecting the reserved value 3.
+    const fn from_payload(raw: u64) -> Option<Self> {
+        match (raw >> FLAG_SHIFT) & 3 {
             0 => Some(Self::Exact),
             1 => Some(Self::Lower),
             2 => Some(Self::Upper),
@@ -165,12 +159,11 @@ impl TtPayload {
     /// Packed 64-bit payload word.
     #[must_use]
     pub fn new(depth: u16, score: i32, bound: Bound, best_move: u16) -> Self {
-        let depth_mask = (1_u64 << DEPTH_BITS) - 1;
         let score_bits = u32::from_ne_bytes(score.to_ne_bytes());
         Self(
             u64::from(best_move)
-                | (u64::from(bound.bits()) << FLAG_SHIFT)
-                | ((u64::from(depth) & depth_mask) << DEPTH_SHIFT)
+                | (u64::from(bound as u8) << FLAG_SHIFT)
+                | ((u64::from(depth) & DEPTH_MASK) << DEPTH_SHIFT)
                 | (u64::from(score_bits) << SCORE_SHIFT),
         )
     }
@@ -190,12 +183,8 @@ impl TtPayload {
     /// reserved bit pattern.
     #[must_use]
     pub fn from_raw(raw: u64) -> Option<Self> {
-        let bits = u8::try_from((raw >> FLAG_SHIFT) & 3).ok()?;
-        if Bound::from_bits(bits).is_some() {
-            Some(Self(raw))
-        } else {
-            None
-        }
+        Bound::from_payload(raw)?;
+        Some(Self(raw))
     }
 
     /// Used for retrieving the packed 64-bit representation.
@@ -215,7 +204,7 @@ impl TtPayload {
     /// The 13-bit depth field as an unsigned ply count.
     #[must_use]
     pub fn depth(self) -> u16 {
-        u16::try_from((self.0 >> DEPTH_SHIFT) & ((1_u64 << DEPTH_BITS) - 1)).unwrap_or(0)
+        low_u16((self.0 >> DEPTH_SHIFT) & DEPTH_MASK)
     }
 
     /// Used for retrieving the packed signed search score.
@@ -228,7 +217,8 @@ impl TtPayload {
     /// Signed 32-bit score in its stored position-relative frame.
     #[must_use]
     pub fn score(self) -> i32 {
-        let bits = u32::try_from(self.0 >> SCORE_SHIFT).unwrap_or(0);
+        #[allow(clippy::cast_possible_truncation)] // The upper half is exactly 32 bits.
+        let bits = (self.0 >> SCORE_SHIFT) as u32;
         i32::from_ne_bytes(bits.to_ne_bytes())
     }
 
@@ -266,12 +256,13 @@ impl TtPayload {
     ///
     /// # Returns
     ///
-    /// The decoded [`Bound`]; the reserved bit pattern falls back to
-    /// [`Bound::Exact`].
+    /// The decoded [`Bound`]. [`Self::from_raw`] rejects the reserved pattern.
     #[must_use]
     pub fn bound(self) -> Bound {
-        let bits = u8::try_from((self.0 >> FLAG_SHIFT) & 3).unwrap_or(0);
-        Bound::from_bits(bits).unwrap_or(Bound::Exact)
+        Bound::from_payload(self.0).unwrap_or_else(|| {
+            debug_assert!(false, "reserved bound in validated payload");
+            Bound::Upper
+        })
     }
 
     /// Used for retrieving the stored move bit pattern, including
@@ -282,7 +273,7 @@ impl TtPayload {
     /// The low 16 payload bits without validity filtering.
     #[must_use]
     pub fn best_move_raw(self) -> u16 {
-        u16::try_from(self.0 & u64::from(u16::MAX)).unwrap_or(NO_MOVE)
+        low_u16(self.0)
     }
 
     /// Used for retrieving a valid stored move, if present.
@@ -335,18 +326,23 @@ fn workers_for_table(entries: usize, configured: usize) -> usize {
 /// # Arguments
 ///
 /// * `entries` - bucket slice to reset
-/// * `value` - value written into every bucket
+/// * `reset` - clears one disjoint span of buckets
 /// * `configured` - maximum number of workers performing the fill
-fn clear_in_parallel<T: Copy + Send>(entries: &mut [T], value: T, configured: usize) {
+fn clear_in_parallel<T: Send>(
+    entries: &mut [T],
+    configured: usize,
+    reset: impl Fn(&mut [T]) + Sync,
+) {
     let workers = workers_for_table(entries.len(), configured);
     if workers == 1 {
-        entries.fill(value);
+        reset(entries);
         return;
     }
     let chunk = entries.len().div_ceil(workers);
+    let reset = &reset;
     std::thread::scope(|scope| {
         for slice in entries.chunks_mut(chunk) {
-            spawn_scoped_or_run(scope, "janus-tt-clear", move || slice.fill(value));
+            spawn_scoped_or_run(scope, "janus-tt-clear", move || reset(slice));
         }
     });
 }
@@ -417,7 +413,7 @@ struct Entry {
     occupied: bool,
 }
 
-/// One local bucket as stored: `[key_xor_data, data, metadata]`, where the
+/// The three-word form of a local bucket is `[key_xor_data, data, metadata]`. The
 /// metadata word holds the generation in its low 16 bits and
 /// [`LOCAL_OCCUPIED`] above them.
 ///
@@ -452,7 +448,7 @@ impl Entry {
         Self {
             key_xor_data: slot[0],
             data: slot[1],
-            generation: u16::try_from(slot[2] & u64::from(u16::MAX)).unwrap_or(0),
+            generation: low_u16(slot[2]),
             occupied: slot[2] & LOCAL_OCCUPIED != 0,
         }
     }
@@ -549,9 +545,7 @@ fn pack_continuation(continuation: &[Move]) -> [u64; LINE_CONTINUATION_WORDS] {
 fn unpack_continuation(words: [u64; LINE_CONTINUATION_WORDS]) -> Vec<Move> {
     words
         .iter()
-        .flat_map(|&word| {
-            (0..4).map(move |slot| u16::try_from((word >> (slot * 16)) & 0xffff).unwrap_or(NO_MOVE))
-        })
+        .flat_map(|&word| (0..4).map(move |slot| low_u16(word >> (slot * 16))))
         .map_while(|raw| {
             if raw == NO_MOVE {
                 None
@@ -560,6 +554,122 @@ fn unpack_continuation(words: [u64; LINE_CONTINUATION_WORDS]) -> Vec<Move> {
             }
         })
         .collect()
+}
+
+/// The smallest compact table can fit the generation and one occupancy bit.
+const COMPACT_MIN_ENTRIES: usize = 1 << 17;
+const _: () = assert!((LOCAL_OCCUPIED | u16::MAX as u64) == (COMPACT_MIN_ENTRIES - 1) as u64);
+
+/// Compact slots use the low bits of the first word for metadata.
+type CompactSlot = [u64; 2];
+
+/// Bits of the compact tag that can be recovered from the bucket index.
+///
+/// The index fixes the low bits of `key ^ (key >> 32)`. Retaining at least
+/// the high 32 key bits therefore lets us recover all omitted key bits.
+/// The first 16 available bits hold the generation. The rest store a nonzero
+/// reset epoch, with zero reserved for a physically empty slot.
+#[derive(Debug)]
+struct CompactLayout {
+    /// Low bits replaced by the generation and reset epoch.
+    metadata_mask: u64,
+    /// Current reset epoch, shifted above the generation.
+    epoch: u64,
+}
+
+impl CompactLayout {
+    /// Even a table with more than 2^32 buckets retains the full high word.
+    fn new(count: usize) -> Self {
+        debug_assert!(count.is_power_of_two() && count >= COMPACT_MIN_ENTRIES);
+        Self {
+            metadata_mask: (count - 1) as u64 & u64::from(u32::MAX),
+            epoch: LOCAL_OCCUPIED,
+        }
+    }
+
+    /// Advance the epoch and report whether it wrapped. The caller must
+    /// sweep on wrap, which happens every time at the smallest size.
+    fn advance_and_check_wrap(&mut self) -> bool {
+        let next = self.epoch + LOCAL_OCCUPIED;
+        if next > self.metadata_mask {
+            self.epoch = LOCAL_OCCUPIED;
+            true
+        } else {
+            self.epoch = next;
+            false
+        }
+    }
+
+    /// Combine the independent key bits and the current epoch for a probe
+    /// or store. The generation is ignored by probes.
+    #[inline]
+    fn tag(&self, key_xor_data: u64) -> u64 {
+        (key_xor_data & !self.metadata_mask) | self.epoch
+    }
+}
+
+/// Local storage uses two words per slot when the bucket index encodes
+/// enough key bits. Small tables keep a separate metadata word.
+#[derive(Debug)]
+enum LocalSlots {
+    /// Between 17 and 32 bits of the first word hold metadata.
+    Compact(Box<[CompactSlot]>, CompactLayout),
+    /// The original three-word representation for small tables.
+    Full(Box<[Slot]>),
+}
+
+/// Allocate zeroed slots and fault them in with the requested worker limit.
+fn allocate_slots<const WORDS: usize>(
+    count: usize,
+    configured: usize,
+) -> Option<Box<[[u64; WORDS]]>> {
+    let mut reservation: Vec<[u64; WORDS]> = Vec::new();
+    reservation.try_reserve_exact(count).ok()?;
+    drop(reservation);
+    let mut slots = vec![[0; WORDS]; count].into_boxed_slice();
+    prefault_in_parallel(&mut slots, configured, || [0; WORDS]);
+    Some(slots)
+}
+
+impl LocalSlots {
+    /// Decode one entry, recovering the full key check from the index.
+    ///
+    /// The low bits of `key ^ (key >> 32)` equal the index's low bits.
+    /// The stored high bits of `key ^ data` thus suffice to recover the
+    /// omitted low bits for every occupant of this particular bucket.
+    #[inline]
+    fn read(&self, index: usize) -> Entry {
+        match self {
+            Self::Compact(slots, layout) => {
+                let [tag, data] = slots[index];
+                let low = (index as u64) ^ ((tag ^ data) >> 32) ^ data;
+                let mask = layout.metadata_mask;
+                Entry {
+                    key_xor_data: (tag & !mask) | (low & mask),
+                    data,
+                    generation: low_u16(tag),
+                    occupied: tag & mask & !u64::from(u16::MAX) == layout.epoch,
+                }
+            }
+            Self::Full(slots) => Entry::from_slot(slots[index]),
+        }
+    }
+
+    /// Keep all payload bits and all key bits independent of the index.
+    #[inline]
+    fn write(&mut self, index: usize, entry: Entry) {
+        match self {
+            Self::Compact(slots, layout) => {
+                let tag = if entry.occupied {
+                    layout.tag(entry.key_xor_data)
+                } else {
+                    entry.key_xor_data & !layout.metadata_mask
+                };
+                slots[index] = [tag | u64::from(entry.generation), entry.data];
+            }
+            Self::Full(slots) => slots[index] = entry.to_slot(),
+        }
+    }
 }
 
 /// Single-threaded direct-mapped transposition table.
@@ -572,8 +682,8 @@ fn unpack_continuation(words: [u64; LINE_CONTINUATION_WORDS]) -> Vec<Move> {
 #[derive(Debug)]
 pub struct TranspositionTable {
     /// Used for storing the power-of-two direct-mapped bucket allocation.
-    entries: Box<[Slot]>,
-    /// Used for mixed-key indexing; always `entries.len() - 1`.
+    entries: LocalSlots,
+    /// The bucket count minus one, used for mixed-key indexing.
     mask: usize,
     /// Used for skipping a clear that would change nothing: `true` from the
     /// allocation or the last clear until the next store, while every bucket
@@ -582,9 +692,25 @@ pub struct TranspositionTable {
 }
 
 impl TranspositionTable {
-    /// Used for sizing an allocation before making it: the bytes one bucket
-    /// occupies, so a caller can keep a table within a memory budget.
+    /// Conservative bytes per local bucket for sizing the hash allocation.
+    /// Using the same upper bound keeps bucket counts stable for a given
+    /// hash setting. Compact tables spend only 16 of those 24 bytes.
     pub const ENTRY_BYTES: usize = std::mem::size_of::<Slot>();
+
+    /// Bytes occupied by the slots of a local table with this bucket count.
+    ///
+    /// This excludes the table header and allocator overhead. The UCI
+    /// admission budget uses [`Self::ENTRY_BYTES`] for every bucket to keep
+    /// the same capacity and collisions at a fixed hash setting.
+    #[must_use]
+    pub const fn storage_bytes(entry_count: usize) -> usize {
+        let width = if entry_count >= COMPACT_MIN_ENTRIES {
+            std::mem::size_of::<CompactSlot>()
+        } else {
+            Self::ENTRY_BYTES
+        };
+        entry_count.saturating_mul(width)
+    }
 
     /// Used for creating a table with a fixed direct-mapped allocation.
     ///
@@ -646,11 +772,14 @@ impl TranspositionTable {
             entry_count.is_power_of_two(),
             "TT size must be a power of two"
         );
-        let mut reservation: Vec<Slot> = Vec::new();
-        reservation.try_reserve_exact(entry_count).ok()?;
-        drop(reservation);
-        let mut entries = vec![EMPTY_SLOT; entry_count].into_boxed_slice();
-        prefault_in_parallel(&mut entries, configured, || EMPTY_SLOT);
+        let entries = if entry_count >= COMPACT_MIN_ENTRIES {
+            LocalSlots::Compact(
+                allocate_slots(entry_count, configured)?,
+                CompactLayout::new(entry_count),
+            )
+        } else {
+            LocalSlots::Full(allocate_slots(entry_count, configured)?)
+        };
         Some(Self {
             entries,
             mask: entry_count - 1,
@@ -665,7 +794,7 @@ impl TranspositionTable {
     /// Total bucket count of the allocation.
     #[must_use]
     pub const fn len(&self) -> usize {
-        self.entries.len()
+        self.mask + 1
     }
 
     /// Used for checking whether the table has no buckets.
@@ -675,7 +804,7 @@ impl TranspositionTable {
     /// `true` when the allocation contains zero buckets.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.len() == 0
     }
 
     /// Used for discarding all entries while retaining allocated storage.
@@ -688,11 +817,21 @@ impl TranspositionTable {
         self.clear_with_workers(usize::MAX);
     }
 
-    /// Clears the table as in [`Self::clear`], limiting the sweep to the given
-    /// worker count and available CPUs. A budget of zero or one runs on the caller.
+    /// Clears the table as in [`Self::clear`]. Compact tables advance their
+    /// reset epoch when possible. Any sweep uses at most the configured
+    /// workers and available CPUs. Zero or one runs on the caller.
     pub fn clear_with_workers(&mut self, configured: usize) {
         if !self.known_empty {
-            clear_in_parallel(&mut self.entries, EMPTY_SLOT, configured);
+            match &mut self.entries {
+                LocalSlots::Compact(slots, layout) => {
+                    if layout.advance_and_check_wrap() {
+                        clear_in_parallel(slots, configured, |s| s.fill([0; 2]));
+                    }
+                }
+                LocalSlots::Full(slots) => {
+                    clear_in_parallel(slots, configured, |s| s.fill(EMPTY_SLOT));
+                }
+            }
             self.known_empty = true;
         }
     }
@@ -713,13 +852,12 @@ impl TranspositionTable {
     /// Estimated occupancy in the range `0..=1000`.
     #[must_use]
     pub fn hashfull_per_mille(&self, generation: u16) -> u16 {
-        let sample_size = self.entries.len().min(HASHFULL_SAMPLE_BUCKETS);
-        let current = self.entries[..sample_size]
-            .iter()
-            .map(|slot| Entry::from_slot(*slot))
+        let sample_size = self.len().min(HASHFULL_SAMPLE_BUCKETS);
+        let current = (0..sample_size)
+            .map(|index| self.entries.read(index))
             .filter(|entry| entry.occupied && entry.generation == generation)
             .count();
-        u16::try_from(current * 1_000 / sample_size).unwrap_or(1_000)
+        occupancy_per_mille(current, sample_size)
     }
 
     /// Used for looking up `key`, treating any inconsistent XOR pair as a
@@ -739,14 +877,33 @@ impl TranspositionTable {
     /// A validated hit, or `None` for an empty, mismatched, or undecodable
     /// bucket.
     #[must_use]
+    #[inline]
     pub fn probe(&self, key: u64) -> Option<TtHit> {
-        let entry = Entry::from_slot(self.entries[self.index(key)]);
-        if !entry.occupied || entry.key_xor_data ^ entry.data != key {
-            return None;
-        }
+        let index = self.index(key);
+        let (data, generation) = match &self.entries {
+            LocalSlots::Compact(slots, layout) => {
+                let [tag, data] = slots[index];
+                // The index already matches the omitted bits of key ^ (key >> 32).
+                // Matching the remaining key bits also fixes key >> 32, so the
+                // low bits need no reconstruction. Check occupancy in the same
+                // comparison, ignoring only the generation.
+                let expected = layout.tag(key ^ data);
+                if tag & !u64::from(u16::MAX) != expected {
+                    return None;
+                }
+                (data, low_u16(tag))
+            }
+            LocalSlots::Full(slots) => {
+                let entry = Entry::from_slot(slots[index]);
+                if !entry.occupied || entry.key_xor_data ^ entry.data != key {
+                    return None;
+                }
+                (entry.data, entry.generation)
+            }
+        };
         Some(TtHit {
-            payload: TtPayload::from_raw(entry.data)?,
-            generation: entry.generation,
+            payload: TtPayload::from_raw(data)?,
+            generation,
         })
     }
 
@@ -779,7 +936,7 @@ impl TranspositionTable {
     /// * `generation` - replacement generation of the storing search
     pub fn store(&mut self, key: u64, payload: TtPayload, generation: u16) {
         let index = self.index(key);
-        let current = Entry::from_slot(self.entries[index]);
+        let current = self.entries.read(index);
         if current.occupied
             && current.generation == generation
             && TtPayload::from_raw(current.data).is_some_and(|old| old.depth() > payload.depth())
@@ -787,13 +944,15 @@ impl TranspositionTable {
             return;
         }
         let data = payload.raw();
-        self.entries[index] = Entry {
-            key_xor_data: key ^ data,
-            data,
-            generation,
-            occupied: true,
-        }
-        .to_slot();
+        self.entries.write(
+            index,
+            Entry {
+                key_xor_data: key ^ data,
+                data,
+                generation,
+                occupied: true,
+            },
+        );
         self.known_empty = false;
     }
 
@@ -828,8 +987,8 @@ impl Default for TranspositionTable {
 /// Even sequence values denote a stable snapshot and odd values denote an
 /// in-progress writer. Writers serialize through a compare-and-exchange on
 /// `sequence`; readers accept data only when equal even sequence samples
-/// surround all payload loads and metadata marks the bucket occupied. Clearing
-/// invalidates metadata alone; the next publication replaces every payload word.
+/// surround all payload loads and the metadata carries the current reset epoch.
+/// The next publication replaces every payload word.
 #[derive(Debug, Default)]
 struct SharedEntry {
     /// Used for the per-bucket sequence and writer-lock word.
@@ -838,7 +997,7 @@ struct SharedEntry {
     key_xor_data: AtomicU64,
     /// Used for holding the packed [`TtPayload`] bits.
     data: AtomicU64,
-    /// Used for holding the low 16 generation bits plus [`SHARED_OCCUPIED`].
+    /// Reset epoch in the upper half, search generation in the lower half.
     metadata: AtomicU32,
 }
 
@@ -958,7 +1117,10 @@ pub struct SharedTranspositionTable {
     mask: usize,
     /// Used for the search generation shared by every worker using this
     /// allocation.
-    generation: AtomicU32,
+    generation: AtomicU16,
+    /// Already shifted into the upper half of the metadata word. Only
+    /// exclusive access can advance this, so workers share an immutable tag.
+    epoch: u32,
     /// Used for skipping a sweep that would change nothing: `true` from the
     /// allocation or the start of the last clear until a store publishes an
     /// entry. Read-mostly, so search threads only load it once it is `false`.
@@ -1054,7 +1216,8 @@ impl SharedTranspositionTable {
         Some(Self {
             entries: entries.into_boxed_slice(),
             mask: entry_count - 1,
-            generation: AtomicU32::new(0),
+            generation: AtomicU16::new(0),
+            epoch: EPOCH_STEP,
             known_empty: AtomicBool::new(true),
             lines: lines.into_boxed_slice(),
             line_mask: line_count - 1,
@@ -1095,19 +1258,10 @@ impl SharedTranspositionTable {
     pub fn advance_generation(&self) -> u16 {
         loop {
             let current = self.generation.load(Ordering::Acquire);
-            let current_u16 = u16::try_from(current).unwrap_or(0);
-            let mut next = current_u16.wrapping_add(1);
-            if next == 0 {
-                next = 1;
-            }
+            let next = current.wrapping_add(1).max(1);
             if self
                 .generation
-                .compare_exchange_weak(
-                    current,
-                    u32::from(next),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
+                .compare_exchange_weak(current, next, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return next;
@@ -1123,7 +1277,31 @@ impl SharedTranspositionTable {
     /// The current shared generation; zero denotes a cleared table.
     #[must_use]
     pub fn generation(&self) -> u16 {
-        u16::try_from(self.generation.load(Ordering::Acquire)).unwrap_or(0)
+        self.generation.load(Ordering::Acquire)
+    }
+
+    /// Invalidate both sections of an idle pool's uniquely owned table.
+    /// Changing the epoch makes old entries invisible to probes and depth
+    /// comparisons. Sweep the metadata before reusing the first epoch.
+    pub(crate) fn clear_exclusive(&mut self, configured: usize) {
+        *self.generation.get_mut() = 0;
+        if *self.known_empty.get_mut() {
+            return;
+        }
+        if let Some(next) = self.epoch.checked_add(EPOCH_STEP) {
+            self.epoch = next;
+        } else {
+            for line in self.lines.iter_mut() {
+                *line.entry.metadata.get_mut() = 0;
+            }
+            clear_in_parallel(&mut self.entries, configured, |entries| {
+                for entry in entries {
+                    *entry.metadata.get_mut() = 0;
+                }
+            });
+            self.epoch = EPOCH_STEP;
+        }
+        *self.known_empty.get_mut() = true;
     }
 
     /// Used for discarding all entries and resetting the shared generation to
@@ -1210,10 +1388,11 @@ impl SharedTranspositionTable {
         let current = self.entries[..sample_size]
             .iter()
             .filter(|entry| {
-                Self::snapshot(entry, || ()).is_some_and(|(_, _, age, ())| age == generation)
+                self.snapshot(entry, || ())
+                    .is_some_and(|(_, _, age, ())| age == generation)
             })
             .count();
-        u16::try_from(current * 1_000 / sample_size).unwrap_or(1_000)
+        occupancy_per_mille(current, sample_size)
     }
 
     /// Used for looking up `key`, rejecting contended, torn, and colliding
@@ -1230,7 +1409,8 @@ impl SharedTranspositionTable {
     /// score still needs the caller's root-distance conversion and bound checks.
     #[must_use]
     pub fn probe(&self, key: u64) -> Option<TtHit> {
-        Self::probe_entry(&self.entries[self.index(key)], key, || ()).map(|(hit, ())| hit)
+        self.probe_entry(&self.entries[self.index(key)], key, || ())
+            .map(|(hit, ())| hit)
     }
 
     /// Used for looking up `key` in the line section, which holds only what
@@ -1247,7 +1427,7 @@ impl SharedTranspositionTable {
     #[must_use]
     pub fn probe_line(&self, key: u64) -> Option<LineHit> {
         let line = &self.lines[bucket_index(key, self.line_mask)];
-        let (hit, words) = Self::probe_entry(&line.entry, key, || {
+        let (hit, words) = self.probe_entry(&line.entry, key, || {
             std::array::from_fn(|word| line.continuation[word].load(Ordering::Acquire))
         })?;
         Some(LineHit {
@@ -1270,11 +1450,12 @@ impl SharedTranspositionTable {
     /// A validated hit and what `read_more` loaded, or `None` for an empty,
     /// contended, mismatched, or undecodable bucket.
     fn probe_entry<T>(
+        &self,
         entry: &SharedEntry,
         key: u64,
         read_more: impl FnOnce() -> T,
     ) -> Option<(TtHit, T)> {
-        let (key_xor_data, data, generation, more) = Self::snapshot(entry, read_more)?;
+        let (key_xor_data, data, generation, more) = self.snapshot(entry, read_more)?;
         if key_xor_data ^ data != key {
             return None;
         }
@@ -1372,20 +1553,15 @@ impl SharedTranspositionTable {
         let Some(sequence) = entry.try_lock() else {
             return;
         };
-        let metadata = entry.metadata.load(Ordering::Relaxed);
-        let occupied = metadata & SHARED_OCCUPIED != 0;
-        let old_generation = u16::try_from(metadata & u32::from(u16::MAX)).unwrap_or(0);
-        let preserve = occupied
-            && old_generation == generation
+        let metadata = self.epoch | u32::from(generation);
+        let preserve = entry.metadata.load(Ordering::Relaxed) == metadata
             && TtPayload::from_raw(entry.data.load(Ordering::Relaxed))
                 .is_some_and(|old| old.depth() > payload.depth());
         if !preserve {
             let data = payload.raw();
             entry.key_xor_data.store(key ^ data, Ordering::Release);
             entry.data.store(data, Ordering::Release);
-            entry
-                .metadata
-                .store(SHARED_OCCUPIED | u32::from(generation), Ordering::Release);
+            entry.metadata.store(metadata, Ordering::Release);
             write_more();
         }
         entry.unlock(sequence);
@@ -1416,6 +1592,7 @@ impl SharedTranspositionTable {
     /// `(key_xor_data, data, generation, more)` for a stable occupied bucket,
     /// or `None`.
     fn snapshot<T>(
+        &self,
         entry: &SharedEntry,
         read_more: impl FnOnce() -> T,
     ) -> Option<(u64, u64, u16, T)> {
@@ -1427,15 +1604,18 @@ impl SharedTranspositionTable {
         // writer's earlier odd sequence. The final sequence sample must then
         // observe that odd value or its later even successor, so a mixed
         // snapshot cannot validate even under the language memory model.
-        let key_xor_data = entry.key_xor_data.load(Ordering::Acquire);
-        let data = entry.data.load(Ordering::Acquire);
         let metadata = entry.metadata.load(Ordering::Acquire);
-        let more = read_more();
-        let after = entry.sequence.load(Ordering::Acquire);
-        if before != after || after & 1 != 0 || metadata & SHARED_OCCUPIED == 0 {
+        if metadata & EPOCH_MASK != self.epoch {
             return None;
         }
-        let generation = u16::try_from(metadata & u32::from(u16::MAX)).ok()?;
+        let key_xor_data = entry.key_xor_data.load(Ordering::Acquire);
+        let data = entry.data.load(Ordering::Acquire);
+        let more = read_more();
+        let after = entry.sequence.load(Ordering::Acquire);
+        if before != after || after & 1 != 0 {
+            return None;
+        }
+        let generation = low_u16(u64::from(metadata));
         Some((key_xor_data, data, generation, more))
     }
 

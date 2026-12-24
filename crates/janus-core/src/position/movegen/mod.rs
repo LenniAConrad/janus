@@ -5,6 +5,9 @@
 //! masks, deterministic lookup tables, and legality control flow are adapted to
 //! Janus's typed state and pre-existing observable move order.
 
+// Bit scans and magic indices are bounded by the board and table widths.
+#![allow(clippy::cast_possible_truncation)]
+
 mod sliding;
 
 use super::{
@@ -12,7 +15,7 @@ use super::{
     ROOK_DIRECTIONS,
 };
 use crate::{Color, Move, Piece, PieceKind, Square};
-pub use sliding::{bishop_attacks, rook_attacks};
+pub(crate) use sliding::{bishop_attacks, rook_attacks};
 
 /// Used for sizing the fixed per-ply move scratch, a capacity inherited from
 /// CRTK's default that no reachable chess position exceeds.
@@ -123,19 +126,75 @@ impl MoveBuffer {
     }
 }
 
-/// On-board leaper destinations in Janus offset order.
-#[derive(Clone, Copy)]
-struct JumpDestinations {
-    squares: [u8; 8],
-    len: u8,
+/// Destination deltas in Janus offset order for each of the 256 possible
+/// subsets of a leaper's eight jumps. The board-edge and occupancy masks
+/// have already removed unreachable squares before this lookup.
+struct JumpOrder {
+    /// Packs the eight possible target bits into the top byte of a product.
+    multiplier: u64,
+    /// One nonzero byte per jump, first jump in the low byte.
+    lists: [u64; 256],
 }
 
-impl JumpDestinations {
-    const EMPTY: Self = Self {
-        squares: [0; 8],
-        len: 0,
-    };
+impl JumpOrder {
+    /// Decode only reachable jumps. Byte addition reverses the relative
+    /// displacement stored by `new`, including for negative offsets.
+    #[inline]
+    fn emit(&self, from: Square, targets: u64, mut push: impl FnMut(Move)) {
+        let mut jumps = self.lists[self.index(from.index(), targets)];
+        while jumps != 0 {
+            let to = from.index().wrapping_add(jumps as u8);
+            push(Move::new(from, square(to), None));
+            jumps >>= 8;
+        }
+    }
+
+    /// Rotate the source to bit seven so each relative jump has a fixed
+    /// bit position even when the rotation crosses bit 63.
+    #[inline]
+    const fn index(&self, from: u8, targets: u64) -> usize {
+        let relative = targets.rotate_left(7_u32.wrapping_sub(from as u32));
+        (relative.wrapping_mul(self.multiplier) >> 56) as usize
+    }
+
+    /// Build every subset at d5, where all eight destinations exist.
+    /// The collision check verifies the multiplier at compile time.
+    const fn new(offsets: &[(i8, i8); 8], multiplier: u64) -> Self {
+        const FROM: u8 = 27;
+        let mut order = Self {
+            multiplier,
+            lists: [0; 256],
+        };
+        let mut subset = 1;
+        while subset < 256 {
+            let mut targets = 0;
+            let mut list = 0;
+            let mut i = offsets.len();
+            while i > 0 {
+                i -= 1;
+                if subset & (1 << i) != 0 {
+                    let (file, row) = offsets[i];
+                    let Some(to) = Square::offset_index(FROM, file, row) else {
+                        panic!("all central jumps must fit");
+                    };
+                    targets |= 1_u64 << to;
+                    list = (list << 8) | to.wrapping_sub(FROM) as u64;
+                }
+            }
+            let index = order.index(FROM, targets);
+            assert!(index != 0 && order.lists[index] == 0);
+            order.lists[index] = list;
+            subset += 1;
+        }
+        order
+    }
 }
+
+/// The shifts at bits 2, 38, 44 and 58 gather the knight targets into
+/// the top byte. The constructor checks all 256 indices for uniqueness.
+static KNIGHT_ORDER: JumpOrder = JumpOrder::new(&KNIGHT_OFFSETS, 0x0400_1040_0000_0004);
+/// The king's adjacent squares use shifts at bits 0, 42, 53 and 60.
+static KING_ORDER: JumpOrder = JumpOrder::new(&KING_OFFSETS, 0x1020_0400_0000_0001);
 
 /// Precomputed pawn and leaper attacks and empty-board slider lines.
 ///
@@ -147,10 +206,6 @@ struct AttackTables {
     knights: [u64; 64],
     /// Used for looking up king attacks indexed by origin square.
     kings: [u64; 64],
-    /// Ordered knight destinations indexed by origin square.
-    knight_destinations: [JumpDestinations; 64],
-    /// Ordered king destinations indexed by origin square.
-    king_destinations: [JumpDestinations; 64],
     /// Used for looking up pawn attacks indexed first by color and then by
     /// origin square.
     pawns: [[u64; 64]; 2],
@@ -180,8 +235,6 @@ impl AttackTables {
         let mut tables = Self {
             knights: [0; 64],
             kings: [0; 64],
-            knight_destinations: [JumpDestinations::EMPTY; 64],
-            king_destinations: [JumpDestinations::EMPTY; 64],
             pawns: [[0; 64]; 2],
             rook_lines: [0; 64],
             bishop_lines: [0; 64],
@@ -190,10 +243,8 @@ impl AttackTables {
         let mut square = 0_u8;
         while square < 64 {
             let index = square as usize;
-            (tables.knights[index], tables.knight_destinations[index]) =
-                jump_attacks(square, &KNIGHT_OFFSETS);
-            (tables.kings[index], tables.king_destinations[index]) =
-                jump_attacks(square, &KING_OFFSETS);
+            tables.knights[index] = jump_attacks(square, &KNIGHT_OFFSETS);
+            tables.kings[index] = jump_attacks(square, &KING_OFFSETS);
             tables.pawns[Color::White.index()][index] = pawn_attacks(square, Color::White);
             tables.pawns[Color::Black.index()][index] = pawn_attacks(square, Color::Black);
             tables.rook_lines[index] = ray_mask(square, 1, 0)
@@ -224,6 +275,51 @@ impl AttackTables {
 #[inline]
 fn attacks() -> &'static AttackTables {
     &ATTACKS
+}
+
+/// The adjacent squares a king attacks from `square`, regardless of occupancy.
+#[must_use]
+#[inline]
+pub fn king_attacks(square: Square) -> u64 {
+    attacks().kings[square.index() as usize]
+}
+
+/// Squares a knight attacks from `square`. A knight can also reach the
+/// square from each of these origins.
+#[must_use]
+#[inline]
+pub fn knight_attacks(square: Square) -> u64 {
+    attacks().knights[square.index() as usize]
+}
+
+/// Squares from which a pawn of `color` attacks `target`. Reversing the
+/// capture direction is equivalent to changing the pawn's colour.
+#[must_use]
+#[inline]
+pub fn pawn_origins(target: Square, color: Color) -> u64 {
+    attacks().pawns[color.opposite().index()][target.index() as usize]
+}
+
+/// Used for building all pawn attacks for a bitboard of one color's pawns.
+///
+/// Shifts the whole pawn set at once, masking the a- and h-files so captures
+/// never wrap around the board edge.
+///
+/// # Arguments
+///
+/// * `color` - color owning the pawns, defining the attack direction
+/// * `pawns` - bitboard of the color's pawns
+///
+/// # Returns
+///
+/// Bitboard of every square the pawns attack.
+#[must_use]
+#[inline]
+pub const fn pawn_attack_mask(color: Color, pawns: u64) -> u64 {
+    match color {
+        Color::White => ((pawns & !FILE_A) >> 9) | ((pawns & !FILE_H) >> 7),
+        Color::Black => ((pawns & !FILE_A) << 7) | ((pawns & !FILE_H) << 9),
+    }
 }
 
 /// Used for producing the translated pseudo-legal sequence in pre-entry Janus
@@ -388,9 +484,9 @@ fn count_legal_moves_with(legality: MoveLegality<'_>, scratch: &mut MoveBuffer) 
 /// identifies — a present unchecked king, no absolutely pinned friendly
 /// piece, and no usable en-passant target — every movement-correct pawn,
 /// knight, and slider move is legal, so a non-zero bulk popcount already
-/// proves existence and no move is emitted, tested, or stored at all. Only
-/// when that shortcut does not apply does the query fall back to the exact
-/// count.
+/// proves existence without emitting a move. Otherwise, try nearby king
+/// moves one at a time before falling back to an exact count. This often
+/// resolves checks and lone-king endings on the first safe square.
 ///
 /// The result is identical to `!legal_moves(position).is_empty()` by
 /// construction, since the fallback is [`count_legal_moves_with`], whose count is
@@ -416,9 +512,15 @@ fn has_legal_move(position: &Position, constraints: LegalConstraints) -> bool {
     {
         return true;
     }
-    let mut scratch = MoveBuffer::default();
     let legality = MoveLegality::with_constraints(position, constraints);
-    count_legal_moves_with(legality, &mut scratch) > 0
+    let king = constraints.king;
+    let destinations = king_attacks(king) & piece_targets(position, color, MoveSet::All);
+    for to in Square::in_bitboard(destinations) {
+        if legality.move_is_legal(PieceKind::King, Move::new(king, to, None)) {
+            return true;
+        }
+    }
+    count_legal_moves_with(legality, &mut MoveBuffer::default()) > 0
 }
 
 /// Used for computing the geometric attacks produced by the piece occupying
@@ -465,14 +567,14 @@ pub(crate) fn attacks_for_piece(position: &Position, square: Square, piece: Piec
     let index = square.index() as usize;
     match piece.kind {
         PieceKind::Pawn => attacks().pawns[piece.color.index()][index],
-        PieceKind::Knight => attacks().knights[index],
+        PieceKind::Knight => knight_attacks(square),
         PieceKind::Bishop => bishop_attacks(square.index(), position.occupancy()),
         PieceKind::Rook => rook_attacks(square.index(), position.occupancy()),
         PieceKind::Queen => {
             bishop_attacks(square.index(), position.occupancy())
                 | rook_attacks(square.index(), position.occupancy())
         }
-        PieceKind::King => attacks().kings[index],
+        PieceKind::King => king_attacks(square),
     }
 }
 
@@ -517,9 +619,8 @@ pub(crate) fn is_king_attacked(position: &Position, color: Color) -> bool {
 /// # Returns
 ///
 /// Bitboard of `color` pawns whose attack masks include `target`.
-pub(crate) fn pawn_attackers(position: &Position, target: Square, color: Color) -> u64 {
-    attacks().pawns[color.opposite().index()][target.index() as usize]
-        & position.piece_bitboard(Piece::new(color, PieceKind::Pawn))
+fn pawn_attackers(position: &Position, target: Square, color: Color) -> u64 {
+    pawn_origins(target, color) & position.piece_bitboard(Piece::new(color, PieceKind::Pawn))
 }
 
 /// Sink receiving movement-correct moves from the one stable ordered walk.
@@ -618,6 +719,29 @@ impl<'a> CheckInfo<'a> {
     /// Returns whether the side to move has any fully legal move.
     #[must_use]
     pub fn has_legal_move(&mut self) -> bool {
+        // A single push only vacates its source. Use exact pins after
+        // move generation, or conservatively exclude every slider line
+        // through the king when no pins have been computed yet.
+        if !self.in_check() {
+            let color = self.position.side_to_move;
+            let excluded = if let Some(constraints) = self.constraints {
+                constraints.pinned
+            } else {
+                let king = self.position.king_square(color).index() as usize;
+                attacks().rook_lines[king] | attacks().bishop_lines[king]
+            };
+            let pawns = self
+                .position
+                .piece_bitboard(Piece::new(color, PieceKind::Pawn))
+                & !excluded;
+            let pushes = match color {
+                Color::White => pawns >> 8,
+                Color::Black => pawns << 8,
+            };
+            if pushes & !self.position.occupancy() != 0 {
+                return true;
+            }
+        }
         has_legal_move(self.position, self.constraints())
     }
 
@@ -699,16 +823,32 @@ pub(super) fn legal_en_passant(
     color: Color,
     target: Option<Square>,
 ) -> Option<Square> {
-    let target = target?;
+    en_passant_targets(position, color, target).1
+}
+
+/// Return the double-push history hint and the legal capture target, in
+/// that order. A pinned pawn can supply the hint even when no capture is
+/// legal. Check every candidate until one leaves the king safe.
+pub(super) fn en_passant_targets(
+    position: &Position,
+    color: Color,
+    target: Option<Square>,
+) -> (Option<Square>, Option<Square>) {
+    let Some(target) = target else {
+        return (None, None);
+    };
     let mut pawns = pawn_attackers(position, target, color);
+    if pawns == 0 {
+        return (None, None);
+    }
     while pawns != 0 {
         let from = square(pawns.trailing_zeros() as u8);
         if en_passant_is_safe(position, color, from, target) {
-            return Some(target);
+            return (Some(target), Some(target));
         }
         pawns &= pawns - 1;
     }
-    None
+    (Some(target), None)
 }
 
 /// The capturing pawn leaves its rank, the passed pawn disappears from
@@ -1287,9 +1427,9 @@ fn generate_jumps(
     allowed: u64,
 ) {
     let tables = attacks();
-    let (masks, destinations) = match kind {
-        PieceKind::Knight => (&tables.knights, &tables.knight_destinations),
-        PieceKind::King => (&tables.kings, &tables.king_destinations),
+    let (masks, order) = match kind {
+        PieceKind::Knight => (&tables.knights, &KNIGHT_ORDER),
+        PieceKind::King => (&tables.kings, &KING_ORDER),
         _ => unreachable!("only knights and kings make jumps"),
     };
     let mut pieces = position.piece_bitboard(Piece::new(color, kind));
@@ -1300,13 +1440,7 @@ fn generate_jumps(
         if targets == 0 {
             continue;
         }
-        let from = square(from_index);
-        let ordered = &destinations[from_index as usize];
-        for &to in &ordered.squares[..ordered.len as usize] {
-            if targets & (1_u64 << to) != 0 {
-                emitter.emit(kind, Move::new(from, square(to), None));
-            }
-        }
+        order.emit(square(from_index), targets, |mv| emitter.emit(kind, mv));
     }
 }
 
@@ -1331,6 +1465,16 @@ fn generate_jumps(
 #[inline]
 fn emit_slider_targets(kind: PieceKind, from: Square, targets: u64, mut push: impl FnMut(Move)) {
     if targets == 0 {
+        return;
+    }
+    // Legality masks have already been applied for the legal emitter.
+    // A single target needs no direction or distance ordering.
+    if targets.is_power_of_two() {
+        push(Move::new(
+            from,
+            square(targets.trailing_zeros() as u8),
+            None,
+        ));
         return;
     }
     let rays = &attacks().slider_rays[from.index() as usize];
@@ -1616,7 +1760,7 @@ fn is_square_attacked_with(
         && rook_attacks(square.index(), occupancy) & rook_queens != 0
 }
 
-/// Builds the attack mask and the ordered, on-board jumps from one origin.
+/// Builds the on-board attack mask from one origin.
 ///
 /// # Arguments
 ///
@@ -1625,21 +1769,18 @@ fn is_square_attacked_with(
 ///
 /// # Returns
 ///
-/// The attack bitboard and destination indices in offset order.
-const fn jump_attacks(square: u8, offsets: &[(i8, i8); 8]) -> (u64, JumpDestinations) {
+/// The attack bitboard.
+const fn jump_attacks(square: u8, offsets: &[(i8, i8); 8]) -> u64 {
     let mut mask = 0_u64;
-    let mut destinations = JumpDestinations::EMPTY;
     let mut next = 0;
     while next < offsets.len() {
         let (file, row) = offsets[next];
         if let Some(target) = Square::offset_index(square, file, row) {
             mask |= 1_u64 << target;
-            destinations.squares[destinations.len as usize] = target;
-            destinations.len += 1;
         }
         next += 1;
     }
-    (mask, destinations)
+    mask
 }
 
 /// Used for building a one-direction empty-board line excluding its origin.
@@ -1735,6 +1876,82 @@ const fn pawn_attacks(square: u8, color: Color) -> u64 {
 fn square(index: u8) -> Square {
     debug_assert!(index < 64, "square index {index} is off the board");
     Square::from_low_bits(u16::from(index))
+}
+
+/// Compare the shared attack tables with the former exchange evaluator's
+/// coordinate predicates for all 4,096 pairs, including off-rank pawns.
+#[test]
+fn shared_attack_masks_match_exchange_geometry() {
+    for target in Square::in_bitboard(u64::MAX) {
+        for from in Square::in_bitboard(u64::MAX) {
+            let df = from.file().abs_diff(target.file());
+            let dr = from.row().abs_diff(target.row());
+            let knight = matches!((df, dr), (1, 2) | (2, 1));
+            let king = df.max(dr) == 1;
+            assert_eq!(knight_attacks(target) & from.bit() != 0, knight);
+            assert_eq!(king_attacks(target) & from.bit() != 0, king);
+            for color in [Color::White, Color::Black] {
+                let forward = match color {
+                    Color::White => from.row() == target.row() + 1,
+                    Color::Black => target.row() == from.row() + 1,
+                };
+                let pawn = df == 1 && forward;
+                assert_eq!(pawn_origins(target, color) & from.bit() != 0, pawn);
+                assert_eq!(
+                    pawn_attack_mask(color, from.bit()) & target.bit() != 0,
+                    pawn
+                );
+            }
+        }
+    }
+}
+
+/// Compare every subset against the geometric walk, including origins
+/// near an edge where some offsets never fit on the board.
+#[test]
+fn ordered_jumps_match_every_destination_subset() {
+    let mut actual = Vec::with_capacity(8);
+    for (offsets, order) in [
+        (&KNIGHT_OFFSETS, &KNIGHT_ORDER),
+        (&KING_OFFSETS, &KING_ORDER),
+    ] {
+        for from in Square::in_bitboard(u64::MAX) {
+            let destinations: Vec<_> = offsets
+                .iter()
+                .filter_map(|&(file, row)| from.offset(file, row))
+                .collect();
+            let mask = destinations.iter().fold(0, |bits, to| bits | to.bit());
+            let mut targets = mask;
+            loop {
+                actual.clear();
+                order.emit(from, targets, |mv| actual.push(mv));
+                let expected = destinations
+                    .iter()
+                    .filter(|to| targets & to.bit() != 0)
+                    .map(|&to| Move::new(from, to, None));
+                assert!(actual.iter().copied().eq(expected), "{from} {targets:#x}");
+                if targets == 0 {
+                    break;
+                }
+                targets = (targets - 1) & mask;
+            }
+        }
+    }
+}
+
+/// A lone slider destination can lie on any ray, even when it is the
+/// most distant square on that ray.
+#[test]
+fn lone_slider_target_emits_exactly_one_move() {
+    for from in Square::in_bitboard(u64::MAX) {
+        for kind in [PieceKind::Bishop, PieceKind::Rook, PieceKind::Queen] {
+            for to in Square::in_bitboard(piece_attacks(kind, from.index(), 0)) {
+                let mut moves = Vec::new();
+                emit_slider_targets(kind, from, to.bit(), |mv| moves.push(mv));
+                assert_eq!(moves, [Move::new(from, to, None)]);
+            }
+        }
+    }
 }
 
 /// Tests pinning the debug-build guard on generator square indices.
@@ -1861,6 +2078,71 @@ mod existence_tests {
             assert_eq!(moves, expected, "{fen}");
             assert_eq!(checks.constraints().pinned, pinned, "{fen}");
             assert_eq!(CONSTRAINT_BUILDS.get(), 1, "{fen}");
+        }
+    }
+
+    /// A prepared pin mask distinguishes pawns on a king ray from
+    /// pawns actually pinned to the king. In check the shortcut is off.
+    #[test]
+    fn prepared_mobility_matches_the_full_list_on_pins_and_checks() {
+        for fen in [
+            "4k3/8/8/8/8/8/4P3/4K3 w - - 0 1",
+            "4k3/4p3/8/8/8/8/8/4K3 b - - 0 1",
+            "k3r3/8/8/8/8/8/4P3/4K3 w - - 0 1",
+            "8/8/8/8/1n1b4/8/1P6/K1k5 w - - 0 1",
+            "7k/p5Q1/6K1/8/8/8/8/8 b - - 0 1",
+            "7k/p4Q2/P5K1/8/8/8/8/8 b - - 0 1",
+            "k7/8/8/8/8/5p1p/5P1P/6BK w - - 0 1",
+            "R5nk/5Q2/6K1/8/8/8/8/8 b - - 0 1",
+            "k7/8/8/4KPpr/8/8/8/8 w - g6 0 1",
+            "7k/6Q1/8/8/8/8/8/K7 b - - 0 1",
+            "7k/6Q1/6K1/8/8/8/8/8 b - - 0 1",
+        ] {
+            let position = Position::from_fen(fen).unwrap();
+            let expected = !position.legal_moves_slow().is_empty();
+            let mut view = position.check_info();
+            let mut tactical = Vec::new();
+            view.legal_tactical_moves_into(&mut tactical);
+            assert!(view.constraints.is_some());
+            assert_eq!(view.has_legal_move(), expected, "{fen}");
+            assert_eq!(position.has_legal_move(), expected, "{fen}");
+        }
+    }
+
+    /// Single pushes and promotions can establish legality before the
+    /// first full move query. Check the subsequent query still builds pins.
+    #[test]
+    fn unaligned_pawn_push_defers_pin_detection() {
+        for fen in [
+            "4k3/8/8/8/8/8/P7/4K3 w - - 0 1",
+            "4k3/7p/8/8/8/8/8/4K3 b - - 0 1",
+            "4k3/P7/8/8/8/8/8/4K3 w - - 0 1",
+            "4k3/8/8/8/8/8/7p/4K3 b - - 0 1",
+        ] {
+            let position = Position::from_fen(fen).unwrap();
+            let mut checks = position.check_info();
+            assert!(checks.has_legal_move(), "{fen}");
+            assert!(checks.constraints.is_none(), "{fen}");
+            let mut moves = Vec::new();
+            checks.legal_moves_into(&mut moves);
+            assert_eq!(moves, position.legal_moves_slow(), "{fen}");
+            assert!(checks.constraints.is_some(), "{fen}");
+        }
+    }
+
+    /// The b2 pawn is pinned in the first stalemate. The distant pawn
+    /// cannot answer checkmate in the second position, and is blocked in
+    /// the third. None of those apparent pushes may escape the full test.
+    #[test]
+    fn apparent_pawn_push_does_not_hide_terminal_positions() {
+        for fen in [
+            "8/8/8/8/1n1b4/8/1P6/K1k5 w - - 0 1",
+            "7k/p5Q1/6K1/8/8/8/8/8 b - - 0 1",
+            "7k/p4Q2/P5K1/8/8/8/8/8 b - - 0 1",
+        ] {
+            let position = Position::from_fen(fen).unwrap();
+            assert!(position.legal_moves_slow().is_empty(), "{fen}");
+            assert!(!position.has_legal_move(), "{fen}");
         }
     }
 

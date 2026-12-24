@@ -163,7 +163,7 @@ fn half_ka_refresh_cache_first_use_matches_cold_rebuild() {
     let mut cache = HalfKaRefreshCache::new(&transformer.biases);
     let position = Position::from_fen(PROFILE_POSITIONS[1].1).unwrap();
     let board = stockfish_board(&position);
-    let piece_count = board.iter().filter(|&&piece| piece != 0).count();
+    let piece_count = board.pieces().filter(|&piece| piece != 0).count();
 
     let mut cached_slot = HalfKaSlot::new();
     let mut cold_slot = HalfKaSlot::new();
@@ -368,6 +368,95 @@ fn signed_leb_decoding_checks_range_and_exact_eof() {
 
     let mut too_long = LebReader::new(&[0x80, 0x80, 0x80, 0x80, 0x80, 0]);
     assert!(too_long.read_signed("test", 0).is_err());
+}
+
+/// Check all short encodings, including redundant sign groups. A one-byte
+/// value must leave its neighbor intact even if that byte is a continuation.
+#[test]
+fn signed_leb_short_encodings_preserve_the_next_value() {
+    for first in 0..=u8::MAX {
+        for second in 0..128 {
+            let bytes = [first, second, 0x7f];
+            let mut reader = LebReader::new(&bytes);
+            let signed = |byte: u8| (i32::from(byte) << 25) >> 25;
+            if first < 128 {
+                assert_eq!(reader.read_signed("pair", 0).unwrap(), signed(first));
+                assert_eq!(reader.read_signed("pair", 1).unwrap(), signed(second));
+            } else {
+                let expected = signed(second) * 128 + i32::from(first & 127);
+                assert_eq!(reader.read_signed("pair", 0).unwrap(), expected);
+            }
+            assert_eq!(reader.read_signed("pair", 2).unwrap(), -1);
+            reader.finish("pair").unwrap();
+        }
+    }
+    let mut reader = LebReader::new(&[1, 0x80]);
+    assert_eq!(reader.read_signed("pair", 0).unwrap(), 1);
+    let error = reader.read_signed("pair", 1).unwrap_err();
+    assert!(error.message().contains("element 1"));
+}
+
+/// Check every signed weight, including both sign boundaries of each
+/// single-byte group and every possible length of the scalar tail.
+#[test]
+fn leb_i16_decodes_all_weights_and_short_tails() {
+    let weights: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+    let mut bytes = Vec::new();
+    crate::small_nnue::write_leb128_block(&mut bytes, weights.iter().copied().map(i32::from));
+    let mut cursor = Cursor::new(&bytes);
+    assert_eq!(
+        cursor.read_leb_i16_array(weights.len(), "test").unwrap(),
+        weights
+    );
+    assert!(cursor.is_at_end());
+
+    for len in 0..=23 {
+        let expected: Vec<i16> = [-64, 63, 0, -1].into_iter().cycle().take(len).collect();
+        let mut block = Vec::new();
+        crate::small_nnue::write_leb128_block(&mut block, expected.iter().copied().map(i32::from));
+        assert_eq!(
+            Cursor::new(&block).read_leb_i16_array(len, "test").unwrap(),
+            expected
+        );
+    }
+}
+
+/// Exercise a continuation at each byte of a group and check that a
+/// fallback preserves both the input offset and diagnostic element index.
+#[test]
+fn leb_i16_handles_mixed_groups_and_malformed_tails() {
+    let decode = |payload: &[u8], count| {
+        let mut bytes = LEB128_MAGIC.to_vec();
+        bytes.extend_from_slice(&u32::try_from(payload.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(payload);
+        Cursor::new(&bytes).read_leb_i16_array(count, "mixed")
+    };
+    for index in 8..16 {
+        let mut bytes = vec![63; index];
+        bytes.extend_from_slice(&[0xff, 0x7f]); // non-minimal -1
+        bytes.extend_from_slice(&[64; 8]);
+        let mut expected = vec![63; index];
+        expected.push(-1);
+        expected.extend_from_slice(&[-64; 8]);
+        assert_eq!(decode(&bytes, expected.len()).unwrap(), expected);
+    }
+    let mut bytes = vec![0; 8];
+    bytes.push(128);
+    assert!(decode(&bytes, 9)
+        .unwrap_err()
+        .message()
+        .contains("element 8"));
+    assert!(decode(&bytes, 8).is_err());
+    bytes.extend_from_slice(&[128, 2]); // 32,768
+    assert!(decode(&bytes, 9)
+        .unwrap_err()
+        .message()
+        .contains("mixed[8]"));
+    bytes.extend_from_slice(&[0; 8]);
+    assert!(decode(&bytes, 17)
+        .unwrap_err()
+        .message()
+        .contains("mixed[8]"));
 }
 
 /// Used for verifying that both LEB128 array readers refuse a block with
@@ -643,6 +732,48 @@ fn sparse_fc0_density_edges_match_the_dense_oracle() {
         let mut sparse = [0_i32; FC0_OUTPUT_DIMENSIONS];
         layer.forward_sparse_into(&features, &mut sparse);
         assert_eq!(sparse, expected, "{name} sparse propagation");
+    }
+}
+
+/// A short first half must not shift the second half's weights or the
+/// high factors of the product. The last output can be the sole consumer.
+#[test]
+fn fc0_skips_only_provably_unused_trailing_quads() {
+    const HALF: usize = HALF_TRANSFORMED_DIMENSIONS;
+    for (first, second) in [(0, 0), (0, 1), (3, 5), (128, 128), (129, 511), (512, 0)] {
+        let mut weights = vec![0_u8; FC0_OUTPUT_DIMENSIONS * TRANSFORMED_DIMENSIONS];
+        let last = (FC0_OUTPUT_DIMENSIONS - 1) * TRANSFORMED_DIMENSIONS;
+        if first > 0 {
+            weights[last + first - 1] = 3;
+        }
+        if second > 0 {
+            weights[last + HALF + second - 1] = 255;
+        }
+        let dense = AffineLayer {
+            input_dimensions: TRANSFORMED_DIMENSIONS,
+            padded_input_dimensions: TRANSFORMED_DIMENSIONS,
+            output_dimensions: FC0_OUTPUT_DIMENSIONS,
+            biases: vec![i32::MAX; FC0_OUTPUT_DIMENSIONS],
+            weights,
+        };
+        let mut input = [32; TRANSFORMED_DIMENSIONS];
+        input[HALF..].fill(48);
+        let mut expected = [0; FC0_OUTPUT_DIMENSIONS];
+        dense.forward_into(&input, &mut expected);
+        let layer = SparseAffineLayer::from_row_major(dense).unwrap();
+        let mut actual = [0; FC0_OUTPUT_DIMENSIONS];
+        layer.initialize_output(&mut actual);
+        for (offset, high) in [(0, 128), (HALF, 192)] {
+            let mut psq = [128; TRANSFORMED_DIMENSIONS];
+            psq[HALF..].fill(high);
+            layer.accumulate_combined_perspective(
+                &mut actual,
+                offset,
+                &psq,
+                &[0; TRANSFORMED_DIMENSIONS],
+            );
+        }
+        assert_eq!(actual, expected, "widths {first} and {second}");
     }
 }
 

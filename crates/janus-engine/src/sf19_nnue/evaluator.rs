@@ -19,11 +19,13 @@
 use std::fmt;
 use std::sync::Arc;
 
-use super::kernels::{add_i16_row, add_i8_row, add_psqt_row, sub_i16_row, sub_psqt_row};
-use super::threats::{active_pawn_pairs, enumerate_pawn_pairs, threat_orientation, PawnPair};
+use super::kernels::{add_i16_row, add_i8_row, sub_i16_row};
+use super::threats::{threat_orientation, Pawns};
 use super::{Sf19Nnue, BUCKET_COUNT, TRANSFORMED_DIMENSIONS};
-use crate::evaluator::{validate_search_plies, SearchEvaluator, SearchStateError};
-use crate::upstream_nnue::{find_king, half_ka_index, stockfish_board, PAWN};
+use crate::evaluator::{validate_search_plies, Evaluator, SearchEvaluator, SearchStateError};
+use crate::upstream_nnue::{
+    add_psqt_row, find_king, half_ka_index, stockfish_board, sub_psqt_row, StockfishBoard, PAWN,
+};
 use janus_core::{Move, Position, Undo};
 
 /// Search-facing Stockfish 19 evaluator with worker-local lazy accumulator state.
@@ -108,15 +110,13 @@ impl Sf19NnueEvaluator {
     /// Used for making one ply's accumulators describe a given board.
     ///
     /// Prefers walking forward from the nearest ancestor that is already
-    /// accurate, and rebuilds from the board when that is unavailable or too
-    /// far back.
+    /// accurate. After a long stretch of cached scores, rebuild the recorded
+    /// parent once so its other children can reuse it.
     ///
     /// **The exactness argument does not rest on the walk.** The ply being
     /// evaluated is only advanced when its recorded board *is* the board
-    /// asked for, and any slot that cannot be reached from an accurate
-    /// ancestor within [`Self::MAX_FORWARD_STEPS`] is rebuilt from the
-    /// position itself. A broken chain therefore costs time and cannot
-    /// change a score.
+    /// asked for. Every step compares complete placements. Without a recorded
+    /// parent the requested placement itself is rebuilt.
     ///
     /// # Arguments
     ///
@@ -132,33 +132,40 @@ impl Sf19NnueEvaluator {
         network: &Sf19Nnue,
         slots: &mut [Sf19HalfKaSlot],
         ply: usize,
-        board: &[usize; 64],
+        board: &StockfishBoard,
     ) -> bool {
         if slots[ply].accurate && slots[ply].board == *board {
             return true;
         }
-        if slots[ply].recorded && slots[ply].board == *board {
-            let mut anchor = ply;
-            while anchor > 0
-                && ply - anchor < Self::MAX_FORWARD_STEPS
-                && !slots[anchor - 1].accurate
-                && slots[anchor - 1].recorded
-            {
-                anchor -= 1;
-            }
-            if anchor > 0 && slots[anchor - 1].accurate {
-                for step in anchor..=ply {
-                    let (ancestors, rest) = slots.split_at_mut(step);
-                    let parent = &ancestors[step - 1];
-                    let child = &mut rest[0];
-                    let child_board = child.board;
-                    network.advance_half_ka(parent, &child_board, child);
-                }
-                return true;
-            }
+        if ply == 0
+            || !slots[ply].recorded
+            || slots[ply].board != *board
+            || !slots[ply - 1].recorded
+        {
+            network.refresh_half_ka(board, &mut slots[ply]);
+            return false;
         }
-        network.refresh_half_ka(board, &mut slots[ply]);
-        false
+        let mut anchor = ply - 1;
+        while !slots[anchor].accurate
+            && anchor > 0
+            && ply - anchor < Self::MAX_FORWARD_STEPS
+            && slots[anchor - 1].recorded
+        {
+            anchor -= 1;
+        }
+        let walked = slots[anchor].accurate;
+        if !walked {
+            anchor = ply - 1;
+            let parent_board = slots[anchor].board;
+            network.refresh_half_ka(&parent_board, &mut slots[anchor]);
+        }
+        for step in (anchor + 1)..=ply {
+            let (ancestors, rest) = slots.split_at_mut(step);
+            let child = &mut rest[0];
+            let child_board = child.board;
+            network.advance_half_ka(&ancestors[step - 1], &child_board, child);
+        }
+        walked
     }
 }
 
@@ -198,7 +205,7 @@ impl fmt::Debug for Sf19NnueEvaluator {
     }
 }
 
-impl SearchEvaluator for Sf19NnueEvaluator {
+impl Evaluator for Sf19NnueEvaluator {
     /// Used for scoring a position with no incremental state (spec section
     /// 6), which is the position-only and MCTS contract.
     ///
@@ -212,12 +219,14 @@ impl SearchEvaluator for Sf19NnueEvaluator {
     fn evaluate(&mut self, position: &Position) -> i32 {
         self.network.predict(position).internal_units()
     }
+}
 
+impl SearchEvaluator for Sf19NnueEvaluator {
     /// Used for opening per-ply accumulator storage for one search.
     ///
     /// # Arguments
     ///
-    /// * `_root` - root position of the search
+    /// * `root` - root position of the search
     /// * `max_plies` - deepest root-relative ply the search may reach
     ///
     /// # Errors
@@ -226,13 +235,26 @@ impl SearchEvaluator for Sf19NnueEvaluator {
     /// zero or `usize::MAX`, or if the slots cannot be allocated. After
     /// an error the slot vector is empty and evaluation rebuilds from the
     /// position.
-    fn begin_search(&mut self, _root: &Position, max_plies: usize) -> Result<(), SearchStateError> {
-        self.search.clear();
-        validate_search_plies(max_plies)?;
-        self.search
-            .try_reserve_exact(max_plies + 1)
-            .map_err(|_| SearchStateError::ResourceExhausted)?;
-        self.search.resize_with(max_plies + 1, Sf19HalfKaSlot::new);
+    fn begin_search(&mut self, root: &Position, max_plies: usize) -> Result<(), SearchStateError> {
+        let slots = &mut self.search;
+        if validate_search_plies(max_plies).is_err()
+            || slots
+                .try_reserve_exact((max_plies + 1).saturating_sub(slots.len()))
+                .is_err()
+        {
+            slots.clear();
+            return Err(SearchStateError::ResourceExhausted);
+        }
+        slots.resize_with(max_plies + 1, Sf19HalfKaSlot::new);
+        for slot in &mut slots[1..] {
+            slot.recorded = false;
+            slot.accurate = false;
+        }
+        // A cached root score can bypass evaluate_at entirely.
+        let board = stockfish_board(root);
+        if !slots[0].accurate || slots[0].board != board {
+            self.network.refresh_half_ka(&board, &mut slots[0]);
+        }
         Ok(())
     }
 
@@ -308,13 +330,13 @@ impl SearchEvaluator for Sf19NnueEvaluator {
     ///
     /// The selected bucket's total in internal score units.
     fn evaluate_at(&mut self, position: &Position, ply: usize) -> i32 {
-        let network = Arc::clone(&self.network);
+        let network = &self.network;
         let slots = &mut self.search;
         if ply >= slots.len() {
             return network.predict(position).internal_units();
         }
         let board = stockfish_board(position);
-        let walked = Self::materialize(&network, slots, ply, &board);
+        let walked = Self::materialize(network, slots, ply, &board);
         #[cfg(test)]
         {
             if walked {
@@ -349,7 +371,7 @@ impl SearchEvaluator for Sf19NnueEvaluator {
 pub(super) struct Sf19HalfKaSlot {
     /// Used for holding the recorded placement; the stored sums reflect it only
     /// when `accurate`.
-    board: [usize; 64],
+    pub(super) board: StockfishBoard,
     /// Used for holding the bias plus active `HalfKA` rows, per king perspective.
     pub(super) lanes: [[i32; TRANSFORMED_DIMENSIONS]; 2],
     /// Used for holding the exact wide PSQT sums, per king perspective, before
@@ -370,9 +392,7 @@ pub(super) struct Sf19HalfKaSlot {
     /// Used for recording each perspective's pawn orientation when the pair
     /// rows were built.
     pair_orientation: [usize; 2],
-    /// Used for tracking whether `board` was recorded by a move, so it names a
-    /// real position on the current line even if the accumulators are not
-    /// built yet.
+    /// A valid placement recorded from the root, a move or a full refresh.
     recorded: bool,
     /// Used for tracking whether both feature families' sums and pair
     /// orientations describe `board`.
@@ -392,7 +412,7 @@ impl Sf19HalfKaSlot {
     /// A slot marked inaccurate, so its first use rebuilds it.
     fn new() -> Self {
         Self {
-            board: [0; 64],
+            board: StockfishBoard::EMPTY,
             lanes: [[0; TRANSFORMED_DIMENSIONS]; 2],
             psqt: [[0; BUCKET_COUNT]; 2],
             pair_lanes: [[0; TRANSFORMED_DIMENSIONS]; 2],
@@ -411,14 +431,15 @@ impl Sf19Nnue {
     ///
     /// * `board` - 64-square piece codes to build from
     /// * `slot` - destination, marked accurate on return
-    fn refresh_half_ka(&self, board: &[usize; 64], slot: &mut Sf19HalfKaSlot) {
-        let pawn_pairs = enumerate_pawn_pairs(board);
+    fn refresh_half_ka(&self, board: &StockfishBoard, slot: &mut Sf19HalfKaSlot) {
+        let pawn_pairs = Pawns::from_board(board);
         for perspective in [0_usize, 1_usize] {
             let king_square = find_king(board, perspective);
             self.rebuild_half_ka_perspective(board, perspective, king_square, slot);
-            self.rebuild_pairs_perspective(&pawn_pairs, perspective, king_square, slot);
+            self.rebuild_pairs_perspective(pawn_pairs, perspective, king_square, slot);
         }
         slot.board = *board;
+        slot.recorded = true;
         slot.accurate = true;
     }
 
@@ -432,7 +453,7 @@ impl Sf19Nnue {
     /// * `slot` - destination slot
     fn rebuild_half_ka_perspective(
         &self,
-        board: &[usize; 64],
+        board: &StockfishBoard,
         perspective: usize,
         king_square: usize,
         slot: &mut Sf19HalfKaSlot,
@@ -443,7 +464,7 @@ impl Sf19Nnue {
             *lane = i32::from(bias);
         }
         psqt.fill(0);
-        for (square, &piece) in board.iter().enumerate() {
+        for (square, piece) in board.pieces().enumerate() {
             if piece == 0 {
                 continue;
             }
@@ -463,7 +484,7 @@ impl Sf19Nnue {
     /// * `slot` - destination slot
     fn rebuild_pairs_perspective(
         &self,
-        pawn_pairs: &[PawnPair],
+        pawn_pairs: Pawns,
         perspective: usize,
         king_square: usize,
         slot: &mut Sf19HalfKaSlot,
@@ -472,7 +493,7 @@ impl Sf19Nnue {
         let psqt = &mut slot.pair_psqt[perspective];
         lanes.fill(0);
         psqt.fill(0);
-        for row in active_pawn_pairs(pawn_pairs, perspective, king_square) {
+        for row in pawn_pairs.rows(perspective, king_square) {
             add_i8_row(lanes, &self.pair_weights, row);
             add_psqt_row(psqt, &self.pair_psqt_weights, row);
         }
@@ -500,39 +521,41 @@ impl Sf19Nnue {
     fn advance_half_ka(
         &self,
         parent: &Sf19HalfKaSlot,
-        board: &[usize; 64],
+        board: &StockfishBoard,
         child: &mut Sf19HalfKaSlot,
     ) {
         debug_assert!(parent.accurate, "callers must check the parent first");
         child.lanes = parent.lanes;
         child.psqt = parent.psqt;
-        child.pair_lanes = parent.pair_lanes;
-        child.pair_psqt = parent.pair_psqt;
-        child.pair_orientation = parent.pair_orientation;
 
-        // A pawn appearing, vanishing or moving invalidates every pair it
-        // belongs to, so pairs are rebuilt wholesale or not at all. Most
-        // moves are not pawn moves, which is the whole saving.
-        let pawns_changed = parent
-            .board
-            .iter()
-            .zip(board.iter())
-            .any(|(&before, &after)| before != after && (before & 7 == PAWN || after & 7 == PAWN));
+        // Both perspectives need the same changes. A full mask also covers
+        // a caller replacing a recorded position with an unrelated board.
+        let mut changed = 0_u64;
+        let mut pawns_changed = false;
+        for (square, (before, after)) in parent.board.pieces().zip(board.pieces()).enumerate() {
+            if before != after {
+                changed |= 1_u64 << square;
+                pawns_changed |= before & 7 == PAWN || after & 7 == PAWN;
+            }
+        }
         let mut pawn_pairs = None;
 
         for perspective in [0_usize, 1_usize] {
-            let parent_king = find_king(&parent.board, perspective);
             let king_square = find_king(board, perspective);
 
             if pawns_changed
                 || threat_orientation(king_square, perspective)
                     != parent.pair_orientation[perspective]
             {
-                let pairs = pawn_pairs.get_or_insert_with(|| enumerate_pawn_pairs(board));
-                self.rebuild_pairs_perspective(pairs, perspective, king_square, child);
+                let pairs = pawn_pairs.get_or_insert_with(|| Pawns::from_board(board));
+                self.rebuild_pairs_perspective(*pairs, perspective, king_square, child);
+            } else {
+                child.pair_lanes[perspective] = parent.pair_lanes[perspective];
+                child.pair_psqt[perspective] = parent.pair_psqt[perspective];
+                child.pair_orientation[perspective] = parent.pair_orientation[perspective];
             }
 
-            if parent_king != king_square {
+            if changed & (1_u64 << king_square) != 0 {
                 // Every `HalfKA` feature of this perspective is relative to
                 // its own king, so all of them changed at once.
                 self.rebuild_half_ka_perspective(board, perspective, king_square, child);
@@ -541,10 +564,12 @@ impl Sf19Nnue {
 
             let lanes = &mut child.lanes[perspective];
             let psqt = &mut child.psqt[perspective];
-            for (square, (&before, &after)) in parent.board.iter().zip(board.iter()).enumerate() {
-                if before == after {
-                    continue;
-                }
+            let mut remaining = changed;
+            while remaining != 0 {
+                let square = remaining.trailing_zeros() as usize;
+                remaining &= remaining - 1;
+                let before = parent.board.piece(square);
+                let after = board.piece(square);
                 if before != 0 {
                     let feature = half_ka_index(perspective, square, before, king_square);
                     sub_i16_row(lanes, &self.half_ka_weights, feature);

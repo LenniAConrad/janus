@@ -128,7 +128,7 @@ fn released_ordering_ignores_the_evaluator_quiet_prior() {
     /// Neutral evaluator that boosts one preferred quiet move's prior.
     struct PreferredQuiet(Move);
 
-    impl SearchEvaluator for PreferredQuiet {
+    impl Evaluator for PreferredQuiet {
         /// Used for returning a constant zero score for every position.
         ///
         /// # Arguments
@@ -141,7 +141,9 @@ fn released_ordering_ignores_the_evaluator_quiet_prior() {
         fn evaluate(&mut self, _position: &Position) -> i32 {
             0
         }
+    }
 
+    impl SearchEvaluator for PreferredQuiet {
         /// Used for granting the preferred move an 8,000-point ordering
         /// prior.
         ///
@@ -185,6 +187,39 @@ fn released_ordering_ignores_the_evaluator_quiet_prior() {
     );
     assert_eq!(context.move_order_score(&position, preferred, None, 0), 0);
     assert_eq!(context.move_order_score(&position, other, None, 0), 0);
+}
+
+/// A player can decline any recapture. Returning to a previous material
+/// balance does not settle the trade if another attacker is still present.
+#[test]
+fn exchange_keeps_stopping_scores_separate_from_material() {
+    for (fen, uci, expected) in [
+        // Nxd5 Nxd5 Rxd5 wins the pawn if the rook survives.
+        ("7k/8/5n2/3p4/5N2/8/8/K2R4 w - - 0 1", "f4d5", 100),
+        // With ...Rxd5 available, White should stop after losing the knight.
+        ("3r3k/8/5n2/3p4/5N2/8/8/K2R4 w - - 0 1", "f4d5", -200),
+        // Nxd5 Rdxd5 exd5 Rxd5 still favors White by two pawns.
+        // Black does better by declining the first recapture.
+        ("3r3k/8/8/3p3r/4PN2/8/8/K7 w - - 0 1", "f4d5", 100),
+        // Multiple recaptures also matter with Black moving first.
+        (
+            "r3k2r/p1ppqpb1/bn2pnp1/2pP4/1p2P2P/2N2N2/PPQBBPP1/R3K2R b KQkq - 0 1",
+            "b6d5",
+            -100,
+        ),
+    ] {
+        let position = Position::from_fen(fen).unwrap();
+        let mv = position.parse_uci_move(uci).unwrap();
+        assert_eq!(
+            mailbox_static_exchange_eval::<false>(&position, mv),
+            expected
+        );
+        assert_eq!(static_exchange_eval::<false>(&position, mv), expected);
+        assert_eq!(
+            static_exchange_eval::<true>(&position, mv),
+            mailbox_static_exchange_eval::<true>(&position, mv)
+        );
+    }
 }
 
 /// Used for proving the bitboard static exchange agrees with the mailbox
@@ -274,25 +309,50 @@ fn bitboard_exchange_matches_the_mailbox_reference_on_promotions_and_en_passant(
                 if moves.is_empty() {
                     break;
                 }
+                let ordered = LesserThreats::new(&position, position.side_to_move().opposite());
+                let threats = QuietThreats::new(&position, Some(ordered));
+                assert_eq!(threats, QuietThreats::new(&position, None));
                 for &mv in &moves {
+                    let exact = mailbox_static_exchange_eval::<false>(&position, mv);
                     assert_eq!(
                         static_exchange_eval::<false>(&position, mv),
-                        mailbox_static_exchange_eval::<false>(&position, mv),
+                        exact,
                         "search-unit exchange mismatch for {mv} in {}",
                         position.to_fen()
                     );
+                    if let Some(victim) = captured_piece(&position, mv) {
+                        let moving = position.piece_at(mv.from()).unwrap();
+                        let exchange = exchange::CaptureExchange::classify_capture(
+                            &position, mv, moving, victim,
+                        );
+                        let losing = mv.promotion().is_none()
+                            && material_value(victim.kind) < material_value(moving.kind)
+                            && exact < 0;
+                        assert_eq!(exchange.loses_material(), losing, "{mv} in {fen}");
+                        assert_eq!(exchange.score(&position, mv), exact, "{mv} in {fen}");
+                    }
                     assert_eq!(
                         static_exchange_eval::<true>(&position, mv),
                         mailbox_static_exchange_eval::<true>(&position, mv),
                         "evaluator-unit exchange mismatch for {mv} in {}",
                         position.to_fen()
                     );
+                    let expected = mailbox_quiet_exchange_eval::<false>(&position, mv);
                     assert_eq!(
                         quiet_exchange_eval::<false>(&position, mv),
-                        mailbox_quiet_exchange_eval::<false>(&position, mv),
+                        expected,
                         "quiet exchange mismatch for {mv} in {}",
                         position.to_fen()
                     );
+                    for depth in 1..=8 {
+                        let threshold = -params::QUIET_SEE_PRUNE_MARGIN * depth * depth;
+                        assert_eq!(
+                            threats.below(&position, mv, threshold),
+                            expected < threshold,
+                            "quiet prune mismatch for {mv} at {threshold} in {}",
+                            position.to_fen()
+                        );
+                    }
                     compared += 1;
                     captures += usize::from(captured_piece(&position, mv).is_some());
                     promotions += usize::from(mv.promotion().is_some());
@@ -455,9 +515,12 @@ fn a_table_cutoff_below_the_root_does_not_truncate_the_reported_line() {
     let stop = AtomicBool::new(false);
     let mut reported = Vec::new();
     let result = searcher
-        .search_with_observer(&position, shallow_limits(6), &stop, |info| {
-            reported.push((info.depth, info.principal_variation.clone()));
-        })
+        .search_single(
+            SearchRequest::new(&position, shallow_limits(6), &stop),
+            |info| {
+                reported.push((info.depth, info.principal_variation.clone()));
+            },
+        )
         .unwrap();
     assert_eq!(reported.len(), 6);
     for (depth, line) in &reported {
@@ -471,13 +534,19 @@ fn a_table_cutoff_below_the_root_does_not_truncate_the_reported_line() {
 
     let mut lines = Vec::new();
     searcher
-        .search_multi_pv_with_observer(&position, shallow_limits(6), None, 2, &stop, |infos| {
-            lines.extend(
-                infos
-                    .iter()
-                    .map(|info| (info.depth, info.principal_variation.clone())),
-            );
-        })
+        .search_request(
+            SearchRequest {
+                multi_pv: 2,
+                ..SearchRequest::new(&position, shallow_limits(6), &stop)
+            },
+            |infos| {
+                lines.extend(
+                    infos
+                        .iter()
+                        .map(|info| (info.depth, info.principal_variation.clone())),
+                );
+            },
+        )
         .unwrap();
     assert_eq!(lines.len(), 12);
     for (depth, line) in &lines {
@@ -491,7 +560,7 @@ impl OnePlySearch<NeutralEvaluator> {
     }
 
     fn context_with_root_move(&mut self, first_move: Move) -> SearchContext<'_, NeutralEvaluator> {
-        let mut context = self.context();
+        let context = self.context();
         context.pv[0] = vec![first_move];
         context
     }
@@ -519,7 +588,7 @@ fn the_reported_line_continuation_stops_at_repetition_illegality_and_depth() {
         moves.push(mv);
     }
     let mut search = OnePlySearch::reporting_pv(table);
-    let mut context = search.context_with_root_move(moves[0]);
+    let context = search.context_with_root_move(moves[0]);
     assert_eq!(context.reported_root_pv(&root, 20), moves[..4].to_vec());
     assert_eq!(context.reported_root_pv(&root, 3), moves[..3].to_vec());
     // The collected prefix is never shortened, even past the bound.
@@ -715,7 +784,7 @@ fn the_reported_line_continuation_stops_at_a_game_history_threefold() {
     let twice = [reached[1], reached[1]];
     for (history, expected) in [(&twice[..], 2), (&twice[..1], 4)] {
         let mut ordering_history = OrderingHistory::try_new().unwrap();
-        let mut context = SearchContext::new(
+        let context = SearchContext::new(
             &mut evaluator,
             &mut table,
             1,
@@ -831,12 +900,12 @@ fn game_history_requires_two_prior_occurrences_for_threefold() {
     let stop = AtomicBool::new(false);
     let search = |history: &[u64]| {
         AlphaBeta::with_tt_entries(Classical, 1 << 12)
-            .search_root_moves_with_history_and_observer(
-                &position,
-                history,
-                limits.clone(),
-                &[knight_out],
-                &stop,
+            .search_single(
+                SearchRequest {
+                    history,
+                    root_moves: Some(&[knight_out]),
+                    ..SearchRequest::new(&position, limits.clone(), &stop)
+                },
                 |_| {},
             )
             .unwrap()
@@ -931,7 +1000,13 @@ fn helper_cross_fills_the_shared_table_generation() {
     let stop = AtomicBool::new(false);
 
     let result = helper
-        .search_as_helper(&position, shallow_limits(4), &stop, 1)
+        .search_single(
+            SearchRequest {
+                worker_index: 1,
+                ..SearchRequest::new(&position, shallow_limits(4), &stop)
+            },
+            |_| {},
+        )
         .unwrap();
     assert!(result.nodes > 0);
     let root_hit = table
@@ -952,7 +1027,13 @@ fn helper_node_tally_publishes_whole_intervals_and_changes_nothing() {
     let stop = AtomicBool::new(false);
     let search = |limits: SearchLimits| {
         AlphaBeta::new(Classical)
-            .search_as_helper(&position, limits, &stop, 1)
+            .search_single(
+                SearchRequest {
+                    worker_index: 1,
+                    ..SearchRequest::new(&position, limits, &stop)
+                },
+                |_| {},
+            )
             .unwrap()
     };
     let tally = Arc::new(AtomicU64::new(0));
@@ -978,14 +1059,17 @@ fn helper_node_tally_publishes_whole_intervals_and_changes_nothing() {
 fn search_scoped_shared_table_is_invalidated_once_per_search() {
     /// Evaluator declaring that no score survives its search.
     struct SearchScoped;
+    impl Evaluator for SearchScoped {
+        /// Used for returning a constant score.
+        fn evaluate(&mut self, _: &Position) -> i32 {
+            0
+        }
+    }
+
     impl SearchEvaluator for SearchScoped {
         /// Used for declaring search-scoped scores.
         fn evaluation_cache_policy(&self) -> EvaluationCachePolicy {
             EvaluationCachePolicy::Disabled
-        }
-        /// Used for returning a constant score.
-        fn evaluate(&mut self, _: &Position) -> i32 {
-            0
         }
     }
     let position = Position::start();
@@ -997,7 +1081,13 @@ fn search_scoped_shared_table_is_invalidated_once_per_search() {
     let first = main.advance_shared_generation().unwrap();
     assert_ne!(first, 0);
     helper
-        .search_as_helper(&position, shallow_limits(4), &stop, 1)
+        .search_single(
+            SearchRequest {
+                worker_index: 1,
+                ..SearchRequest::new(&position, shallow_limits(4), &stop)
+            },
+            |_| {},
+        )
         .unwrap();
     assert_eq!(table.generation(), first);
     let published = table
@@ -1048,9 +1138,12 @@ fn external_stop_completes_one_root_iteration() {
     let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 10);
     let mut depths = Vec::new();
     let result = searcher
-        .search_with_observer(&position, shallow_limits(8), &stop, |info| {
-            depths.push(info.depth);
-        })
+        .search_single(
+            SearchRequest::new(&position, shallow_limits(8), &stop),
+            |info| {
+                depths.push(info.depth);
+            },
+        )
         .unwrap();
     assert_eq!(depths, [1]);
     assert_eq!(result.depth, 1);
@@ -1069,10 +1162,13 @@ fn observer_receives_monotonic_completed_depths() {
     let mut hashfull_samples = Vec::new();
     let mut searcher = AlphaBeta::with_tt_entries(Classical, 8);
     let result = searcher
-        .search_with_observer(&position, shallow_limits(3), &stop, |info| {
-            depths.push(info.depth);
-            hashfull_samples.push(info.hashfull_per_mille);
-        })
+        .search_single(
+            SearchRequest::new(&position, shallow_limits(3), &stop),
+            |info| {
+                depths.push(info.depth);
+                hashfull_samples.push(info.hashfull_per_mille);
+            },
+        )
         .unwrap();
     assert_eq!(depths, vec![1, 2, 3]);
     assert_eq!(result.depth, 3);
@@ -1114,7 +1210,9 @@ fn collect_progress_fixture_infos(limits: SearchLimits) -> (SearchResult, Vec<Se
     let stop = AtomicBool::new(false);
     let mut infos = Vec::new();
     let result = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_with_observer(&position, limits, &stop, |info| infos.push(info.clone()))
+        .search_single(SearchRequest::new(&position, limits, &stop), |info| {
+            infos.push(info.clone());
+        })
         .unwrap();
     (result, infos)
 }
@@ -1216,20 +1314,26 @@ fn progress_reports_cover_the_whitelist_and_multi_pv_entry_points() {
     let whitelist: Vec<Move> = legal.iter().copied().take(12).collect();
     let mut infos = Vec::new();
     let result = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_root_moves_with_history_and_observer(
-            &position,
-            &[],
-            with_progress(),
-            &whitelist,
-            &stop,
+        .search_single(
+            SearchRequest {
+                history: &[],
+                root_moves: Some(&whitelist),
+                ..SearchRequest::new(&position, with_progress(), &stop)
+            },
             |info| infos.push(info.clone()),
         )
         .unwrap();
     let baseline = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_root_moves(
-            &position,
-            SearchLimits::depth(PROGRESS_FIXTURE_DEPTH),
-            &whitelist,
+        .search_single(
+            SearchRequest {
+                root_moves: Some(&whitelist),
+                ..SearchRequest::new(
+                    &position,
+                    SearchLimits::depth(PROGRESS_FIXTURE_DEPTH),
+                    &AtomicBool::new(false),
+                )
+            },
+            |_| {},
         )
         .unwrap();
     assert_eq!(result.best_move, baseline.best_move);
@@ -1245,24 +1349,26 @@ fn progress_reports_cover_the_whitelist_and_multi_pv_entry_points() {
     // one line per rank and `current_move: None`.
     let mut batches: Vec<Vec<SearchInfo>> = Vec::new();
     let lines = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_multi_pv_with_history_and_observer(
-            &position,
-            &[],
-            with_progress(),
-            None,
-            3,
-            &stop,
+        .search_request(
+            SearchRequest {
+                history: &[],
+                multi_pv: 3,
+                ..SearchRequest::new(&position, with_progress(), &stop)
+            },
             |batch| batches.push(batch.to_vec()),
         )
         .unwrap();
     let plain_lines = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-        .search_multi_pv_with_history_and_observer(
-            &position,
-            &[],
-            SearchLimits::depth(PROGRESS_FIXTURE_DEPTH),
-            None,
-            3,
-            &stop,
+        .search_request(
+            SearchRequest {
+                history: &[],
+                multi_pv: 3,
+                ..SearchRequest::new(
+                    &position,
+                    SearchLimits::depth(PROGRESS_FIXTURE_DEPTH),
+                    &stop,
+                )
+            },
             |_| {},
         )
         .unwrap();
@@ -1288,6 +1394,45 @@ fn progress_reports_cover_the_whitelist_and_multi_pv_entry_points() {
     assert!(progress_batches > 0, "no MultiPV progress report");
 }
 
+/// A GUI can request a single candidate even when the board offers choices.
+/// Only a genuinely forced reply should use the shorter soft clock.
+#[test]
+fn restricting_the_root_does_not_make_a_move_forced() {
+    let stop = AtomicBool::new(false);
+    let forced = Position::from_fen("r7/8/8/8/8/8/1R6/K1k5 w - - 0 1").unwrap();
+    for (position, choice, expected_depth) in [(Position::start(), "e2e4", 2), (forced, "b2a2", 1)]
+    {
+        let mv = position.parse_uci_move(choice).unwrap();
+        assert_eq!(position.legal_moves().len() == 1, expected_depth == 1);
+        for multi_pv in [1, 2] {
+            // Start beyond the forced-reply cap but well inside the normal
+            // soft and hard budgets. Depth one always gets a searched move.
+            let budget = Duration::from_secs(60);
+            let origin = Instant::now().checked_sub(Duration::from_secs(1)).unwrap();
+            let limits = SearchLimits::depth(2)
+                .with_clock(budget, budget)
+                .with_origin(origin);
+            let lines = AlphaBeta::with_tt_entries(Classical, 1 << 12)
+                .search_request(
+                    SearchRequest {
+                        root_moves: Some(&[mv]),
+                        multi_pv,
+                        ..SearchRequest::new(&position, limits, &stop)
+                    },
+                    |_| {},
+                )
+                .unwrap();
+            assert_eq!(lines.len(), 1);
+            assert_eq!(lines[0].best_move, Some(mv));
+            assert_eq!(
+                lines[0].depth, expected_depth,
+                "{choice}, MultiPV {multi_pv}"
+            );
+            assert_eq!(lines[0].stopped, expected_depth == 1);
+        }
+    }
+}
+
 /// Used for verifying that activating a live clock mid-search stops the
 /// same search after its current completed iteration.
 #[test]
@@ -1298,7 +1443,7 @@ fn live_clock_stops_the_same_search_after_a_completed_iteration() {
     let observer_clock = Arc::clone(&clock);
     let limits = SearchLimits::depth(8).with_live_clock(clock);
     let result = AlphaBeta::with_tt_entries(Classical, 1 << 12)
-        .search_with_observer(&position, limits, &stop, move |info| {
+        .search_single(SearchRequest::new(&position, limits, &stop), move |info| {
             if info.depth == 1 {
                 assert!(observer_clock.activate(None, Duration::ZERO));
             }
@@ -1347,7 +1492,13 @@ fn helper_search_returns_a_legal_completed_result() {
     let position = Position::start();
     let stop = AtomicBool::new(false);
     let result = AlphaBeta::with_tt_entries(Classical, 1 << 12)
-        .search_as_helper(&position, shallow_limits(4), &stop, 1)
+        .search_single(
+            SearchRequest {
+                worker_index: 1,
+                ..SearchRequest::new(&position, shallow_limits(4), &stop)
+            },
+            |_| {},
+        )
         .unwrap();
     assert!(position.legal_moves().contains(&result.best_move.unwrap()));
     assert_eq!(result.depth % 2, 0);
@@ -1448,10 +1599,22 @@ mod partial_root_tests {
             let position = Position::from_fen(fen).unwrap();
             for nodes in SMALL_BUDGETS {
                 let released = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-                    .search_multi_pv_with_observer(&position, budget(nodes), None, 3, &stop, |_| {})
+                    .search_request(
+                        SearchRequest {
+                            multi_pv: 3,
+                            ..SearchRequest::new(&position, budget(nodes), &stop)
+                        },
+                        |_| {},
+                    )
                     .unwrap();
                 let control = last_complete_searcher()
-                    .search_multi_pv_with_observer(&position, budget(nodes), None, 3, &stop, |_| {})
+                    .search_request(
+                        SearchRequest {
+                            multi_pv: 3,
+                            ..SearchRequest::new(&position, budget(nodes), &stop)
+                        },
+                        |_| {},
+                    )
                     .unwrap();
                 assert_eq!(control.len(), released.len(), "{fen} @ {nodes}");
                 for (control, released) in control.iter().zip(&released) {
@@ -1481,10 +1644,22 @@ mod partial_root_tests {
             let position = Position::from_fen(fen).unwrap();
             for nodes in SMALL_BUDGETS {
                 let released = AlphaBeta::with_tt_entries(Classical, 1 << 14)
-                    .search_multi_pv_with_observer(&position, budget(nodes), None, 3, &stop, |_| {})
+                    .search_request(
+                        SearchRequest {
+                            multi_pv: 3,
+                            ..SearchRequest::new(&position, budget(nodes), &stop)
+                        },
+                        |_| {},
+                    )
                     .unwrap();
                 let control = last_complete_searcher()
-                    .search_multi_pv_with_observer(&position, budget(nodes), None, 3, &stop, |_| {})
+                    .search_request(
+                        SearchRequest {
+                            multi_pv: 3,
+                            ..SearchRequest::new(&position, budget(nodes), &stop)
+                        },
+                        |_| {},
+                    )
                     .unwrap();
                 assert_eq!(control[0].nodes, released[0].nodes, "{fen} @ {nodes}");
             }
@@ -1763,9 +1938,13 @@ fn multipv_keeps_completed_first_rank_when_a_lower_rank_is_cut() {
     let single = single.search(&position, limits.clone()).unwrap();
     let mut ranked = AlphaBeta::with_tt_entries(Classical, 1 << 14);
     let results = ranked
-        .search_multi_pv_with_observer(&position, limits, None, 2, &AtomicBool::new(false), |_| {
-            panic!("the ranked batch did not finish")
-        })
+        .search_request(
+            SearchRequest {
+                multi_pv: 2,
+                ..SearchRequest::new(&position, limits, &AtomicBool::new(false))
+            },
+            |_| panic!("the ranked batch did not finish"),
+        )
         .unwrap();
 
     assert_eq!(results.len(), 2);
@@ -1788,12 +1967,11 @@ fn multipv_merges_finished_ranks_with_distinct_previous_lines() {
         let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 14);
         let mut batches = Vec::new();
         let results = searcher
-            .search_multi_pv_with_observer(
-                &position,
-                shallow_limits(8).with_nodes(cap),
-                None,
-                3,
-                &stop,
+            .search_request(
+                SearchRequest {
+                    multi_pv: 3,
+                    ..SearchRequest::new(&position, shallow_limits(8).with_nodes(cap), &stop)
+                },
                 |infos| batches.push(infos.to_vec()),
             )
             .unwrap();
@@ -1830,12 +2008,11 @@ fn immediate_stop_keeps_multipv_transactional_and_node_limits_exact() {
         let mut searcher = AlphaBeta::with_tt_entries(Classical, 1 << 10);
         let mut batches = Vec::new();
         let results = searcher
-            .search_multi_pv_with_observer(
-                &position,
-                shallow_limits(8).with_nodes(cap),
-                None,
-                3,
-                &stop,
+            .search_request(
+                SearchRequest {
+                    multi_pv: 3,
+                    ..SearchRequest::new(&position, shallow_limits(8).with_nodes(cap), &stop)
+                },
                 |infos| batches.push(infos.iter().map(|info| info.depth).collect::<Vec<_>>()),
             )
             .unwrap();
@@ -1852,5 +2029,25 @@ fn immediate_stop_keeps_multipv_transactional_and_node_limits_exact() {
                 .all(|result| result.depth == 0 && result.nodes == cap));
         }
         assert!(results.iter().all(|result| result.stopped));
+    }
+}
+
+/// A rook can uncover an attacker by leaving its square. A back-rank
+/// capture may cost the mover more than the piece that was moved there.
+#[test]
+fn quiet_pruning_observes_xrays_promotions_and_strict_thresholds() {
+    for (fen, text, score) in [
+        // Black takes the rook with a pawn and White can recapture.
+        ("6k1/8/8/2p5/8/4P3/8/3R2K1 w - - 0 1", "d1d4", -400),
+        ("3r2k1/8/8/8/3R4/8/8/6K1 w - - 0 1", "d4d3", -500),
+        ("4k3/8/8/8/8/1N6/1p6/4K3 w - - 0 1", "b3c1", -1_100),
+    ] {
+        let position = Position::from_fen(fen).unwrap();
+        let mv = position.parse_uci_move(text).unwrap();
+        assert_eq!(mailbox_quiet_exchange_eval::<false>(&position, mv), score);
+        let threats = QuietThreats::new(&position, None);
+        assert!(threats.below(&position, mv, score + 1));
+        assert!(!threats.below(&position, mv, score));
+        assert!(!threats.below(&position, mv, score - 1));
     }
 }

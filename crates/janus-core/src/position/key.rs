@@ -82,7 +82,7 @@ const fn build_piece_square_keys() -> [[u64; 64]; 12] {
 #[inline]
 const fn structure_slot(piece: Piece) -> (usize, u32) {
     match piece.kind {
-        PieceKind::Pawn => (0, piece.color.opposite().index() as u32),
+        PieceKind::Pawn => (0, matches!(piece.color, Color::White) as u32),
         kind => (1 + piece.color.index(), (kind as u32 - 1) * 11),
     }
 }

@@ -1,9 +1,9 @@
 //! Shared plumbing of the model loaders: their error type and their file read.
 //!
-//! `loader_error!` generates the `{kind, message}` struct, its
+//! `loader_error!` generates the `{kind, message, source}` struct, its
 //! `new`/`kind`/`message` methods and the `Display`, `Error`,
 //! `From<io::Error>` and `From<ModelFileError>` impls for
-//! the optional CNN loader's `CnnError`, [`NnueError`](crate::nnue::NnueError),
+//! the optional `Bt4Error` and `CnnError`, [`NnueError`](crate::nnue::NnueError),
 //! [`Sf19NnueError`](crate::sf19_nnue::Sf19NnueError) and
 //! [`UpstreamNnueError`](crate::upstream_nnue::UpstreamNnueError). Each loader
 //! keeps its own hand-written kind enum and its own type documentation.
@@ -67,10 +67,10 @@ pub(crate) enum ModelFileError {
 /// # Errors
 ///
 /// Returns [`ModelFileError::Io`] when the path does not name a regular file
-/// (see [`open_regular_file`]) or the file cannot be opened, measured or read,
+/// (see [`open_regular_file`]), cannot be opened, measured or read, or
+/// changes length during the read,
 /// and [`ModelFileError::ResourceLimit`] when it is longer than `limit`,
-/// its length does not fit `usize`, the buffer cannot be reserved, or it
-/// changed length while being read.
+/// its length does not fit `usize` or the buffer cannot be reserved.
 pub(crate) fn read_model_file(
     path: &Path,
     limit: usize,
@@ -113,9 +113,9 @@ pub(crate) fn read_model_file_with_digest(
 ///
 /// # Errors
 ///
-/// Returns [`ModelFileError::Io`] for read failures, or
+/// Returns [`ModelFileError::Io`] for read failures or a change in length, or
 /// [`ModelFileError::ResourceLimit`] for an oversized declaration, failed
-/// reservation, unrepresentable sentinel capacity or changed source length.
+/// reservation or unrepresentable sentinel capacity.
 fn read_model_contents(
     reader: impl Read,
     declared: u64,
@@ -143,11 +143,17 @@ fn read_model_contents(
         .take(capacity as u64)
         .read_to_end(&mut bytes)
         .map_err(ModelFileError::Io)?;
-    if bytes.len() as u64 != declared {
-        return Err(ModelFileError::ResourceLimit(format!(
-            "{label} file changed length while reading: expected {declared} bytes, read {}",
-            bytes.len()
-        )));
+    let actual = bytes.len() as u64;
+    if actual != declared {
+        let kind = if actual < declared {
+            io::ErrorKind::UnexpectedEof
+        } else {
+            io::ErrorKind::InvalidData
+        };
+        let message = format!(
+            "{label} file changed length while reading: expected {declared} bytes, read {actual}"
+        );
+        return Err(ModelFileError::Io(io::Error::new(kind, message)));
     }
     Ok(bytes)
 }
@@ -188,8 +194,8 @@ pub(crate) fn check_buffer_len(
 /// `resource_limit` and `invalid_format` stay private to the invoking module
 /// unless the invocation adds `new: pub(crate)`, as `UpstreamNnueError` does
 /// because the sibling `small_nnue` module constructs it. The malformed-input
-/// kind defaults to `InvalidFormat`. Loaders with contextual I/O diagnostics
-/// can opt in to carrying the original I/O error as a source.
+/// kind defaults to `InvalidFormat`. Every loader preserves I/O errors
+/// through [`std::error::Error::source`].
 macro_rules! loader_error {
     (
         $(#[$attr:meta])*
@@ -198,7 +204,6 @@ macro_rules! loader_error {
             io: $io:literal
             $(, new: $new_vis:vis)?
             $(, format: $format:ident)?
-            $(, source: $source:ident)?
         }
     ) => {
         $(#[$attr])*
@@ -209,10 +214,8 @@ macro_rules! loader_error {
             /// Used for the static diagnostic or owned generated context; never
             /// borrows model input.
             message: std::borrow::Cow<'static, str>,
-            $(
-                /// Underlying I/O error, available through the standard error chain.
-                $source: Option<std::io::Error>,
-            )?
+            /// Underlying I/O error, available through the standard error chain.
+            source: Option<std::io::Error>,
         }
 
         impl $name {
@@ -227,7 +230,7 @@ macro_rules! loader_error {
             ///
             /// A new error combining the category and diagnostic.
             $($new_vis)? fn new(kind: $kind, message: impl Into<std::borrow::Cow<'static, str>>) -> Self {
-                Self { kind, message: message.into(), $($source: None,)? }
+                Self { kind, message: message.into(), source: None }
             }
 
             #[doc = concat!("Used for creating a [`", stringify!($kind), "::ResourceLimit`] error: a file, count or allocation that exceeds a fixed bound.")]
@@ -256,12 +259,10 @@ macro_rules! loader_error {
                 Self::new(loader_error!(@format $kind $($format)?), message)
             }
 
-            $(
-                /// Reports an I/O failure with operation-specific text and preserves its cause.
-                fn io(message: impl Into<std::borrow::Cow<'static, str>>, error: std::io::Error) -> Self {
-                    Self { kind: $kind::Io, message: message.into(), $source: Some(error) }
-                }
-            )?
+            /// Reports an I/O failure with operation-specific text and preserves its cause.
+            fn io(message: impl Into<std::borrow::Cow<'static, str>>, error: std::io::Error) -> Self {
+                Self { kind: $kind::Io, message: message.into(), source: Some(error) }
+            }
 
             /// Used for retrieving the stable error category.
             ///
@@ -300,12 +301,10 @@ macro_rules! loader_error {
         }
 
         impl std::error::Error for $name {
-            $(
-                /// Exposes the original I/O cause for a filesystem or stream failure.
-                fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                    self.$source.as_ref().map(|error| error as &dyn std::error::Error)
-                }
-            )?
+            /// Exposes the original I/O cause for a filesystem or stream failure.
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                self.source.as_ref().map(|error| error as &dyn std::error::Error)
+            }
         }
 
         impl From<std::io::Error> for $name {
@@ -320,7 +319,7 @@ macro_rules! loader_error {
             #[doc = concat!("A [`", stringify!($kind), "::Io`] error wrapping the original diagnostic.")]
             fn from(error: std::io::Error) -> Self {
                 let message = format!("{}: {error}", $io);
-                loader_error!(@io $kind message error $($source)?)
+                Self::io(message, error)
             }
         }
 
@@ -338,7 +337,7 @@ macro_rules! loader_error {
                 match error {
                     $crate::loader_error::ModelFileError::Io(error) => Self::from(error),
                     $crate::loader_error::ModelFileError::ResourceLimit(message) => {
-                        Self::new($kind::ResourceLimit, message)
+                        Self::resource_limit(message)
                     }
                 }
             }
@@ -346,8 +345,6 @@ macro_rules! loader_error {
     };
     (@format $kind:ident) => { $kind::InvalidFormat };
     (@format $kind:ident $format:ident) => { $kind::$format };
-    (@io $kind:ident $message:ident $error:ident) => { Self::new($kind::Io, $message) };
-    (@io $kind:ident $message:ident $error:ident $source:ident) => { Self::io($message, $error) };
 }
 
 pub(crate) use loader_error;

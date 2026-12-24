@@ -1,9 +1,4 @@
 #![allow(
-    // Board indices and bit scans are range-proven by private invariants. These
-    // explicit casts keep hot move-generation code readable on Rust 1.75.
-    clippy::cast_possible_truncation,
-    clippy::cast_possible_wrap,
-    clippy::cast_sign_loss,
     // Adding must_use to every cheap query obscures the state-changing methods.
     clippy::must_use_candidate
 )]
@@ -123,5 +118,24 @@ pub use types::{Color, Piece, PieceKind};
 /// Move generation and evaluation share the magic tables. The attack set
 /// includes the first blocker on every ray and excludes the origin.
 pub mod sliding_attacks {
-    pub use crate::position::movegen::{bishop_attacks, rook_attacks};
+    use crate::{position::movegen, Square};
+
+    /// All diagonal rays from a valid board square, through the first blocker.
+    #[inline]
+    pub fn bishop_attacks(square: Square, occupancy: u64) -> u64 {
+        movegen::bishop_attacks(square.index(), occupancy)
+    }
+
+    /// All orthogonal rays from a valid board square, through the first blocker.
+    #[inline]
+    pub fn rook_attacks(square: Square, occupancy: u64) -> u64 {
+        movegen::rook_attacks(square.index(), occupancy)
+    }
+}
+
+/// Occupancy-independent attacks shared by move generation, evaluation and search.
+pub mod non_sliding_attacks {
+    pub use crate::position::movegen::{
+        king_attacks, knight_attacks, pawn_attack_mask, pawn_origins,
+    };
 }

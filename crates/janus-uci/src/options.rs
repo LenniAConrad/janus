@@ -41,8 +41,13 @@ use std::sync::Arc;
 #[cfg(janus_uci_tuning)]
 use tuning::{MAX_CLOCK_MOVES_TO_GO, MAX_FALLING_EVAL_PERCENT, MAX_ROOT_FAIL_HIGH_REDUCTION};
 
+/// A standalone build uses the same lazy loading path as an external default.
+#[cfg(janus_embedded_nnue)]
+pub(super) const DEFAULT_EVAL_FILE: &str = "<embedded>";
+
 /// Path recorded by the Make build for the UCI session to open at runtime.
 /// An empty value leaves Auto on Classical until given an explicit model.
+#[cfg(not(janus_embedded_nnue))]
 pub(super) const DEFAULT_EVAL_FILE: &str = match option_env!("JANUS_DEFAULT_EVAL_FILE") {
     Some(path) => path,
     None => "",
@@ -771,7 +776,8 @@ pub(super) fn apply_default_eval_file<W: Write>(
     Ok(())
 }
 
-/// Install a network from a literal path and record a refusal on load failure.
+/// Install a network from the embedded image or a literal path and record
+/// a refusal on load failure.
 ///
 /// # Errors
 ///
@@ -1154,4 +1160,103 @@ pub(super) fn parse_check_option(value: &str) -> Option<bool> {
     } else {
         None
     }
+}
+
+/// Check the actual handshake against a fresh session. The exhaustive match
+/// makes each new option declare how its initial value can be observed.
+#[test]
+fn advertised_defaults_are_the_initial_state() {
+    let mut handshake = Vec::new();
+    write_option_lines(&mut handshake).unwrap();
+    let handshake = String::from_utf8(handshake).unwrap();
+    let mut lines = handshake.lines();
+    for &option in UciOption::ALL {
+        let (name, kind) = option.spec();
+        let line = lines.next().unwrap();
+        let text = line
+            .strip_prefix(&format!("option name {name} type "))
+            .unwrap();
+        let default = match kind {
+            Spin(..) => {
+                text.strip_prefix("spin default ")
+                    .unwrap()
+                    .split_once(" min ")
+                    .unwrap()
+                    .0
+            }
+            Combo(_) => {
+                text.strip_prefix("combo default ")
+                    .unwrap()
+                    .split_once(" var ")
+                    .unwrap()
+                    .0
+            }
+            Check(_) => text.strip_prefix("check default ").unwrap(),
+            Text(_) => text.strip_prefix("string default ").unwrap(),
+            Button => {
+                assert_eq!(text, "button");
+                continue;
+            }
+        };
+        let mut state = EngineState::new();
+        let current = |state: &EngineState| match option {
+            UciOption::Search => match state.search_mode {
+                SearchMode::AlphaBeta => ALPHA_BETA.to_owned(),
+                #[cfg(feature = "mcts")]
+                SearchMode::Mcts => MCTS.to_owned(),
+            },
+            UciOption::Eval => state.requested_evaluator.uci_name().to_owned(),
+            UciOption::EvalFile => state
+                .loaded_evaluator_path
+                .as_deref()
+                .unwrap_or("<empty>")
+                .to_owned(),
+            #[cfg(feature = "bt4")]
+            UciOption::Bt4Backend => state.bt4_backend.option_name().to_owned(),
+            #[cfg(feature = "bt4")]
+            UciOption::Bt4Device => state.bt4_device.to_string(),
+            UciOption::Threads => state.search_threads.to_string(),
+            UciOption::Hash => state.hash_mb.to_string(),
+            UciOption::ClearHash => unreachable!("button has no default"),
+            #[cfg(janus_uci_tuning)]
+            UciOption::ClockMovesToGo => state.clock_moves_to_go.to_string(),
+            #[cfg(janus_uci_tuning)]
+            UciOption::FallingEvalPercent => state.tuning.falling_eval_percent.to_string(),
+            #[cfg(janus_uci_tuning)]
+            UciOption::RootFailHighReduction => state.tuning.root_fail_high_reduction.to_string(),
+            #[cfg(feature = "mcts")]
+            UciOption::MctsTreeNodes => state.mcts_tree_nodes.to_string(),
+            UciOption::MultiPv => state.multi_pv.to_string(),
+            UciOption::Chess960 => state.uci_chess960.to_string(),
+            UciOption::ShowWdl => state.show_wdl.to_string(),
+            // These two protocol values carry no mutable setting.
+            UciOption::AnalyseMode => "false".to_owned(),
+            UciOption::EngineAbout => ENGINE_ABOUT.to_owned(),
+            UciOption::Ponder => state.ponder_enabled.to_string(),
+            UciOption::SyzygyPath => {
+                assert!(state.syzygy.is_none());
+                "<empty>".to_owned()
+            }
+            UciOption::SyzygyCache => state.syzygy_cache_mib.to_string(),
+            UciOption::SyzygyProbeDepth => state.syzygy_probe_depth.to_string(),
+            UciOption::SyzygyProbeLimit => state.syzygy_probe_limit.to_string(),
+            UciOption::Syzygy50MoveRule => state.syzygy_rule50.to_string(),
+            UciOption::MoveOverhead => state.move_overhead_ms.to_string(),
+        };
+        // The coordinator defers a configured network until the first request.
+        if option == UciOption::EvalFile && !DEFAULT_EVAL_FILE.is_empty() {
+            assert_eq!(default, sanitize_uci_text(DEFAULT_EVAL_FILE));
+            assert!(state.loaded_evaluator.is_none());
+            continue;
+        }
+        assert_eq!(current(&state), default, "{line}");
+        let mut output = Vec::new();
+        handle_set_option(&mut state, name, default, &mut output).unwrap();
+        assert_eq!(current(&state), default, "{line}");
+        assert!(
+            crate::commands::unsatisfied_option_request(&state).is_none(),
+            "{line}"
+        );
+    }
+    assert!(lines.next().is_none());
 }

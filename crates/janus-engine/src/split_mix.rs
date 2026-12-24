@@ -95,12 +95,13 @@ impl SplitMix64 {
     pub fn below(&mut self, bound: u64) -> u64 {
         assert!(bound > 0, "a draw needs a nonzero bound");
         let product = u128::from(self.next_u64()) * u128::from(bound);
-        // The high half of a 64x64-bit product always fits 64 bits.
-        u64::try_from(product >> 64).unwrap_or(u64::MAX)
+        #[allow(clippy::cast_possible_truncation)] // The high half is exactly 64 bits.
+        let high = (product >> 64) as u64;
+        high
     }
 
     /// Used for drawing a seeded network's starting parameters onto their
-    /// quantization grid: integers uniform in `-range..=range`, each divided
+    /// quantization grid: integers uniform in `-|range|..=|range|`, each divided
     /// by `unit` the way dequantization divides it.
     ///
     /// Each element consumes exactly one output, in index order, so the
@@ -110,16 +111,16 @@ impl SplitMix64 {
     /// # Arguments
     ///
     /// * `tensor` - destination, filled in index order
-    /// * `range` - largest magnitude drawn, in integer units; every scheme
-    ///   constant is at most 127, so every draw fits `i16` with room to spare
+    /// * `range` - absolute value gives the grid radius, up to 32,768
     /// * `unit` - integer units per float unit
     pub fn fill_uniform_grid(&mut self, tensor: &mut [f32], range: i16, unit: f32) {
-        let span = u64::from(range.unsigned_abs()) * 2 + 1;
+        let radius = range.unsigned_abs();
+        let span = u64::from(radius) * 2 + 1;
         for value in tensor {
-            // A draw below `2 * range + 1` always fits `i16` for the ranges
-            // above; the fallback is unreachable.
-            let drawn = i16::try_from(self.below(span)).map_or(0, |offset| offset - range);
-            *value = f32::from(drawn) / unit;
+            // Both the offset (at most 65,536) and the difference are exact in f32.
+            #[allow(clippy::cast_precision_loss)]
+            let offset = self.below(span) as f32;
+            *value = (offset - f32::from(radius)) / unit;
         }
     }
 }
@@ -155,6 +156,40 @@ mod tests {
             assert_eq!(stream.next_u64(), resumed.next_u64());
         }
         assert_eq!(stream, resumed);
+    }
+
+    /// The largest signed magnitude has 65,537 possible offsets.
+    #[test]
+    fn fill_uniform_grid_reaches_both_ends_of_the_widest_range() {
+        let mut values = vec![0.0; 200_000];
+        SplitMix64::new(1).fill_uniform_grid(&mut values, i16::MIN, 1.0);
+        assert!(values.iter().all(|v| (-32_768.0..=32_768.0).contains(v)));
+        assert!(values.contains(&-32_768.0));
+        assert!(values.contains(&32_768.0));
+        assert_eq!(values.iter().filter(|&&v| v == 0.0).count(), 4);
+    }
+
+    /// Signed radii of equal magnitude use the same grid and one draw per weight.
+    #[test]
+    fn signed_grid_radii_preserve_the_seeded_draw_order() {
+        for radius in [0_i16, 5, 127, 16_383, 16_384, 20_000, i16::MAX] {
+            let mut reference = SplitMix64::new(7);
+            let mut actual = reference.clone();
+            let mut negative = reference.clone();
+            let mut values = [0.0; 256];
+            let mut mirrored = values;
+            actual.fill_uniform_grid(&mut values, radius, 128.0);
+            negative.fill_uniform_grid(&mut mirrored, -radius, 128.0);
+            let span = 2 * u64::from(radius.unsigned_abs()) + 1;
+            for (value, other) in values.into_iter().zip(mirrored) {
+                let offset = i32::try_from(reference.below(span)).unwrap();
+                let expected = i16::try_from(offset - i32::from(radius)).unwrap();
+                assert_eq!(value.to_bits(), (f32::from(expected) / 128.0).to_bits());
+                assert_eq!(value.to_bits(), other.to_bits());
+            }
+            assert_eq!(actual, reference);
+            assert_eq!(negative, reference);
+        }
     }
 
     /// Used for verifying that bounded draws stay below the bound, reach both ends of a
