@@ -60,13 +60,19 @@ Follow the [UCI quick start](docs/UCI_QUICKSTART.md#start-without-a-model) or le
 
 ## Playing strength
 
-With **Classical evaluation** and no network, the development build scored
-**61.7%** against [Janus 2026-12-18](https://github.com/LenniAConrad/janus/releases/tag/v2026-12-18)
-in 1,000 games at one second plus 10 ms per move. The estimated gain was
-**83 Elo** (95% interval +68 to +99) at that clock.
+Janus scored **58.3%** against
+[Janus 2026-12-18](https://github.com/LenniAConrad/janus/releases/tag/v2026-12-18)
+in 1,000 games at three seconds plus 30 ms per move. Both versions used
+**Classical evaluation** without a network.
 
-See the [match conditions and results](docs/USER_GUIDE.md#measured-playing-strength).
-The estimate compares two versions of Janus. It does not predict a human rating.
+| Time per side | Score | Relative Elo (95% interval) |
+| --- | ---: | ---: |
+| 3 s + 30 ms per move | 58.3% | +58 (+44 to +73) |
+| 1 s + 10 ms per move | 61.7% | +83 (+68 to +99) |
+
+Each match used 500 openings with colours reversed. These results compare
+two versions of Janus at the stated clocks. See the
+[game counts and test conditions](docs/USER_GUIDE.md#measured-playing-strength).
 
 ## Build from source
 

@@ -46,29 +46,39 @@ sources Janus learned from.
 
 ### Classical against the previous release
 
-On 23 December 2026, the development build played 1,000 games against
+We compared the December 24 engine with
 [Janus 2026-12-18](https://github.com/LenniAConrad/janus/releases/tag/v2026-12-18).
 Both sides used Classical alpha-beta, one thread, 64 MiB of hash and no
-pondering. Each side started with one second and gained 10 ms per move.
-Move overhead was 10 ms and the match runner allowed a 100 ms margin.
+pondering. Each match had a fixed budget of 1,000 games. Move overhead
+was 10 ms and Cute Chess CLI 1.5.1 allowed a 100 ms margin.
 
-| Wins | Draws | Losses | Score | Relative Elo (95% interval) |
-| ---: | ---: | ---: | ---: | ---: |
-| 380 | 474 | 146 | 61.70% | +82.8 (+67.5 to +98.8) |
+| Time per side | Wins | Draws | Losses | Score | Relative Elo (95% interval) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3 s + 30 ms per move | 327 | 512 | 161 | 58.3% | +58.2 (+43.7 to +72.6) |
+| 1 s + 10 ms per move | 380 | 474 | 146 | 61.7% | +82.8 (+67.5 to +98.8) |
 
-The engines played both colours from 500 distinct positions in Stockfish's
-8moves v3 book. The number of pairs scoring 0, ½, 1, 1½ and 2 points was
-12, 73, 153, 193 and 69 respectively. All games ended normally. The
-interval uses 20,000 bootstrap samples of complete pairs (seed 2026122373).
+For each clock, the engines played both colours from 500 distinct positions
+in Stockfish's [8moves v3 book](https://github.com/official-stockfish/books/blob/65815ccdbc7727cd4f6aee252ba8f67fb740e92f/8moves_v3.pgn.zip).
+The two sets had no positions in common. All 2,000 games ended normally.
+The table counts opening pairs by the number of points Janus earned in two games.
 
-Both builds ran on a shared Linux i9-11900K with AVX-512 VNNI. Up to five
-games ran at once, each pinned to a different physical core. Other work
-could still affect the clocks. This comparison measures the combined
-changes in the Classical engine at this time control.
+| Match date | Clock | 0 | ½ | 1 | 1½ | 2 | Bootstrap seed |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2026-12-24 | 3+0.03 | 11 | 80 | 184 | 182 | 43 | 2026122402 |
+| 2026-12-23 | 1+0.01 | 12 | 73 | 153 | 193 | 69 | 2026122373 |
 
-See the [test method](STRENGTH_TESTING.md) and the
+We resampled whole pairs 20,000 times per match, then converted the mean
+score and the 2.5th and 97.5th percentiles to relative Elo. The intervals
+describe variation across openings. They exclude systematic effects of
+machine load. Both engines were built for Linux x86-64 with AVX-512 VNNI
+on a shared i9-11900K. Up to five games ran at once, each pinned to a
+different physical core.
+
+These matches measure the combined changes at two short time controls.
+The [reference test](STRENGTH_TESTING.md#the-reference-control) uses
+10+0.10 and one game at a time. The
 [earlier Stockfish and NNUE tests](https://github.com/LenniAConrad/janus/blob/v2026-12-18/docs/USER_GUIDE.md#measured-playing-strength)
-for results on older versions with different settings.
+used older builds and different settings.
 
 ## Quick start
 
